@@ -1,0 +1,6 @@
+[submodule "libs/hil-serl"]
+	path = libs/hil-serl
+	url = https://github.com/rail-berkeley/hil-serl.git
+[submodule "libs/insertion_detection"]
+	path = libs/insertion_detection
+	url = https://github.shared-services.aws.tri.global/sangwoon-kim/insertion_detection.git
