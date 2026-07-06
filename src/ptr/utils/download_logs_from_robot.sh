@@ -5,14 +5,16 @@ set -euo pipefail
 # local machine, using @mmt_system//scripts:logset_rsync.
 #
 # Usage:
-#   bash download_logs_from_robot.sh [ROBOT_HOST] [DATE] [COMMENT]
+#   bash download_logs_from_robot.sh [ROBOT_HOST] [DATE] [COMMENT] [OUTPUT_DIR]
 # Examples:
 #   bash download_logs_from_robot.sh tzkm0004                    # today, all
 #   bash download_logs_from_robot.sh tzkm0004 2026-07-06         # a date, all
 #   bash download_logs_from_robot.sh tzkm0004 2026-07-06 success # date+comment
+#   bash download_logs_from_robot.sh tzkm0004 2026-07-06 success ~/my_logs
 #
 # DATE defaults to today; COMMENT defaults to empty (download every logset for
-# that date). COMMENT is a grep pattern (e.g. "success*").
+# that date). COMMENT is a grep pattern (e.g. "success*"). OUTPUT_DIR defaults
+# to ~/nas-1/yan/tzkm_logs/<DATE> (or the OUTPUT_DIR environment variable).
 #
 # Override locations via environment:
 #   OUTPUT_DIR   local destination directory (default ~/nas-1/tzkm_logs/<DATE>)
@@ -24,6 +26,7 @@ ROBOT_USER="${ROBOT_USER:-user}"
 ROBOT_HOST="${1:-tzkm0004}"   # robot to search and download from
 DATE="${2:-$(date +%F)}"      # the YYYY-MM-DD part of log_YYYY-MM-DD
 COMMENT="${3:-}"              # log comment (grep pattern); empty = no filter
+OUTPUT_DIR="${4:-${OUTPUT_DIR:-}}"  # local destination (arg > env > default)
 # ================
 
 # Reach the robot the same way vnc_tunnel/show_log_list do: full
@@ -64,7 +67,7 @@ if [[ -z "$BAZEL" ]]; then
   fi
 fi
 
-output_dir="${OUTPUT_DIR:-$HOME/nas-1/tzkm_logs/${DATE}}"  # local destination
+output_dir="${OUTPUT_DIR:-$HOME/nas-1/yan/tzkm_logs/${DATE}}"  # local destination (arg/env override)
 mkdir -p -- "$output_dir"
 
 echo "Searching ${SSH_TARGET} (DATE=${DATE}, COMMENT=${COMMENT:-<none>})..." >&2
