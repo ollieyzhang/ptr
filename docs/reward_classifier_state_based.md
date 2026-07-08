@@ -13,7 +13,7 @@ The learning code lives in [`libs/insertion_detection/`](../libs/insertion_detec
 | Pipeline | Script | Covered in |
 |---|---|---|
 | Demo checking → download → rip → merge → preprocess → labeling | [`assembly_reward_demo_preprocessing.sh`](../src/ptr/utils/assembly_reward_demo_preprocessing.sh) | **§4** |
-| Training → evaluation | [`assembly_reward_train_eval.sh`](../src/ptr/utils/assembly_reward_train_eval.sh) | **§5** (WIP) |
+| Training → evaluation | [`assembly_reward_train_eval.sh`](../src/ptr/utils/assembly_reward_train_eval.sh) | **§5** |
 
 ---
 
@@ -246,18 +246,119 @@ No single channel suffices — success is the **joint** pattern. Labeling conven
 
 ---
 
-## 5. Training & evaluation pipeline  *(placeholder — WIP)*
+## 5. Training & evaluation
 
-> This section will document [`assembly_reward_train_eval.sh`](../src/ptr/utils/assembly_reward_train_eval.sh)
-> once that script is finalized. It will train the StatefulGRU (§3) on the labeled
-> `dataset/*_clean_contact.npz` clips (§4) and evaluate under Leave-One-Episode-Out (LOEO)
-> cross-validation. Intended stages (from the script's current TODOs):
+Driven by one interactive script:
+[`assembly_reward_train_eval.sh`](../src/ptr/utils/assembly_reward_train_eval.sh). It
+consumes the labeled `data/episodes/<DATE>/dataset/*_clean_contact.npz` clips from §4 and
+wraps two tools in [`libs/insertion_detection/`](../libs/insertion_detection/):
 
-1. **Choose the dataset** — pick which `data/episodes/<DATE>/dataset/` folder(s) to train
-   on (interactive, mirroring the preprocessing script's gated style).
-2. **Train** the StatefulGRU (LOEO, no normalization leakage, `pos_weight` for imbalance),
-   saving the model + config + scaler into `runs/`.
-3. **Evaluate** — frame-level (ROC-AUC, PR-AUC, F1) and event-level (detection rate,
-   time-to-detect, false positives per episode) metrics saved into `runs/`.
+| Tool | Used for |
+|---|---|
+| [`train.py`](../libs/insertion_detection/train.py) | both training modes (LOEO check and final deployment model) |
+| [`scripts/generate_inference_video.py`](../libs/insertion_detection/scripts/generate_inference_video.py) | the optional qualitative evaluation (inference-overlay videos) |
 
-_To be completed after the bash file is confirmed._
+Unlike the preprocessing script's fixed 7-stage line, this one is **mode-first and
+loops**: it asks *what* you want to do before asking *which data*, so you can evaluate an
+existing model without touching training. The default config is
+[`configs/stateful_gru_wrench_encoder.yaml`](../libs/insertion_detection/configs/stateful_gru_wrench_encoder.yaml)
+(the §3 model); the default output dir is `data/runs/`.
+
+**Flow:**
+
+```
+Preamble: confirm CONFIG + OUTPUT_DIR
+   │
+   ▼
+Training loop  ── pick a mode ────────────────────────────────────────────────┐
+   │  [1] CHECK (LOEO)   train.py            → data/runs/<exp>_<ts>/metrics.json │
+   │                     (no --train-final)    ⇒ prints ROC-AUC / PR-AUC / F1    │
+   │  [2] TRAIN FINAL    train.py --train-final → data/runs/<exp>_<ts>/          │
+   │                                              model_final.pt + scaler.pkl    │
+   │                                              + config.json                  │
+   │  [q] skip / done ───────────────────────────────────────────────────────┘
+   │        (dataset is selected the FIRST time you train, then reused)
+   ▼
+Post-training (optional): inference-overlay videos
+   generate_inference_video.py --checkpoint <model_final.pt> \
+       --input <DATE>/dataset -o <DATE>/videos/<VID_TAG>/
+```
+
+### The mode loop
+
+The menu doubles as the "do we train at all?" question — `q` skips straight to evaluation.
+Dataset selection is **deferred until the first training run** and then reused for the rest
+of the loop, so a typical session is: `1` (check the metrics) → `2` (train the deployment
+model on the *same* data) → `q`. Both modes drive the **same** `train.py`; only
+`--train-final` differs.
+
+**Dataset selection.** The script auto-discovers every `data/episodes/<DATE>/dataset/`
+that contains `*_clean_contact.npz` and lists them numbered with clip counts; you pick
+`0 2`, `0,2`, or `all`. Because `train.py --data_dir` takes **one** directory and globs
+`*.npz` non-recursively:
+
+- **one date** → `--data_dir` points straight at that `dataset/` folder;
+- **several dates** → the script stages a directory of **symlinks** under
+  `data/_staged_datasets/<joined>/`, renamed `<DATE>_<clip>.npz`. The rename keeps LOEO's
+  per-episode groups distinct across dates (grouping strips `_segNN`/`_clean`/`_contact`,
+  so `2026-07-06_episode_000` and `2026-07-07_episode_000` don't merge).
+
+**[1] CHECK / EVALUATE — LOEO cross-validation.** Runs `train.py` with no
+`--train-final`, i.e. **Leave-One-Episode-Out**: for each episode, train on all the others
+and test on the held-out one, repeat for all N. This is the honest generalization estimate.
+Key properties (from [`utils/trainer.py`](../libs/insertion_detection/utils/trainer.py) /
+[`data/dataset.py`](../libs/insertion_detection/data/dataset.py)):
+
+- **No normalization leakage** — the feature scaler is fit on the training episodes of each
+  fold only, then applied to the held-out one (saved as `scaler_fold{k}.pkl`).
+- **Class imbalance** — `pos_weight = n_neg/n_pos` is auto-computed and fed to the BCE loss.
+- Results are aggregated across folds and written to
+  `data/runs/<exp>_<timestamp>/metrics.json` under the `test` key
+  (`roc_auc_mean`/`_std`, `pr_auc_mean`, `f1_mean`, …). The bash then reads that JSON and
+  prints the three headline numbers **in the terminal**:
+
+  ```
+  ROC-AUC   :  0.9407 ± 0.0593   (mean ± std over folds)
+  PR-AUC    :  0.9587 ± 0.0413   (mean ± std over folds)
+  F1        :  0.9359 ± 0.0641   (mean ± std over folds)
+  ```
+
+**[2] TRAIN FINAL — deployment model.** Runs `train.py --train-final`: one model trained on
+**all** episodes (no hold-out), for online use. Writes `model_final.pt`, `scaler.pkl`, and
+`config.json` into a fresh `data/runs/<exp>_<timestamp>/` (supported for `stateful_gru`
+only). Use a separate CHECK run for the honest performance number — a final model has no
+held-out set by construction.
+
+### Post-training — inference-overlay videos (optional, qualitative)
+
+On `q`, the script offers to run
+[`generate_inference_video.py`](../libs/insertion_detection/scripts/generate_inference_video.py)
+over a dataset — a **qualitative** cross-check, complementary to the LOEO numbers:
+
+- **Checkpoint** — it suggests the model you just trained this session (else the newest
+  `model_final.pt` on disk) and asks yes/no; accepting needs **no path typing**.
+- **Dataset** — the *same* numbered picker as training, so you can point it at a **different
+  date** than you trained on (a real generalization test).
+- It runs **once per selected date**, writing one MP4 per clip to
+  `data/episodes/<DATE>/videos/<VID_TAG>/` (`VID_TAG` defaults to the config name).
+  Per-date output dirs avoid `episode_NNN_..._inference.mp4` filename clashes across dates.
+
+Each frame overlays the model's **streaming** prediction (`StreamingPredictor`, hidden
+state reset per clip) on the RGB: a green/red border (Inserted / Not Inserted from the
+debounced `stable_prediction`), the probability `P=…`, the timestamp, and a probability bar
+with the 0.5-threshold tick. You watch whether the border flips green exactly as the part
+visually seats — even though the model only saw twist + wrench.
+
+### Key parameters / environment overrides
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `CONFIG` | `configs/stateful_gru_wrench_encoder.yaml` | `train.py --config` (the §3 model). |
+| `OUTPUT_DIR` | `<repo>/data/runs` | Where run dirs (`<exp>_<timestamp>/`) are written. |
+| `SEG_GLOB` | `*_clean_contact.npz` | Which clips in each `dataset/` folder are used. |
+| `VID_TAG` | config name | Subfolder under `<DATE>/videos/` for inference videos. |
+| `PYTHON` | `python3` | Python launcher. |
+
+Config internals (LOEO vs folds, model width/depth, wrench-encoder size, learning rate,
+etc.) live in the YAML and can be overridden inline via `train.py`'s `key.nested=value`
+syntax if you invoke it directly; the bash uses the config as-is.
