@@ -20,7 +20,7 @@ from os.path import join, abspath, dirname
 
 # merge absolute path
 def absjoin(*args):
-    return abspath.join(*args)
+    return abspath(join(*args))
 
 # --- Project layout (all relative to this file) --------------------------------
 ESTIMATION_DIR = absjoin(dirname(__file__))

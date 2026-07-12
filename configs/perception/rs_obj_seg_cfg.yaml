@@ -1,0 +1,55 @@
+# Config specific to realsense_object_segment.py.
+# Shared RealSense camera/stream/filter settings live in rs_common.yaml.
+
+# --- Workspace crop ---------------------------------------------------------
+# Axis-aligned box in the CAMERA frame (meters). x=right, y=down, z=forward.
+# Tighten around the table so walls/floor drop out before plane removal.
+# NOTE: max.z should match rs_common.depth.trunc.
+roi:
+  min: [-0.5, -0.5, 0.15]
+  max: [0.5, 0.5, 1.5]
+
+# --- Table/wall removal (iterative RANSAC plane segmentation) ---------------
+plane_removal:
+  plane_dist: 0.006        # m, RANSAC inlier band for a plane
+  max_planes: 5            # remove up to this many surfaces (table + wall + ...)
+  plane_min_ratio: 0.15    # stop when biggest plane < this frac of remaining pts
+  min_object_pts: 200      # skip frame if fewer object points survive
+
+# --- Segmentation mode ------------------------------------------------------
+# Active method; must be a key under `modes` below.
+#   geometry   : largest DBSCAN cluster of the on-table objects.
+#   color      : HSV threshold (defaults tuned for gray/metallic).
+#   color_geom : color chooses the object, DBSCAN gives the clean shape.
+#   sam2       : learning-based (not wired yet).
+mode: color_geom
+
+modes:
+  geometry:
+    dbscan_eps: 0.01       # m, neighbour radius
+    dbscan_min_pts: 30     # min points to form a cluster
+
+  color:
+    # OpenCV HSV ranges: H 0-179, S 0-255, V 0-255.
+    # Defaults target gray/metallic: any hue, LOW saturation (achromatic),
+    # MID value (the V upper cap drops white; the lower drops dark shadows).
+    hsv_lo: [0, 0, 60]
+    hsv_hi: [179, 60, 200]
+
+  color_geom:
+    # Combines the color rule with DBSCAN: keep the cluster whose pixels are
+    # richest in the target color, then return that whole cluster.
+    hsv_lo: [0, 0, 60]
+    hsv_hi: [179, 60, 200]
+    dbscan_eps: 0.01
+    dbscan_min_pts: 30
+
+  sam2:
+    # Learning-based, TODO. Fill in when moving to models.
+    checkpoint: null
+    model_cfg: null
+
+# --- Visualization (Open3D windows) -----------------------------------------
+visualization:
+  window_width: 960
+  window_height: 720

@@ -1,0 +1,31 @@
+# Shared RealSense settings for every perception script that uses the camera.
+# Script-specific settings live in their own cfg file (e.g. rs_obj_seg_cfg.yaml).
+
+# --- Stream configuration ---------------------------------------------------
+stream:
+  width: 640
+  height: 480
+  fps: 30
+  color_format: bgr8     # rs.format.bgr8
+  depth_format: z16      # rs.format.z16 (raw uint16 depth units)
+
+# Align the depth frame to this stream so depth<->color pixels correspond 1:1.
+align_to: color
+
+# --- Depth range ------------------------------------------------------------
+depth:
+  trunc: 1.5             # m, ignore any return farther than this
+
+# --- Depth post-processing filter chain (librealsense) ----------------------
+# Order applied: disparity -> spatial -> temporal -> depth -> hole-filling.
+# Resolution-preserving (NO decimation) so the depth<->color pixel map holds.
+filters:
+  enable: true
+  spatial:
+    magnitude: 2         # iterations (1-5)
+    alpha: 0.5           # smoothing weight (0-1, lower = smoother)
+    delta: 20            # edge-preserving threshold (depth units)
+  temporal:
+    alpha: 0.4           # smoothing weight (0-1, lower = smoother / more lag)
+    delta: 20            # edge-preserving threshold (depth units)
+  hole_fill: 1           # 0=fill-from-left, 1=farthest, 2=nearest neighbor
