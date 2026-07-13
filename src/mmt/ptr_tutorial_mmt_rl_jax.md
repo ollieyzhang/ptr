@@ -36,7 +36,7 @@ tooling — we do not deploy that.
 |---|---|
 | `deploy_to_mmt_robot.sh` | rsync the ptr repo to `user@<robot>:/home/user/code/ptr`. |
 | `deploy_exclude.txt` | List of folders/patterns to NOT ship (data, docs, offline libs, …). |
-| `run_online_rl.sh` | _(to be added)_ config/run wrapper for `mmt_online_rl.py`, like vla_foundry's `run_mmt_inference_policy.sh`. |
+| `run_online_rl.sh` | Config/run wrapper for `mmt_online_rl.py` (`uv run` + GPU-sharing env vars), like vla_foundry's `run_mmt_inference_policy.sh`. |
 | `tutorial.md` | This document. |
 
 ---
@@ -53,22 +53,65 @@ tooling — we do not deploy that.
 ./deploy_to_mmt_robot.sh tzkmc0003.local
 ```
 
-Then, **on the robot** (over SSH), activate the Python env and run the trainer
-(a `run_online_rl.sh` wrapper will encapsulate this later):
+Then, **on the robot** (over SSH), build the env from the lockfile and run:
 
 ```bash
 ssh user@tzkmc0003.local
 cd /home/user/code/ptr
-# activate the env that has numpy + torch (+ cv2), and later vla_foundry
-python src/ptr/training/mmt_online_rl.py \
+uv sync --frozen                      # build .venv/ from the committed uv.lock
+./src/mmt/run_online_rl.sh \
     --zzk_api_client_path /path/to/mmt_zebase/zzk_api_client_dir \
-    --robot_hostname localhost --robot_port 8888
+    --robot_hostname localhost
 ```
 
-`--zzk_api_client_path` must point at the mmt_zebase-built client directory on
-the robot (contains `zzk_api_client.py` + `zzk_api_ctypes_client.so`) — the same
-one vla_foundry uses. It is produced by the mmt_zebase Bazel target
-`//mmt/zebase/clients:zzk_api_client_py`, not by ptr.
+`run_online_rl.sh` wraps `uv run python src/ptr/training/mmt_online_rl.py`, sets
+the JAX/TF GPU-sharing env vars, and defaults `--robot_hostname localhost` /
+`--device cpu` (torch reward runs on CPU; JAX owns the GPU).
+
+### Build the ZZK client directory (`zzk_api_client_path`)
+
+`zzk_api_client_path` must be a directory holding **both** `zzk_api_client.py`
+**and** `zzk_api_ctypes_client.so`. The `.py` is source; the `.so` is a Bazel
+build artifact — so the source dir alone won't work. The one directory that has
+both co-located is the Bazel **runfiles** dir, built once on the robot:
+
+```bash
+# in the mmt_zebase checkout ON the robot (the .so is arch-specific — build here):
+bazel build //mmt/zebase/clients:zzk_api_client_example
+# both files live here:
+<mmt_zebase>/bazel-bin/mmt/zebase/clients/zzk_api_client_example.runfiles/_main/mmt/zebase/clients
+```
+
+This is the path pre-filled in `configs/mmt/robots.yaml` for `tzkm0004` (adjust
+the `<mmt_zebase>` prefix). The config-aware test scripts
+(`src/ptr/tests/test_*.py`) read it from that profile via `--robot tzkm0004`, so
+you don't pass `--zzk_api_client_path` each run — override only for a one-off.
+(`run_online_rl.sh` still takes it via env/CLI.)
+
+---
+
+## Python environment (uv)
+
+ptr uses **uv** (not conda) for its environment, matching vla_foundry. The env
+is defined by `pyproject.toml` (intent) + `uv.lock` (exact pinned versions,
+committed). The `.venv/` itself is git-ignored and **rebuilt on the robot** — it
+is never rsynced (it's arch/CUDA-specific).
+
+- **Locally:** `uv sync` builds `.venv/`; `uv run <cmd>` runs inside it.
+- **On the robot (after deploy):** `uv sync --frozen` recreates the exact locked
+  env. Needs network to reach the two git deps (`serl_launcher`, `agentlace`) and
+  a **CUDA-12 driver** for JAX GPU (`nvidia-smi`).
+
+This env is **online-RL only** (HIL-SERL / JAX on Python 3.10, torch on CPU). The
+imitation-learning phase uses a **separate** env (vla_foundry's, Python 3.12,
+torch GPU) — the two can't share a venv because their Python versions differ.
+
+`run_online_rl.sh` exports these so JAX/TF don't grab all VRAM (override via env):
+
+```
+XLA_PYTHON_CLIENT_PREALLOCATE=false   # JAX won't preallocate ~75% of VRAM
+TF_FORCE_GPU_ALLOW_GROWTH=true        # if TF touches the GPU at all
+```
 
 ---
 
