@@ -5,7 +5,7 @@ description = "PTR online RL on mmt_zebase (HIL-SERL / JAX)."
 requires-python = "==3.10.*"
 dependencies = [
     # --- online RL: HIL-SERL / JAX (GPU) ---
-    "jax[cuda12]==0.4.35",              # pinned by HIL-SERL; CUDA 12
+    "jax[cpu]==0.4.35",              # pinned by HIL-SERL; CUDA 12
     "serl_launcher",                    # from git (see [tool.uv.sources]); pulls agentlace
     "agentlace",
     # --- HIL-SERL serl_launcher/requirements.txt (its setup.py omits these) ---
@@ -56,5 +56,7 @@ explicit = true
 
 [tool.uv.sources]
 torch = [{ index = "pytorch-cpu" }]
-serl_launcher = { git = "https://github.com/rail-berkeley/hil-serl.git", subdirectory = "serl_launcher" }
-agentlace = { git = "https://github.com/youliangtan/agentlace.git", rev = "cf2c337c5e3694cdbfc14831b239bd657bc4894d" }
+# Vendored under libs/hil-serl/ (paths relative to this pyproject) — installed
+# from the local folders, so no GitHub access is needed on the robot.
+serl_launcher = { path = "libs/hil-serl/serl_launcher", editable = true }
+agentlace = { path = "libs/hil-serl/agentlace", editable = true }
