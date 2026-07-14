@@ -1,0 +1,229 @@
+from pathlib import Path
+from path_config import PROJECT_ROOT, DATA_DIR, absjoin
+
+import numpy as np
+
+
+# --- Suffix convention: clean_wrench.py -> _clean, trim_episode.py -> _contact -
+CLEAN_TAG = "_clean"
+CONTACT_TAG = "_contact"
+
+# --- Episode-listing helpers (single source of truth for the suffix logic) -----
+def list_raw() -> list[Path]:
+    """Unprocessed demos: no _clean / _contact tag in the name."""
+    return sorted(
+        p for p in DATA_DIR.glob("*.npz")
+        if CLEAN_TAG not in p.stem and CONTACT_TAG not in p.stem
+    )
+
+
+def list_cleaned() -> list[Path]:
+    """Cleaned but not yet trimmed (episode_*_clean.npz)."""
+    return sorted(DATA_DIR.glob("*_clean.npz"))
+
+
+def list_contact() -> list[Path]:
+    """Final trimmed episodes to label + train on (episode_*_contact.npz)."""
+    return sorted(DATA_DIR.glob("*_contact.npz"))
+
+
+def unprocessed_for_clean() -> list[Path]:
+    """Raw episodes that do not yet have a ``*_clean.npz`` output."""
+    return [p for p in list_raw()
+            if not (DATA_DIR / f"{p.stem}{CLEAN_TAG}.npz").exists()]
+
+
+def unprocessed_for_trim() -> list[Path]:
+    """Cleaned episodes that do not yet have a ``*_contact.npz`` output."""
+    return [p for p in list_cleaned()
+            if not (DATA_DIR / f"{p.stem}{CONTACT_TAG}.npz").exists()]
+
+def inspect_raw_episode(paths:list[Path]) -> None:
+    for p in paths:
+        d = np.load(p, allow_pickle=True)          # lazy; arrays load on access
+        T = d["timestamp"].shape[0]
+        s = d["success"].astype(bool).reshape(-1)
+        w = d["wrench_at_TCP"].shape                # (T, 40, 6) expected
+        has_rgb = "rgb" in d.files
+        print(f"{p.name:34s} T={T:5d}  wrench={str(w):16s}  "
+            f"success={int(s.sum()):5d}/{len(s)}  rgb={'yes' if has_rgb else 'no'}  "
+            f"{p.stat().st_size/1e6:7.1f} MB")
+        
+def inspect_labeled_episode(paths:list[Path]) -> None:
+    n_ok = 0
+    for p in paths:
+        d = np.load(p, allow_pickle=True)          # lazy; arrays load on access
+        s = d["success"].astype(bool).reshape(-1)
+        both = bool(s.any() and (~s).any())
+        n_ok += both
+        print(f"{p.name:40s} success={int(s.sum()):4d}/{len(s)}  "
+            f"{'OK' if both else 'NOT LABELED / single-class'}")
+    print(f"\n{n_ok}/{len(paths)} labeled")
+
+
+# --- Step 2 + 3: despike the wrench and trim/segment to contact phase ----------
+# Adapted from notebooks/train_success_classifier.ipynb (cell `clip_demo`):
+#   Step 2 = clean_wrench (despike isolated F/T glitches)
+#   Step 3 = trim to the contact/insertion phase (segment a long merged demo into
+#            per-attempt clips) -> `<orig>_seg{k}_clean_contact.npz`
+def _tcp_speed_mps(arr: dict, T: int):
+    """Per-frame TCP linear speed in m/s, or ``None`` if velocity is absent.
+
+    Uses the compliance-free measured action (same source as the video overlay,
+    which stores velocity in m/s).
+    """
+    for key in ("arm_action_without_compliance_tcp", "arm_action_without_compliance"):
+        v = arr.get(key)
+        if isinstance(v, np.ndarray) and v.ndim == 2 and v.shape[0] == T:
+            return np.linalg.norm(v[:, :3].astype(np.float32), axis=1)
+    return None
+
+
+def _trim_still(s, e, active, keep, pad, min_still):
+    """Shrink a segment ``[s, e]`` inward past sustained still (no-motion) ends.
+
+    Removes a trailing (and/or leading) run of frames where ``active`` is False,
+    but only if that still run is at least ``min_still`` frames long, and never
+    trims into a frame flagged in ``keep`` (labeled-success guard). ``pad`` still
+    frames are retained next to the last/first moving frame for context.
+    """
+    seg_active = np.where(active[s:e + 1])[0]
+    if seg_active.size == 0:
+        return s, e                          # no motion anywhere -> leave as-is
+    first_act, last_act = s + seg_active[0], s + seg_active[-1]
+
+    ns, ne = s, e
+    if (e - last_act) >= min_still:          # sustained still tail
+        ne = min(e, last_act + pad)
+    if (first_act - s) >= min_still:         # sustained still lead-in
+        ns = max(s, first_act - pad)
+
+    # Hard safety: never drop a labeled-success frame.
+    seg_keep = np.where(keep[s:e + 1])[0]
+    if seg_keep.size:
+        ns = min(ns, s + seg_keep[0])
+        ne = max(ne, s + seg_keep[-1])
+    return ns, ne
+
+
+def clip_demo(orig, out_dir, force_thr=3.0, gap=10, min_len=10, pad=15,
+              despike=True, compress=False, vel_thr=None, min_still=25) -> list[Path]:
+    """Clip a long merged demo into short per-attempt episodes that INCLUDE rgb.
+
+    Despikes the wrench (Step 2) then keeps only the contact regions, writing each
+    clip to ``<out_dir>/<orig>_seg{k}_clean_contact.npz`` with every array (incl.
+    rgb) sliced to that region. Loads the full rgb ONCE (memory-heavy), so run this
+    a single time per demo.
+
+    Args:
+        orig: path to a raw ``episode_XXX.npz``.
+        out_dir: directory to write the ``*_seg{k}_clean_contact.npz`` clips into.
+        force_thr: |F| threshold (N) that defines contact.
+        gap: bridge contact runs separated by fewer than this many steps.
+        min_len: drop contact runs shorter than this many steps.
+        pad: steps of padding added on each side of a kept run before merging.
+        despike: run ``clean_wrench`` on the wrench before segmenting.
+        compress: use ``np.savez_compressed`` (smaller, slower) instead of ``np.savez``.
+        vel_thr: if set (m/s), also trim sustained *still* frames (|v| < vel_thr)
+            from each segment's leading/trailing ends — e.g. the long "robot holds
+            still while pressing" tail that force-only clipping keeps. ``None``
+            (default) disables velocity trimming (original behavior). Labeled-success
+            frames are never trimmed.
+        min_still: minimum length (frames) of a still run before it is trimmed, so
+            brief pauses inside a motion are kept (only used when ``vel_thr`` set).
+
+    Returns:
+        list of written clip paths.
+    """
+    # Lazy import so utils.py stays importable without the insertion_detection pkg.
+    from libs.insertion_detection.scripts.clean_wrench import clean_wrench
+
+    orig = Path(orig)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    z = np.load(orig, allow_pickle=True)
+    has_rgb = "rgb" in z.files
+    print(f"loading arrays{' incl. full rgb (large)' if has_rgb else ''} ...")
+    arr = {k: z[k] for k in z.files}          # NOTE: this reads rgb fully
+
+    w = arr["wrench_at_TCP"].astype(np.float32)
+    if despike:
+        w, n_out, _ = clean_wrench(w); print(f"  despiked {n_out} sample(s)")
+    arr["wrench_at_TCP"] = w
+    T = w.shape[0]
+    fmag = np.linalg.norm(w[:, :, :3].mean(axis=1), axis=1)
+
+    # contact regions: |F|>thr, bridge gaps < `gap`, keep runs >= min_len, pad+merge
+    mask = fmag > force_thr; regions = []; i = 0
+    while i < T:
+        if mask[i]:
+            j = i
+            while j + 1 < T and (mask[j + 1] or (fmag[j + 1:j + 1 + gap] > force_thr).any()):
+                j += 1
+            if j - i + 1 >= min_len: regions.append((i, j))
+            i = j + 1
+        else:
+            i += 1
+    merged = []
+    for s, e in regions:
+        iv = [max(0, s - pad), min(T - 1, e + pad)]
+        if merged and iv[0] <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], iv[1])
+        else:
+            merged.append(iv)
+
+    # Optional velocity trim: drop sustained still (no-motion) ends per segment.
+    # `vel_thr` of None or 0 disables it (original force-only behavior).
+    if vel_thr:
+        speed = _tcp_speed_mps(arr, T)
+        if speed is None:
+            print("  vel_thr set but no velocity field found -> skipping velocity trim")
+        else:
+            active = speed > vel_thr
+            succ = arr.get("success")
+            keep = (succ.astype(bool).reshape(-1) if isinstance(succ, np.ndarray)
+                    else np.zeros(T, dtype=bool))
+            trimmed = []
+            for s, e in merged:
+                ns, ne = _trim_still(s, e, active, keep, pad, min_still)
+                if (ns, ne) != (s, e):
+                    print(f"  vel-trim: [{s}-{e}] -> [{ns}-{ne}] "
+                          f"(dropped {(ns - s) + (e - ne)} still frame(s))")
+                trimmed.append([ns, ne])
+            merged = trimmed
+
+    save = np.savez_compressed if compress else np.savez
+    outs = []
+    for k, (s, e) in enumerate(merged):
+        sub = {kk: (v[s:e + 1] if isinstance(v, np.ndarray) and v.ndim > 0 and v.shape[0] == T else v)
+               for kk, v in arr.items()}                 # rgb sliced along with everything
+        out = out_dir / f"{orig.stem}_seg{k:02d}_clean_contact.npz"
+        save(out, **sub); outs.append(out)
+        rgb_n = sub["rgb"].shape[0] if "rgb" in sub else 0
+        print(f"  seg{k:02d}: steps {s}-{e} ({e-s+1}, rgb={rgb_n}) -> {out.name} "
+              f"({out.stat().st_size/1e6:.1f} MB)")
+    return outs
+
+
+def preprocess_episodes(paths: list[Path], out_dir, skip_existing: bool = True,
+                        **clip_kwargs) -> list[Path]:
+    """Run ``clip_demo`` (Step 2 + 3) over each raw episode, return all clips.
+
+    Idempotent when ``skip_existing`` is set: an episode whose first clip
+    (``*_seg00_clean_contact.npz``) already exists in ``out_dir`` is skipped, so
+    re-running only processes newly added demos.
+    """
+    out_dir = Path(out_dir)
+    all_outs: list[Path] = []
+    for p in paths:
+        p = Path(p)
+        existing = sorted(out_dir.glob(f"{p.stem}_seg*{CLEAN_TAG}{CONTACT_TAG}.npz"))
+        if skip_existing and existing:
+            print(f"{p.name}: {len(existing)} clip(s) exist -> skip")
+            all_outs.extend(existing)
+            continue
+        print(p.name)
+        all_outs.extend(clip_demo(p, out_dir, **clip_kwargs))
+    return all_outs
+   

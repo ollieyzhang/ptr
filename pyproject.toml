@@ -1,0 +1,62 @@
+[project]
+name = "ptr"
+version = "0.1.0"
+description = "PTR online RL on mmt_zebase (HIL-SERL / JAX)."
+requires-python = "==3.10.*"
+dependencies = [
+    # --- online RL: HIL-SERL / JAX (GPU) ---
+    "jax[cpu]==0.4.35",              # pinned by HIL-SERL; CUDA 12
+    "serl_launcher",                    # from git (see [tool.uv.sources]); pulls agentlace
+    "agentlace",
+    # --- HIL-SERL serl_launcher/requirements.txt (its setup.py omits these) ---
+    "gym>=0.26",
+    "gymnasium==0.29.1",
+    "flax>=0.8.0",
+    "optax>=0.1.5",
+    "distrax>=0.1.2",
+    "chex>=0.1.85",
+    "ml_collections>=0.1.0",
+    "tensorflow>=2.15.0",
+    "tensorflow_probability>=0.23.0",
+    "tf-keras",
+    "wandb>=0.12.14",
+    "scipy==1.11.4",
+    "numpy>=1.24.3",
+    "absl-py>=0.12.0",
+    "tqdm>=4.60.0",
+    "einops>=0.6.1",
+    "imageio>=2.31.1",
+    "moviepy>=1.0.3",
+    "pynput",
+    "natsort",
+    "matplotlib",
+    # --- reward (torch, CPU) + trainer I/O ---
+    "torch",                            # CPU build (see sources) — reward is tiny; GPU stays JAX's
+    "opencv-python>=4.9",               # keep <=4.10 to stay within the exclude-newer cutoff
+]
+
+[tool.uv]
+# ptr is run as scripts (repo-root on sys.path), not installed as a package yet,
+# so uv manages dependencies only. Flip this when you package ptr for import.
+package = false
+# Pin the whole stack to the JAX 0.4.35 era (~Oct 2024) so flax/optax/distrax/
+# tfp/TF/torch resolve to versions contemporary with HIL-SERL, not future ones
+# that break it at runtime. Also acts as a supply-chain guard.
+exclude-newer = "2024-11-01T00:00:00Z"
+
+# Drop the obsolete `typing` backport that serl_launcher pulls in: on py3.10 it
+# shadows stdlib typing. Override its marker to something never satisfied.
+override-dependencies = ["typing ; sys_platform == 'no-such-platform'"]
+
+# torch CPU-only wheels -> no CUDA libs to clash with JAX's CUDA runtime.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+# Vendored under libs/hil-serl/ (paths relative to this pyproject) — installed
+# from the local folders, so no GitHub access is needed on the robot.
+serl_launcher = { path = "libs/hil-serl/serl_launcher", editable = true }
+agentlace = { path = "libs/hil-serl/agentlace", editable = true }

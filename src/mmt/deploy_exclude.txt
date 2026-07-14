@@ -1,0 +1,32 @@
+# =============================================================================
+# rsync exclude list for deploying ptr/ to the mmt_zebase robot.
+# Consumed by deploy_to_mmt_robot.sh via `rsync --exclude-from`.
+#
+# Pattern rules (rsync):
+#   leading "/"   -> anchored to the repo root (ptr/).  "/data/" = ptr/data only.
+#   trailing "/"  -> matches a directory.
+#   no leading "/"-> matches anywhere in the tree (e.g. __pycache__/).
+#
+# To stop a folder being shipped to the robot, add a line here (anchored form
+# recommended, e.g. "/notebooks/"). See tutorial.md for details.
+# =============================================================================
+
+# --- Large / offline-only data & docs (not needed to run on the robot) -------
+/data/
+/docs/
+/sim/
+
+# --- Offline-only libraries (training / eval / log tooling) ------------------
+# Only list libs the ONLINE runtime does NOT import. Keep any runtime lib.
+# (As of now src/ imports nothing from libs/ at runtime; the only reference is a
+#  lazy offline-prep import in src/ptr/rewards/utils.py.)
+/libs/insertion_detection/
+/libs/ptr_tools/
+
+# --- Always-junk (also covered by .gitignore; listed for standalone safety) --
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+.git/
+.DS_Store
