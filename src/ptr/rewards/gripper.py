@@ -1,8 +1,8 @@
 """Gripper-close (grasp-engaged) detection.
 
-All mmt_zebase grippers expose a single gripper-joint position scalar
-(``obs["gripper"][arm]`` = ``{left,right}_gripper_position``), so one detector
-covers every gripper — only the decision rule differs:
+All mmt_zebase grippers expose a single gripper-joint position scalar in the raw
+receive_status() dict (``{left,right}_gripper_position``), so one detector covers
+every gripper — only the decision rule differs:
 
   - Robotiq / jaw grippers: the fingers stall at the object's width, so a
     successful grasp lands the opening in a band between fully-open and
@@ -40,7 +40,7 @@ class GripperCloseDetector(ABC):
 
 
 class GripperPositionDetector(GripperCloseDetector):
-    """Gripper-close from the single gripper-position scalar ``obs["gripper"][arm]``.
+    """Gripper-close from the single scalar ``obs["{arm}_gripper_position"]`` (raw status).
 
     Configure with exactly one rule:
       - ``closed_range=(lo, hi)`` — closed when ``lo <= pos <= hi`` (Robotiq/jaw).
@@ -85,7 +85,8 @@ class GripperPositionDetector(GripperCloseDetector):
 
     # -- interface ------------------------------------------------------------
     def is_closed(self, obs: dict, arm: str = "right") -> bool:
-        pos = obs.get("gripper", {}).get(arm)
+        # obs is the RAW receive_status() dict -> {left,right}_gripper_position.
+        pos = obs.get(f"{arm}_gripper_position")
         if pos is None:
             if not self._warned:
                 logging.warning("GripperPositionDetector: no gripper[%s] in obs.", arm)

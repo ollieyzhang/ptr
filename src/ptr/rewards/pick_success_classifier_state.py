@@ -14,12 +14,10 @@ the same :class:`SuccessReward` interface:
   - ``"learned"``: an offline-trained classifier loaded from disk that consumes
     the same state features.
 
-Frame: ``fz`` is read in ``gripper_tip_in_chassis``, gravity-aligned when the
-base is level (chassis z points up), so ``fz`` ≈ payload weight regardless of
-wrist orientation. When the observation carries the 200 Hz wrench buffer
-(``(N, 6)``), the per-step value is the mean over the N samples — matching the
-training-time 40-sample average; a single ``(6,)`` sample also works until the
-buffer is exposed to Python (see docs/mmt_zebase_online_rl_main.md TODO).
+Input: the RAW ``receive_status()`` dict. ``fz`` is read from
+``wrench_at_gripper_tip_in_chassis`` (a ``(2, 6)`` array; the grasp arm's row is
+selected), gravity-aligned when the base is level (chassis z up), so ``fz`` ≈
+payload weight regardless of wrist orientation.
 """
 from __future__ import annotations
 
@@ -42,6 +40,15 @@ from src.ptr.rewards.gripper import GripperCloseDetector
 # Index of the gravity/vertical axis in a [fx, fy, fz, tx, ty, tz] wrench, when
 # expressed in a gravity-aligned frame (chassis z up). fz is force index 2.
 GRAVITY_AXIS = 2
+
+# Map the reward's ``frame`` name to the raw receive_status() wrench key. Each is a
+# (2, 6) array: row 0 = left arm, row 1 = right arm.
+FRAME_KEYS = {
+    "sensor": "wrench",
+    "gripper_tip": "wrench_at_gripper_tip",
+    "gripper_tip_in_chassis": "wrench_at_gripper_tip_in_chassis",
+}
+ARM_ROW = {"left": 0, "right": 1}
 
 
 class PickSuccessClassifier(SuccessReward):
@@ -109,19 +116,20 @@ class PickSuccessClassifier(SuccessReward):
 
     # -- Shared feature extraction --------------------------------------------
     def _wrench(self, obs: dict) -> np.ndarray | None:
-        """The grasp arm's mean 6-vector [fx, fy, fz, tx, ty, tz] in the frame.
+        """The grasp arm's 6-vector [fx, fy, fz, tx, ty, tz] in ``self.frame``, from
+        the RAW receive_status() dict.
 
-        Accepts either a single ``(6,)`` sample or a ``(N, 6)`` 200 Hz buffer;
-        a buffer is averaged over its N samples (matching the training-time
-        40-sample mean).
+        Reads the (2, 6) single-sample wrench for ``self.frame`` (row 0 = left,
+        1 = right) and returns the grasp arm's row. (For a 40-sample mean, feed the
+        arm buffer key ``"<arm>_arm_wrench_buffer"`` — sensor frame — instead.)
         """
-        w = obs.get("wrench", {}).get(self.frame, {}).get(self.arm)
-        if w is None:
+        arr = obs.get(FRAME_KEYS.get(self.frame, self.frame))
+        if arr is None:
             return None
-        w = np.asarray(w, dtype=np.float32)
-        if w.ndim == 2:                 # (N, 6) buffer -> mean over samples
-            w = w.mean(axis=0)
-        return w
+        arr = np.asarray(arr, dtype=np.float32).reshape(-1, 6)   # (2,6) frame sample or (N,6)
+        if arr.shape[0] == 2:                    # (2,6): pick the grasp arm's row
+            return arr[ARM_ROW.get(self.arm, 1)]
+        return arr.mean(axis=0)                  # (N,6) buffer / (1,6) -> mean
 
     def _force_z(self, obs: dict) -> float | None:
         """Gravity-direction (vertical) force, buffer-averaged; ``None`` if absent."""
@@ -156,7 +164,7 @@ class PickSuccessClassifier(SuccessReward):
         """State feature vector for the learned classifier: wrench(6) + gripper(1)."""
         w = self._wrench(obs)
         wrench = np.zeros(6, dtype=np.float32) if w is None else w
-        pos = obs.get("gripper", {}).get(self.arm)
+        pos = obs.get(f"{self.arm}_gripper_position")   # raw receive_status() key
         gripper = np.float32(0.0 if pos is None else pos)
         return np.concatenate([wrench, [gripper]]).astype(np.float32)
 

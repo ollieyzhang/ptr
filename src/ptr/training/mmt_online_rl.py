@@ -1,371 +1,374 @@
 #!/usr/bin/env python3
 """
-MMT_Zebase online RL training loop (robot I/O interfaces).
+MMT_Zebase online-RL training entry point (hil-serl RLPD, state-only).
 
-Adapts the flow-matching deployment code in
-``vla_foundry/inference/robotics/mmt/mmt_inference_policy.py`` to an online RL
-setting on the mobile manipulator via the ZZK API. This module currently
-provides only the three interfaces needed to talk to the robot:
+This is the project's analogue of hil-serl ``examples/train_rlpd.py``, wired to
+our own ``MmtOnlineRlEnv`` + a state-only SAC agent + agentlace. Run it as either
+the **learner** (GPU/CPU box, no robot) or the **actor** (robot PC):
 
-  1. ``__init__``                    — connect to the ZZK API, hold config.
-  2. ``extract_obs_from_zzk_status`` — parse one raw status into a structured
-     observation (images / cartesian poses / joints / force-torque / gripper).
-  3. ``send_action``                 — send one time step of command.
+    # learner (binds agentlace ports 5588/5589; builds env with fake_env=True):
+    uv run python src/ptr/training/mmt_online_rl.py --learner \
+        --demo_path demos.pkl --checkpoint_path ckpt/
 
-The reward is task-agnostic here: the trainer holds an injected
-:class:`src.ptr.rewards.base.SuccessReward` and calls it, so each task supplies
-its own reward (e.g. ``PickSuccessClassifier``) without touching this file. The
-policy (action generation) and RL algorithm are intentionally left as stubs;
-wire them in on top of these interfaces.
+    # actor (real robot; connects to the learner's IP):
+    uv run python src/ptr/training/mmt_online_rl.py --actor --ip <learner_ip> \
+        --zzk_api_client_path /path/to/zzk_api_client_dir --arm right
 
-ZZK status layout (see mmt_zebase field_layouts / zzk_api_client):
-  state[0]  = local_T_chassis            state[2]  = chassis_T_left_arm_tip
-  state[4]  = chassis_T_right_arm_tip     state[5]  = chest_T_left_arm_tip
-  state[6]  = chest_T_right_arm_tip       state[7]  = chassis_T_left_gripper_tip
-  state[8]  = chassis_T_right_gripper_tip state[9]  = chest_T_left_gripper_tip
-  state[10] = chest_T_right_gripper_tip
-  wrench / wrench_at_gripper_tip / wrench_at_gripper_tip_in_chassis: (2, 6)
-      row 0 = left arm [fx fy fz tx ty tz], row 1 = right arm.
+Single-box deployment (learner + actor on the SAME robot PC)
+------------------------------------------------------------
+Run them as TWO processes on --ip localhost (separate GILs, so the learner's
+compute can't stall the 5 Hz control loop). This is the current setup: JAX is
+CPU-only here (the GPU/driver doesn't match hil-serl's pinned jaxlib-CUDA yet),
+which is fine for state-only — the CPU learner does ~30-70 updates/s, well above
+the 5 Hz actor.
 
-Usage:
-    python src/ptr/training/mmt_online_rl.py \
-        --zzk_api_client_path /path/to/zzk_api_client_dir \
-        --robot_hostname localhost --robot_port 8888
+    # terminal A — learner (CPU)
+    uv run python src/ptr/training/mmt_online_rl.py --learner --checkpoint_path ckpt/
+    # terminal B — actor (CPU)
+    uv run python src/ptr/training/mmt_online_rl.py --actor --ip localhost \
+        --zzk_api_client_path /path --arm right
+
+CPU core pinning with `taskset` (do this if the control loop jitters)
+---------------------------------------------------------------------
+Both processes' XLA CPU backends try to grab ALL cores, so the learner can starve
+the actor's timing. Pin them to disjoint core sets so the control loop always has
+dedicated CPUs (adjust the ranges to your core count, e.g. a 16-core box):
+
+    taskset -c 0-1  uv run python src/ptr/training/mmt_online_rl.py --actor   --ip localhost ...  # actor: 2 cores (tiny inference)
+    taskset -c 2-15 uv run python src/ptr/training/mmt_online_rl.py --learner --checkpoint_path ckpt/  # learner: the rest
+
+Check core count with `nproc`. Skip pinning for a first run; only add it if you
+observe 5 Hz control-loop jitter. When the GPU/jaxlib is fixed, move the learner
+to GPU instead (then pinning is unnecessary).
+
+Design (mirrors train_rlpd.py, simplified for our setup):
+  * State-only observation (no images) -> plain ReplayBufferDataStore + a plain
+    SACAgent over a flat state vector (see make_sac_state_agent). This is the
+    configuration validated in tests/test_onlinerl_training.py.
+  * Fixed gripper -> action is a 6-D normalized delta_pose, no grasp_penalty.
+    (For a learned gripper, switch to the hybrid agent + include_grasp_penalty;
+    left as a follow-up.)
+  * RLPD 50/50 sampling (online replay + demo/intervention buffer), cta_ratio
+    critic updates + 1 full update per learner step, periodic weight broadcast.
+
+This module SUPERSEDES the old ``OnlineRLTrainer`` robot-I/O class, whose role is
+now filled by ``src/ptr/envs/mmt_online_rl_env.py``.
 """
-
-import argparse
-import logging
+import glob
+import os
+import pickle as pkl
 import signal
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
+import jax
+import jax.numpy as jnp
 import numpy as np
-import torch
+import tqdm
+from absl import app, flags
+from flax.training import checkpoints
+from gymnasium.wrappers.record_episode_statistics import RecordEpisodeStatistics
 
-# Make ``src.ptr...`` importable when this file is run as a script.
+# Make ``src.ptr...`` importable when run as a script.
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.ptr.rewards.base import SuccessReward
+from agentlace.data.data_store import QueuedDataStore
+from agentlace.trainer import TrainerClient, TrainerServer
+from serl_launcher.agents.continuous.sac import SACAgent
+from serl_launcher.data.data_store import ReplayBufferDataStore
+from serl_launcher.utils.launcher import make_trainer_config
+from serl_launcher.utils.train_utils import concat_batches
 
-# --- ZZK status layout constants ----------------------------------------------
-ZZK_STATE_ROWS = 11
-ZZK_STATE_COLS = 6
+from src.ptr.envs.mmt_online_rl_env import MmtOnlineRlEnv
 
-# Named pose rows in the (11, 6) ZZK state matrix. Each value is [x, y, z, rx, ry, rz].
-STATE_POSE_ROWS = {
-    "local_T_chassis": 0,
-    "chassis_T_left_arm_tip": 2,
-    "chassis_T_right_arm_tip": 4,
-    "chest_T_left_arm_tip": 5,
-    "chest_T_right_arm_tip": 6,
-    "chassis_T_left_gripper_tip": 7,
-    "chassis_T_right_gripper_tip": 8,
-    "chest_T_left_gripper_tip": 9,
-    "chest_T_right_gripper_tip": 10,
-}
-
-# Wrench arrays are (2, 6): row 0 = left arm, row 1 = right arm.
-WRENCH_ARM_ROW = {"left": 0, "right": 1}
-
-# Raw status key -> friendly camera name.
-CAMERA_KEYS = {
-    "rgb": "head",
-    "rgb_left_wrist": "left_wrist",
-    "rgb_right_wrist": "right_wrist",
-}
-
-
-class OnlineRLTrainer:
-    """Online RL on the mobile manipulator via the ZZK API.
-
-    Holds the ZZK connection and provides observation parsing + single-step
-    command sending. The policy and learning updates are layered on top.
-    """
-
-    def __init__(
-        self,
-        zzk_api_client_path: str,
-        robot_hostname: str = "localhost",
-        robot_port: int = 8888,
-        device: str = "cuda",
-        image_size: tuple[int, int] | None = None,
-        cameras: tuple[str, ...] = ("head", "left_wrist", "right_wrist"),
-        control_hz: float = 5.0,
-        reward_fn: SuccessReward | None = None,
-    ):
-        """Connect to the robot and store runtime config.
-
-        Args:
-            zzk_api_client_path: Directory containing ``zzk_api_client.py`` and
-                the ctypes ``.so`` library. Required.
-            robot_hostname: Robot host/IP ('localhost', 'zzk0.local', ...).
-            robot_port: ZZK API port.
-            device: Torch device for the policy ('cuda' or 'cpu').
-            image_size: (width, height) to resize RGB to, or ``None`` to pass
-                the raw frames through unchanged.
-            cameras: Which cameras to include in the observation.
-            control_hz: Control loop rate for the velocity command path.
-            reward_fn: Task success reward (a :class:`SuccessReward`). The
-                trainer stays task-agnostic — swap this per task. If ``None``,
-                :meth:`reward` returns 0.0.
-        """
-        self.robot_hostname = robot_hostname
-        self.robot_port = robot_port
-        self.device = torch.device(device if torch.cuda.is_available() else "cpu")
-        self.image_size = image_size
-        self.cameras = tuple(cameras)
-        self.control_period = 1.0 / control_hz
-        self.reward_fn = reward_fn
-        self._missing_cameras_warned: set[str] = set()
-
-        if not zzk_api_client_path:
-            raise ValueError("zzk_api_client_path is required.")
-        self.zzk_api_client_path = zzk_api_client_path
-
-        # Import zzk_api_client dynamically from the provided directory.
-        sys.path.insert(0, self.zzk_api_client_path)
-        logging.info("Added zzk_api_client path to sys.path: %s", self.zzk_api_client_path)
-        try:
-            import zzk_api_client
-        except ImportError:
-            logging.error(
-                "Failed to import zzk_api_client from %s. Make sure the path "
-                "contains zzk_api_client.py and its ctypes .so library.",
-                self.zzk_api_client_path,
-            )
-            raise
-
-        self.zzk_client = zzk_api_client.ZzkApiClient(
-            robot_hostname, port=robot_port, file_path=self.zzk_api_client_path
-        )
-        # Re-register the default SIGINT handler; the C extension may reset it,
-        # and Python handlers cannot interrupt blocking receive_status() calls.
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
-        logging.info("Connected to ZZK API at %s:%d", robot_hostname, robot_port)
-
-    # -- 1. Observation processing --------------------------------------------
-    @staticmethod
-    def _parse_state(status: dict) -> np.ndarray | None:
-        """Return the (11, 6) pose matrix from a ZZK status, or ``None``."""
-        state = status.get("state")
-        if state is None or getattr(state, "size", 0) == 0:
-            logging.warning("No/empty state in ZZK status")
-            return None
-        state = np.asarray(state, dtype=np.float32)
-        if state.size != ZZK_STATE_ROWS * ZZK_STATE_COLS:
-            logging.warning(
-                "Unexpected state size: got %s, expected %s",
-                state.size, ZZK_STATE_ROWS * ZZK_STATE_COLS,
-            )
-            return None
-        return state.reshape(ZZK_STATE_ROWS, ZZK_STATE_COLS)
-
-    def _resize_image(self, image: np.ndarray) -> np.ndarray:
-        """Resize an RGB frame to ``self.image_size`` (w, h); passthrough if None.
-
-        NOTE: for policy-input parity with training, replace this with the same
-        resize/center-crop used by the trained model (e.g. vla_foundry's
-        ``resize_and_crop_image``).
-        """
-        if self.image_size is None:
-            return image
-        try:
-            import cv2
-            return cv2.resize(image, self.image_size, interpolation=cv2.INTER_AREA)
-        except ImportError:
-            logging.warning("cv2 unavailable; returning raw image (no resize).")
-            return image
-
-    def _extract_images(self, status: dict) -> dict[str, np.ndarray]:
-        """Pull the selected cameras from a ZZK status, resized."""
-        images: dict[str, np.ndarray] = {}
-        for raw_key, cam_name in CAMERA_KEYS.items():
-            if cam_name not in self.cameras:
-                continue
-            image = status.get(raw_key)
-            if image is not None and getattr(image, "size", 0) > 0:
-                images[cam_name] = np.asarray(self._resize_image(image))
-            else:
-                if cam_name not in self._missing_cameras_warned:
-                    logging.warning("Camera '%s' missing/empty in status.", cam_name)
-                    self._missing_cameras_warned.add(cam_name)
-                images[cam_name] = None
-        return images
-
-    @staticmethod
-    def _extract_wrenches(status: dict) -> dict[str, dict[str, np.ndarray]]:
-        """Extract the three (2,6) wrench arrays, split per arm into 6-vectors.
-
-        Returns ``{frame: {"left": (6,), "right": (6,)}}`` for frames
-        ``sensor`` / ``gripper_tip`` / ``gripper_tip_in_chassis``. Each 6-vector
-        is [fx, fy, fz, tx, ty, tz].
-        """
-        frame_keys = {
-            "sensor": "wrench",
-            "gripper_tip": "wrench_at_gripper_tip",
-            "gripper_tip_in_chassis": "wrench_at_gripper_tip_in_chassis",
-        }
-        out: dict[str, dict[str, np.ndarray]] = {}
-        for frame, key in frame_keys.items():
-            arr = status.get(key)
-            if arr is None:
-                continue
-            arr = np.asarray(arr, dtype=np.float32).reshape(2, 6)
-            out[frame] = {
-                "left": arr[WRENCH_ARM_ROW["left"]].copy(),
-                "right": arr[WRENCH_ARM_ROW["right"]].copy(),
-            }
-        return out
-
-    def extract_obs_from_zzk_status(self, status: dict) -> dict:
-        """Parse one raw ZZK status into a structured observation.
-
-        Returns a dict with:
-          - ``images``:     {camera_name: (H, W, 3) uint8 | None}
-          - ``cartesian``:  {pose_name: (6,) [x,y,z,rx,ry,rz]} from the state rows
-          - ``joints``:     {"sensed_positions"/"sensed_velocities"/"target_*":
-                             {part_name: (dof,)}}  (part->array dicts, passthrough)
-          - ``gripper``:    {"left": scalar, "right": scalar}
-          - ``wrench``:     {frame: {"left": (6,), "right": (6,)}}  force-torque
-          - ``timestamp``:  int
-        """
-        obs: dict = {"timestamp": status.get("timestamp", 0)}
-
-        # Images.
-        obs["images"] = self._extract_images(status)
-
-        # Cartesian end-effector / arm poses from the (11,6) state matrix.
-        cartesian: dict[str, np.ndarray] = {}
-        state = self._parse_state(status)
-        if state is not None:
-            for name, row in STATE_POSE_ROWS.items():
-                cartesian[name] = state[row].copy()
-        obs["cartesian"] = cartesian
-
-        # Joint positions / velocities (part_name -> array dicts).
-        obs["joints"] = {
-            "sensed_positions": status.get("sensed_joint_positions", {}),
-            "sensed_velocities": status.get("sensed_joint_velocities", {}),
-            "target_positions": status.get("target_joint_positions", {}),
-            "target_velocities": status.get("target_joint_velocities", {}),
-        }
-
-        # Gripper opening scalars.
-        obs["gripper"] = {
-            "left": status.get("left_gripper_position"),
-            "right": status.get("right_gripper_position"),
-        }
-
-        # Force-torque (three reference frames, per arm).
-        obs["wrench"] = self._extract_wrenches(status)
-
-        return obs
-
-    def get_observation(self) -> dict:
-        """Receive the latest robot status and return a structured observation."""
-        return self.extract_obs_from_zzk_status(self.zzk_client.receive_status())
-
-    # -- 2. Command sending (single time step) --------------------------------
-    def send_action(
-        self,
-        action: dict,
-        observation_timestamp: int,
-        tool_center_point: str = "gripper_tip",
-    ) -> None:
-        """Send one time step of command to the robot.
-
-        Args:
-            action: Named part actions for a single step, e.g.
-                ``{"right_arm": [x, y, z, rx, ry, rz], "right_gripper": 0.05}``.
-                Arms accept a 6-vector, or a 12-vector to enable compliance
-                (last 6 = force/torque targets); grippers accept a scalar.
-            observation_timestamp: Timestamp of the observation this action
-                responds to (from ``obs["timestamp"]``); the server uses it to
-                align commands with observations.
-            tool_center_point: "gripper_tip" or "arm_tip".
-        """
-        # send_command takes a list (action horizon); one step = a 1-element list.
-        self.zzk_client.send_command(
-            [action], observation_timestamp, tool_center_point=tool_center_point
-        )
-
-    # -- RL scaffolding (stubs) -----------------------------------------------
-    def reset(self) -> dict:
-        """Reset for a new episode and return the first observation.
-
-        TODO: move the arm to a home pose, open the gripper, and re-tare the
-        F/T sensor so a force-based reward's |F| baseline starts near zero.
-        """
-        obs = self.get_observation()
-        if self.reward_fn is not None:
-            self.reward_fn.reset(obs)
-        return obs
-
-    def step(self, action: dict) -> tuple[dict, float, bool, dict]:
-        """Apply one action, return (obs, reward, done, info).
-
-        TODO: enforce the control rate, detect episode termination.
-        """
-        obs = self.get_observation()
-        self.send_action(action, obs["timestamp"])
-        time.sleep(self.control_period)
-        next_obs = self.get_observation()
-        reward = self.reward(next_obs, action)
-        return next_obs, reward, False, {}
-
-    def reward(self, obs: dict, action: dict | None = None) -> float:
-        """Task-agnostic reward: delegate to the injected ``SuccessReward``.
-
-        Returns 0.0 when no reward function is configured.
-        """
-        if self.reward_fn is None:
-            return 0.0
-        return float(self.reward_fn.reward(obs, action))
+FLAGS = flags.FLAGS
+flags.DEFINE_boolean("learner", False, "Run as the learner (GPU box, no robot).")
+flags.DEFINE_boolean("actor", False, "Run as the actor (robot PC).")
+flags.DEFINE_string("ip", "localhost", "IP address of the learner (actor uses this).")
+flags.DEFINE_integer("seed", 42, "Random seed.")
+flags.DEFINE_multi_string("demo_path", None, "Pickled demo transitions for the demo buffer.")
+flags.DEFINE_string("checkpoint_path", None, "Directory to save/restore agent checkpoints.")
+flags.DEFINE_boolean("debug", False, "Disable wandb logging.")
+# robot (actor only)
+flags.DEFINE_string("zzk_api_client_path", None, "Dir with zzk_api_client.py + .so (actor).")
+flags.DEFINE_string("robot_hostname", "localhost", "Robot host/IP (actor).")
+flags.DEFINE_integer("robot_port", 8888, "ZZK API port (actor).")
+flags.DEFINE_boolean("enable_compliance", True, "Use the compliant controller (actor).")
+# task selection: loads src/ptr/config/<task>_config.py (env_config + make_reward + hyperparams)
+flags.DEFINE_string("task", "pick", "Task name -> src/ptr/config/<task>_config.py.")
+# RL hyperparameters (hil-serl DefaultTrainingConfig defaults)
+flags.DEFINE_integer("batch_size", 256, "RLPD batch size (half online + half demo).")
+flags.DEFINE_integer("cta_ratio", 2, "Critic updates per learner step.")
+flags.DEFINE_float("discount", 0.97, "Discount factor.")
+flags.DEFINE_integer("replay_buffer_capacity", 200_000, "Learner buffer capacity.")
+flags.DEFINE_integer("random_steps", 0, "Actor random-action warmup steps.")
+flags.DEFINE_integer("training_starts", 100, "Transitions before the learner trains.")
+flags.DEFINE_integer("steps_per_update", 50, "Learner steps between weight broadcasts.")
+flags.DEFINE_integer("max_steps", 1_000_000, "Total learner/actor steps.")
+flags.DEFINE_integer("log_period", 10, "Learner logging period.")
+flags.DEFINE_integer("checkpoint_period", 0, "Learner checkpoint period (0 = off).")
+flags.DEFINE_integer("critic_ensemble_size", 2, "Q-ensemble size (2 = clipped double-Q).")
+flags.DEFINE_integer("critic_subsample_size", 0, "REDQ target subsample (0 = use all).")
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="MMT online RL — robot I/O interface smoke test.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
-    parser.add_argument("--zzk_api_client_path", type=str, required=True,
-                        help="Directory with zzk_api_client.py and its .so library.")
-    parser.add_argument("--robot_hostname", type=str, default="localhost")
-    parser.add_argument("--robot_port", type=int, default=8888)
-    parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument("--log_level", type=str, default="INFO",
-                        choices=["DEBUG", "INFO", "WARNING", "ERROR"])
-    args = parser.parse_args()
+def print_green(x):
+    print("\033[92m {}\033[00m".format(x))
 
-    logging.basicConfig(level=getattr(logging, args.log_level.upper()))
 
-    # Task reward is injected here — the trainer itself stays task-agnostic.
-    from src.ptr.rewards.pick_success_classifier_state import PickSuccessClassifier
+# ---------------------------------------------------------------------------
+# State-only SAC agent (validated in tests/test_onlinerl_training.py).
+# Mirrors SACAgent.create_pixels but with a trivial state encoder, no images.
+# ---------------------------------------------------------------------------
+def make_sac_state_agent(seed, sample_obs, sample_action, discount,
+                         ensemble_size=2, subsample_size=0):
+    import flax.linen as nn
+    from serl_launcher.networks.actor_critic_nets import Critic, Policy, ensemblize
+    from serl_launcher.networks.lagrange import GeqLagrangeMultiplier
+    from serl_launcher.networks.mlp import MLP
 
-    trainer = OnlineRLTrainer(
-        zzk_api_client_path=args.zzk_api_client_path,
-        robot_hostname=args.robot_hostname,
-        robot_port=args.robot_port,
-        device=args.device,
-        reward_fn=PickSuccessClassifier(arm="right"),
+    class StateEncoder(nn.Module):
+        """Pull "state" from the obs dict and collapse the obs_horizon dim."""
+        @nn.compact
+        def __call__(self, observations, *args, **kwargs):
+            s = observations["state"]
+            if s.ndim == 2:      # (T, C) unbatched
+                s = s.reshape(-1)
+            elif s.ndim == 3:    # (B, T, C)
+                s = s.reshape(s.shape[0], -1)
+            return s
+
+    enc = StateEncoder()
+    net_kwargs = dict(hidden_dims=[256, 256], activations=nn.tanh,
+                      use_layer_norm=True, activate_final=True)
+    critic_backbone = ensemblize(partial(MLP, **net_kwargs), ensemble_size)(name="critic_ensemble")
+    critic_def = partial(Critic, encoder=enc, network=critic_backbone)(name="critic")
+    policy_def = Policy(
+        encoder=enc, network=MLP(**net_kwargs), action_dim=sample_action.shape[-1],
+        tanh_squash_distribution=True, std_parameterization="exp",
+        std_min=1e-5, std_max=5, name="actor")
+    temperature_def = GeqLagrangeMultiplier(
+        init_value=1e-2, constraint_shape=(), constraint_type="geq", name="temperature")
+    return SACAgent.create(
+        jax.random.PRNGKey(seed), sample_obs, sample_action,
+        actor_def=policy_def, critic_def=critic_def, temperature_def=temperature_def,
+        discount=discount, backup_entropy=False,
+        critic_ensemble_size=ensemble_size,
+        critic_subsample_size=(subsample_size or None),
+        image_keys=["state"],   # so SACAgent.update (sac.py:286) skips _unpack
     )
 
-    # Smoke test: read one observation and report the reward signal.
-    obs = trainer.reset()
-    logging.info("cameras: %s", {k: (None if v is None else v.shape) for k, v in obs["images"].items()})
-    logging.info("cartesian poses: %s", list(obs["cartesian"].keys()))
-    logging.info("gripper: %s", obs["gripper"])
-    right_ft = obs["wrench"].get("gripper_tip_in_chassis", {}).get("right")
-    logging.info("right arm wrench (chassis): %s", right_ft)
-    logging.info("reward=%.3f", trainer.reward(obs))
 
-    # TODO send a time period of dummpy actions to verify the command path, then exit.
+def make_env(env_config, fake_env: bool, reward_fn, state_fn, action_fn, intervene_fn=None):
+    """Build MmtOnlineRlEnv from a task's env_config + assemble_state + denormalize_action.
+    Optional intervene_fn (task's normalize_action) surfaces server-side teleop as
+    info["intervene_action"]. Learner uses fake_env=True."""
+    return MmtOnlineRlEnv(
+        env_config, fake_env=fake_env, reward_fn=reward_fn,
+        state_fn=state_fn, action_fn=action_fn, intervene_fn=intervene_fn,
+        zzk_api_client_path=FLAGS.zzk_api_client_path,
+        robot_hostname=FLAGS.robot_hostname, robot_port=FLAGS.robot_port,
+        enable_compliance=FLAGS.enable_compliance,
+    )
 
-    # TODO Online RL loop implementation
+
+def sample_rlpd(replay, demo, batch_size):
+    """RLPD batch: half online + half demo, concatenated (train_rlpd.py:288-334).
+    Falls back to online-only if the demo buffer can't yet fill its half."""
+    half = batch_size // 2
+    if len(demo) >= half and len(replay) >= half:
+        rb = next(replay.get_iterator(sample_args={"batch_size": half}))
+        db = next(demo.get_iterator(sample_args={"batch_size": half}))
+        return concat_batches(rb, db, axis=0)
+    return next(replay.get_iterator(sample_args={"batch_size": batch_size}))
+
+
+##############################################################################
+
+
+def actor(agent, data_store, intvn_data_store, env, sampling_rng):
+    """Actor loop: act with the current policy, ship transitions, receive weights."""
+    client = TrainerClient(
+        "actor_env", FLAGS.ip, make_trainer_config(),
+        data_stores={"actor_env": data_store, "actor_env_intvn": intvn_data_store},
+        wait_for_server=True, timeout_ms=3000)
+
+    def update_params(params):
+        nonlocal agent
+        agent = agent.replace(state=agent.state.replace(params=params))
+
+    client.recv_network_callback(update_params)
+
+    obs, _ = env.reset()
+    running_return = 0.0
+    pbar = tqdm.tqdm(range(FLAGS.max_steps), dynamic_ncols=True)
+    for step in pbar:
+        if step < FLAGS.random_steps:
+            action = env.action_space.sample()
+        else:
+            sampling_rng, key = jax.random.split(sampling_rng)
+            action = np.asarray(jax.device_get(agent.sample_actions(
+                observations=jax.device_put(obs), seed=key, argmax=False)))
+
+        next_obs, reward, terminated, truncated, info = env.step(action)
+        # HIL: an intervention overrides the action AND routes the transition to
+        # the demo buffer (train_rlpd.py:178-202).
+        intervened = "intervene_action" in info
+        if intervened:
+            action = info.pop("intervene_action")
+
+        running_return += reward
+        transition = dict(
+            observations=obs, actions=np.asarray(action, np.float32),
+            next_observations=next_obs, rewards=float(reward),
+            masks=1.0 - float(terminated),   # bootstrap through truncation, not termination
+            dones=bool(terminated))
+        data_store.insert(transition)          # online replay: ALWAYS
+        if intervened:
+            intvn_data_store.insert(transition)  # demo buffer: only on override
+
+        obs = next_obs
+        if terminated or truncated:
+            stats = {"environment": info}
+            client.request("send-stats", stats)
+            pbar.set_description(f"return: {running_return:.2f}")
+            running_return = 0.0
+            client.update()                     # ship this episode's data
+            obs, _ = env.reset()
+
+
+##############################################################################
+
+
+def learner(agent, replay_buffer, demo_buffer, wandb_logger=None):
+    """Learner loop: fill -> RLPD updates -> periodic weight broadcast."""
+    start_step = (
+        int(os.path.basename(checkpoints.latest_checkpoint(
+            os.path.abspath(FLAGS.checkpoint_path)))[11:]) + 1
+        if FLAGS.checkpoint_path and os.path.exists(FLAGS.checkpoint_path)
+        and checkpoints.latest_checkpoint(os.path.abspath(FLAGS.checkpoint_path))
+        else 0
+    )
+    step = start_step
+
+    def stats_callback(req_type: str, payload: dict) -> dict:
+        assert req_type == "send-stats", f"Invalid request type: {req_type}"
+        if wandb_logger is not None:
+            wandb_logger.log(payload, step=step)
+        return {}
+
+    server = TrainerServer(make_trainer_config(), request_callback=stats_callback)
+    server.register_data_store("actor_env", replay_buffer)
+    server.register_data_store("actor_env_intvn", demo_buffer)
+    server.start(threaded=True)
+
+    # Wait until enough online data has arrived.
+    pbar = tqdm.tqdm(total=FLAGS.training_starts, initial=len(replay_buffer),
+                     desc="filling replay buffer")
+    while len(replay_buffer) < FLAGS.training_starts:
+        pbar.update(len(replay_buffer) - pbar.n)
+        time.sleep(1)
+    pbar.close()
+
+    server.publish_network(agent.state.params)   # initial network to the actor
+    print_green("sent initial network to actor")
+
+    crit_set = frozenset({"critic"})
+    full_set = frozenset({"critic", "actor", "temperature"})
+    for step in tqdm.tqdm(range(start_step, FLAGS.max_steps), dynamic_ncols=True, desc="learner"):
+        for _ in range(FLAGS.cta_ratio - 1):     # cta_ratio-1 critic-only updates
+            agent, _ = agent.update(sample_rlpd(replay_buffer, demo_buffer, FLAGS.batch_size),
+                                    networks_to_update=crit_set)
+        agent, update_info = agent.update(       # 1 full update
+            sample_rlpd(replay_buffer, demo_buffer, FLAGS.batch_size),
+            networks_to_update=full_set)
+
+        if step > 0 and step % FLAGS.steps_per_update == 0:
+            agent = jax.block_until_ready(agent)
+            server.publish_network(agent.state.params)
+
+        if wandb_logger is not None and step % FLAGS.log_period == 0:
+            wandb_logger.log(update_info, step=step)
+
+        if (FLAGS.checkpoint_path and FLAGS.checkpoint_period
+                and step > 0 and step % FLAGS.checkpoint_period == 0):
+            checkpoints.save_checkpoint(
+                os.path.abspath(FLAGS.checkpoint_path), agent.state, step=step, keep=20)
+
+
+##############################################################################
+
+
+def main(_):
+    assert FLAGS.actor ^ FLAGS.learner, "Set exactly one of --actor / --learner."
+    rng = jax.random.PRNGKey(FLAGS.seed)
+    rng, sampling_rng = jax.random.split(rng)
+
+    # Load the task config module: src/ptr/config/<task>_config.py (no registry).
+    import importlib
+    task = importlib.import_module(f"src.ptr.config.{FLAGS.task}_config")
+    for attr in ("env_config", "make_reward", "assemble_state", "denormalize_action"):
+        if not hasattr(task, attr):
+            raise AttributeError(f"config/{FLAGS.task}_config.py must define `{attr}`")
+    # Task hyperparams override built-in flag defaults; explicit CLI flags still win.
+    for k, v in getattr(task, "hyperparams", {}).items():
+        if k in FLAGS and FLAGS[k].using_default_value:
+            setattr(FLAGS, k, v)
+
+    # Actor needs the task reward; learner (fake_env) never steps, so no reward.
+    reward_fn = task.make_reward() if FLAGS.actor else None
+
+    env = make_env(task.env_config, fake_env=FLAGS.learner, reward_fn=reward_fn,
+                   state_fn=task.assemble_state, action_fn=task.denormalize_action,
+                   intervene_fn=getattr(task, "normalize_action", None))
+    if FLAGS.actor:
+        env = RecordEpisodeStatistics(env)   # provides info["episode"] on done
+
+    agent = make_sac_state_agent(
+        FLAGS.seed, env.observation_space.sample(), env.action_space.sample(),
+        discount=FLAGS.discount, ensemble_size=FLAGS.critic_ensemble_size,
+        subsample_size=FLAGS.critic_subsample_size)
+
+    if FLAGS.checkpoint_path and os.path.exists(FLAGS.checkpoint_path) \
+            and checkpoints.latest_checkpoint(os.path.abspath(FLAGS.checkpoint_path)):
+        agent = agent.replace(state=checkpoints.restore_checkpoint(
+            os.path.abspath(FLAGS.checkpoint_path), agent.state))
+        print_green("restored agent from checkpoint")
+
+    if FLAGS.learner:
+        replay_buffer = ReplayBufferDataStore(
+            env.observation_space, env.action_space, capacity=FLAGS.replay_buffer_capacity)
+        demo_buffer = ReplayBufferDataStore(
+            env.observation_space, env.action_space, capacity=FLAGS.replay_buffer_capacity)
+
+        for path in (FLAGS.demo_path or []):     # pre-load offline demos
+            with open(path, "rb") as f:
+                for transition in pkl.load(f):
+                    demo_buffer.insert(transition)
+        print_green(f"demo buffer: {len(demo_buffer)}  |  online buffer: {len(replay_buffer)}")
+
+        wandb_logger = None
+        if not FLAGS.debug:
+            try:
+                from serl_launcher.utils.launcher import make_wandb_logger
+                wandb_logger = make_wandb_logger(
+                    project="mmt-online-rl", description="mmt_rlpd_state", debug=False)
+            except Exception as e:  # wandb optional
+                print_green(f"wandb disabled ({e})")
+
+        print_green("starting learner loop")
+        learner(agent, replay_buffer, demo_buffer, wandb_logger=wandb_logger)
+
+    else:  # actor
+        data_store = QueuedDataStore(50_000)
+        intvn_data_store = QueuedDataStore(50_000)
+        print_green("starting actor loop")
+        actor(agent, data_store, intvn_data_store, env, sampling_rng)
+
 
 if __name__ == "__main__":
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-    main()
+    app.run(main)
