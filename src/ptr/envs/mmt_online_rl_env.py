@@ -1,0 +1,695 @@
+#!/usr/bin/env python3
+"""
+MmtOnlineRlEnv — a gymnasium.Env over the MMT_Zebase mobile manipulator (ZZK API),
+built to satisfy hil-serl's environment contract for online RL (RLPD/SAC).
+
+This module is intentionally SELF-CONTAINED and does NOT import from
+``vla_foundry_internal``. Where it reuses logic from the flow-matching deployment
+code (``vla_foundry/inference/robotics/mmt/mmt_inference_policy.py``), that logic
+is re-implemented inline and the source function is named in a comment so the
+lineage is traceable. The ZZK I/O + observation parsing are adapted from the
+project's own ``src/ptr/training/mmt_online_rl.py`` (``OnlineRLTrainer``), which
+this env supersedes once validated.
+
+hil-serl environment contract (what the actor loop in examples/train_rlpd.py uses)
+----------------------------------------------------------------------------------
+  * ``observation_space`` : gym.spaces.Dict — state-only:
+        {"state": Box((obs_horizon, D), float32)}   (+ image keys if enabled)
+  * ``action_space``      : Box((A,), float32) in [-1, 1] (SAC tanh output).
+  * ``reset()``           -> (obs, info)                    [gymnasium 2-tuple]
+  * ``step(a)``           -> (obs, reward, terminated, truncated, info)   [5-tuple]
+  * teleop intervention is arbitrated SERVER-SIDE (SpaceMouse <-> ZZK API server); the
+        env surfaces it: when ``status["policy_interrupted"]`` is set it recovers the
+        human's action (the task's ``normalize_action`` applied to the status's applied
+        command) and emits ``info["intervene_action"]`` so the actor routes the
+        transition to the demo buffer. Needs ``parts_action`` in receive_status().
+  * optional ``info["grasp_penalty"]``     -> only for a learned gripper (hybrid agent).
+
+State representation (per-task, composable via MmtEnvConfig)
+-----------------------------------------------------------
+The flat state is concatenated in a FIXED order from the enabled components:
+    [ EE pose | EE twist | gripper | F/T ]
+Each component is toggled per task in MmtEnvConfig:
+  * picking:  pose + gripper + F/T("mean")   (twist OFF) — object at a fixed pose;
+              gripper FIXED (contact/magnetic grasp, not actuated).
+  * assembly: pose + twist + F/T("window")                — twist REQUIRED.
+EE **twist is never in the ZZK status** — it is computed here by finite-difference
+of the gripper-tip pose (see ``_finite_diff_twist``). F/T is "last" (latest
+sample), "mean" (average over the 40-step buffer), or "window" (full 40x6 series),
+from ``*_arm_wrench_buffer``.
+The gripper is fixed / scripted / learned via ``cfg.gripper_control``. The policy
+action is a normalized arm **delta_pose** (+ a gripper dim only when learned).
+
+TODO legend (each TODO says what to change and which subsystem it aligns with):
+  TODO[gym-env]  — needed to fully satisfy the hil-serl / gymnasium contract.
+  TODO[mmt-zebase] — robot-side semantics (ZZK status keys, command frames, homing).
+  TODO[rl-agent] — alignment with the hil-serl SAC agent / normalization / reward.
+
+Open TODOs (see inline for details):
+  1. TODO[mmt-zebase] F/T "window" mode needs ``*_arm_wrench_buffer`` exposed in
+     receive_status() AND transformed to ``ft_frame`` (gravity-aligned). Until then
+     "window" falls back to tiling the latest sample; "mean" mode (picking) works
+     today off the single-sample ``wrench_at_gripper_tip_in_chassis``. EE twist is
+     NOT in the status — computed via finite-diff in ``_finite_diff_twist``
+     (proper SO(3) diff is a TODO there).
+  2. TODO[rl-agent] State normalization: F/T (N) and pose (m) differ by orders of
+     magnitude. Plug in fixed stats (mean/std or min/max) into ``_normalize_state``
+     for parity with the offline data; today it is identity.
+  3. TODO[rl-agent] Action denormalization parity: ``_denormalize_action`` currently
+     does linear [-1,1] -> metric scaling. Align the scale with the training
+     normalizer so train/deploy match (mirrors mmt_inference_policy.generate_actions
+     denormalize + MmtActionMapper.build_position_command).
+  4. Command path: both implemented — cfg.command_mode selects _send_command (reference
+     twist -> zzk send_command) or _send_position_command (reference pose ->
+     zzk send_position_command). Picking uses "velocity". For a position task, confirm
+     the reference_frame convention + whether compliance F/T targets apply. `TODO[mmt-zebase]`
+  5. TODO[mmt-zebase] ``reset()``: home the arm, open the gripper, re-tare the F/T,
+     settle, then capture the reward baseline. Today it only reads one observation.
+  6. TODO[gym-env] Termination/safety: ``_compute_terminated`` (task success via the
+     reward classifier), ``_is_safe`` (workspace + force limits).
+  7. TODO[mmt-zebase] Interventions (server-side): the env emits info["intervene_action"]
+     when status["policy_interrupted"], recovering the human action via the task's
+     ``normalize_action(env, status)`` (inverse of denormalize_action). Blocked on
+     ``parts_action`` (the applied command) being exposed in receive_status(); until then
+     ``normalize_action`` returns None and no interventions are recorded.
+  8. TODO[rl-agent] Learned gripper: if the action includes a gripper dim, emit
+     ``info["grasp_penalty"]`` and switch the training factory to the hybrid agent.
+  9. TODO[gym-env] obs_horizon > 1 stacking (today horizon is 1; hil-serl's
+     ChunkingWrapper handles this if you prefer to keep the env single-frame).
+"""
+from __future__ import annotations
+
+import logging
+import signal
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+try:
+    import gymnasium as gym
+    from gymnasium.spaces import Box, Dict as DictSpace
+except ImportError as e:  # keep the import error explicit for setup debugging
+    raise ImportError("MmtOnlineRlEnv requires gymnasium. `uv add gymnasium`.") from e
+
+# Make ``src.ptr...`` importable when run as a script.
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from src.ptr.rewards.base import SuccessReward
+
+# --- ZZK status layout constants (from OnlineRLTrainer / mmt_zebase field_layouts) ---
+ZZK_STATE_ROWS = 11
+ZZK_STATE_COLS = 6
+
+# Named pose rows in the (11, 6) ZZK state matrix. Each value is [x, y, z, rx, ry, rz].
+STATE_POSE_ROWS = {
+    "local_T_chassis": 0,
+    "chassis_T_left_arm_tip": 2,
+    "chassis_T_right_arm_tip": 4,
+    "chest_T_left_arm_tip": 5,
+    "chest_T_right_arm_tip": 6,
+    "chassis_T_left_gripper_tip": 7,
+    "chassis_T_right_gripper_tip": 8,
+    "chest_T_left_gripper_tip": 9,
+    "chest_T_right_gripper_tip": 10,
+}
+WRENCH_ARM_ROW = {"left": 0, "right": 1}
+CAMERA_KEYS = {"rgb": "head", "rgb_left_wrist": "left_wrist", "rgb_right_wrist": "right_wrist"}
+
+
+@dataclass
+class MmtEnvConfig:
+    """Static description of the observation/action layout — lets the env build
+    its spaces WITHOUT a live robot (needed for the learner's fake_env and for
+    agent/buffer construction). Dims here define D and A.
+
+    TODO[rl-agent]: in the real setup these dims + normalization stats should be
+    derived from / kept consistent with the offline dataset (the same fields the
+    IL policy trained on). Keep this dataclass as the single source of truth.
+    """
+    # --- state ---
+    # Flat proprio dim D. MUST equal the length returned by the task's
+    # assemble_state(env, structured). The env builds observation_space from this
+    # (needed for fake_env / agent / buffer construction, without a robot).
+    state_dim: int = 13
+    # Per-feature dims used by the env's *_feature helpers, which the task's
+    # assemble_state composes. (They no longer auto-sum into state_dim.)
+    pose_dim: int = 6                    # [x,y,z,rx,ry,rz]
+    twist_dim: int = 6                   # [vx,vy,vz,wx,wy,wz]
+    gripper_dim: int = 1                 # gripper opening scalar(s)
+    ft_steps: int = 40                   # F/T window length (ft_feature mode="window")
+    ft_dim: int = 6                      # [fx,fy,fz,tx,ty,tz]
+    obs_horizon: int = 1                 # leading chunk dim (hil-serl uses 1)
+    # Physical per-dim state bounds (each len == state_dim, or None). When set, the
+    # env clips the assembled state to [state_low, state_high] and builds a bounded
+    # observation_space from them (e.g. picking: relative EE position in [-0.5, 0.5]).
+    state_low: tuple[float, ...] | None = None
+    state_high: tuple[float, ...] | None = None
+
+    # --- gripper control (user-selectable per task) ---------------------------
+    gripper_control: str = "fixed"       # "fixed" | "scripted" | "learned"
+    gripper_action_dim: int = 1          # action dims added ONLY when gripper_control="learned"
+
+    # --- action (per-task; the denormalization + command build live in the task's
+    #     denormalize_action(env, action), injected as the env's action_fn) --------
+    arm_action_dim: int = 6              # arm action dims the policy outputs (3=position, 6=pose)
+    command_mode: str = "velocity"       # "velocity" -> send_command (TCP twist);
+                                         # "position" -> send_position_command (pose)
+
+    # --- robot / episode ---
+    arm: str = "right"                       # "left" | "right"
+    tcp: str = "gripper_tip"                 # "gripper_tip" | "arm_tip"
+    control_hz: float = 5.0
+    max_traj_length: int = 100               # truncation horizon
+    cameras: tuple[str, ...] = ()            # () = state-only; add for the pixel path
+    image_size: tuple[int, int] | None = None
+    image_keys: tuple[str, ...] = ()         # hil-serl obs image keys (pixel path)
+
+    # --- safety (used by _is_safe) ---
+    # TODO[mmt-zebase]: fill with real workspace limits + max contact force.
+    workspace_lo: tuple[float, float, float] | None = (-0.5, -0.5, -0.5)   # (x,y,z) min in chassis frame
+    workspace_hi: tuple[float, float, float] | None = (0.5, 0.5, 0.5)      # (x,y,z) max
+    max_force_n: float | None = 50.0                          # |F| trip threshold
+
+    def __post_init__(self):
+        if self.gripper_control not in ("fixed", "scripted", "learned"):
+            raise ValueError(
+                f"gripper_control must be fixed|scripted|learned, got {self.gripper_control!r}")
+        if self.command_mode not in ("velocity", "position"):
+            raise ValueError(f"command_mode must be velocity|position, got {self.command_mode!r}")
+
+    @property
+    def action_dim(self) -> int:
+        # Arm delta_pose, plus gripper dims only when the gripper is learned.
+        return self.arm_action_dim + (
+            self.gripper_action_dim if self.gripper_control == "learned" else 0)
+
+
+class MmtOnlineRlEnv(gym.Env):
+    """gymnasium.Env wrapping the ZZK API for hil-serl online RL."""
+
+    metadata = {"render_modes": []}
+
+    def __init__(
+        self,
+        config: MmtEnvConfig,
+        *,
+        fake_env: bool = False,
+        reward_fn: SuccessReward | None = None,
+        state_fn=None,          # task's assemble_state(env, structured) -> (state_dim,)
+        action_fn=None,         # task's denormalize_action(env, action) -> command dict
+        intervene_fn=None,      # task's normalize_action(env, status) -> human action (or None)
+        zzk_api_client_path: str | None = None,
+        robot_hostname: str = "localhost",
+        robot_port: int = 8888,
+        enable_compliance: bool = True,
+    ):
+        """Build spaces ALWAYS; connect to the robot only when ``fake_env`` is False.
+
+        ``fake_env=True`` mirrors hil-serl's learner-side env: it needs
+        observation_space / action_space to build the agent + replay buffer, but
+        never steps the real robot. See examples/train_rlpd.py:372.
+        """
+        super().__init__()
+        self.cfg = config
+        self.fake_env = fake_env
+        self.reward_fn = reward_fn
+        self._state_fn = state_fn     # task state assembler (config/<task>_config.py)
+        self._action_fn = action_fn   # task action denormalizer -> command dict
+        self._intervene_fn = intervene_fn   # task inverse: status applied cmd -> normalized action
+        self.enable_compliance = enable_compliance
+        self.arm = config.arm
+        self.tcp = config.tcp
+        self.control_period = 1.0 / config.control_hz
+        self._t = 0
+        self._status: dict | None = None           # last raw receive_status() dict (reward input)
+        self._obs_timestamp: int = 0
+        self._prev_pose: np.ndarray | None = None  # for finite-diff twist (assembly)
+        self._ft_fallback_warned = False           # one-time F/T buffer-missing warning
+        self._missing_cameras_warned: set[str] = set()
+
+        # Spaces (buildable without a robot).
+        self.observation_space = self._build_observation_space()
+        self.action_space = self._build_action_space()
+
+        # Robot connection (skipped in fake_env).
+        self.zzk_client = None
+        if not fake_env:
+            self._connect_zzk(zzk_api_client_path, robot_hostname, robot_port)
+
+    # ======================================================================
+    # Space construction
+    # ======================================================================
+    def _build_observation_space(self) -> DictSpace:
+        h, D = self.cfg.obs_horizon, self.cfg.state_dim
+        lo = (np.full((h, D), -np.inf, np.float32) if self.cfg.state_low is None
+              else np.broadcast_to(np.asarray(self.cfg.state_low, np.float32), (h, D)).copy())
+        hi = (np.full((h, D), np.inf, np.float32) if self.cfg.state_high is None
+              else np.broadcast_to(np.asarray(self.cfg.state_high, np.float32), (h, D)).copy())
+        spaces = {"state": Box(lo, hi, dtype=np.float32)}
+        # TODO[gym-env]: for the pixel path, add each image key as
+        #   Box(0,255,(h,H,W,3),uint8). Keep keys == cfg.image_keys so the SAC
+        #   pixel agent + MemoryEfficientReplayBuffer line up.
+        if self.cfg.image_keys and self.cfg.image_size is not None:
+            W, H = self.cfg.image_size
+            for k in self.cfg.image_keys:
+                spaces[k] = Box(0, 255, shape=(h, H, W, 3), dtype=np.uint8)
+        return DictSpace(spaces)
+
+    def _build_action_space(self) -> Box:
+        # SAC emits tanh-squashed [-1,1]; the env denormalizes to metric delta_pose.
+        return Box(-1.0, 1.0, shape=(self.cfg.action_dim,), dtype=np.float32)
+
+    # ======================================================================
+    # gymnasium API
+    # ======================================================================
+    def reset(self, *, seed: int | None = None, options: dict | None = None):
+        """Return (obs, info) for a new episode.
+
+        TODO[mmt-zebase]: home the arm to a start pose, open the gripper, re-tare
+        the F/T sensor, and wait to settle BEFORE reading the first observation, so
+        a force-based reward's baseline starts near zero. Today it only reads once.
+        """
+        super().reset(seed=seed)
+        self._t = 0
+        self._prev_pose = None   # first step's twist is 0, then diffs against this
+        flat = self._read_observation()          # sets self._status (raw reward input)
+        if self.reward_fn is not None and self._status is not None:
+            self.reward_fn.reset(self._status)   # raw receive_status() dict
+        return flat, {}
+
+    def step(self, action: np.ndarray):
+        """Apply one normalized action; return (obs, reward, terminated, truncated, info)."""
+        step_start = time.time()
+        action = np.asarray(action, dtype=np.float32)
+
+        # Task action_fn -> command (twist/pose), safety-check, then send at rate.
+        # NOTE: teleop intervention is arbitrated SERVER-SIDE (SpaceMouse <-> ZZK API
+        # server) and is not surfaced to the policy/env, so the env does not handle it.
+        if self._action_fn is None:
+            raise RuntimeError(
+                "No action_fn provided. Pass the task's denormalize_action via "
+                "MmtOnlineRlEnv(action_fn=...) (see config/<task>_config.py).")
+        command = self._action_fn(self, action)
+        if not self._is_safe(command, self._status):   # safety vs the last status
+            # TODO[gym-env]: decide policy — clamp to bounds vs zero-and-terminate.
+            command = self._zero_command()
+        if not self.fake_env:
+            self._send_action(command, self._obs_timestamp, self.tcp)
+        self._sleep_to_control_rate(step_start)
+
+        # 3. Read the resulting observation (updates self._status).
+        flat = self._read_observation()
+
+        # 4. Reward + termination (raw receive_status() dict as input).
+        reward = self.reward(self._status, command)
+        terminated = self._compute_terminated(self._status)
+        self._t += 1
+        truncated = self._t >= self.cfg.max_traj_length
+
+        info: dict = {}
+        # Server-side intervention: teleop is arbitrated by the ZZK server. When the
+        # status flags policy_interrupted, recover the human's action from the status's
+        # applied command (via the task's intervene_fn, normalized to the policy's
+        # [-1,1]) and surface it as info["intervene_action"], so the actor overrides the
+        # stored action and routes this transition to the demo buffer. Inert until
+        # parts_action is exposed in receive_status() (intervene_fn returns None).
+        if (self._intervene_fn is not None and self._status is not None
+                and self._status.get("policy_interrupted")):
+            a = self._intervene_fn(self, self._status)
+            if a is not None:
+                info["intervene_action"] = np.asarray(a, dtype=np.float32)
+        # TODO[rl-agent]: if learned gripper, set info["grasp_penalty"] here and
+        #   use the hybrid SAC agent (include_grasp_penalty=True) in training.
+        return flat, reward, terminated, truncated, info
+
+    def close(self):
+        # TODO[mmt-zebase]: send a zero/stop command and release the ZZK client.
+        if self.zzk_client is not None and not self.fake_env:
+            try:
+                self._send_action(self._zero_command(), self._obs_timestamp, self.tcp)
+            except Exception:
+                logging.warning("close(): failed to send stop command", exc_info=True)
+
+    # ======================================================================
+    # Observation pipeline
+    # ======================================================================
+    def _read_observation(self) -> dict:
+        """Read one status: set ``self._status`` (the RAW receive_status() dict, which
+        is the reward's input) and return the flat agent observation (state assembled
+        via the task's state_fn from the structured view).
+
+        In fake_env mode there is no robot: return a sampled obs of the right shape.
+        """
+        if self.fake_env:
+            self._status = None
+            return self.observation_space.sample()
+        status = self.zzk_client.receive_status()
+        self._status = status                      # raw dict -> reward input
+        self._obs_timestamp = status.get("timestamp", 0)
+        structured = self.extract_obs_from_zzk_status(status)
+        # TODO[gym-env]: add resized image keys to the obs for the pixel path.
+        return {"state": self._assemble_state(structured)}
+
+    def _assemble_state(self, structured: dict) -> np.ndarray:
+        """Delegate flat-state assembly to the task's ``state_fn``, then add the
+        obs_horizon dim + normalize. The task composes the env's ``*_feature``
+        helpers (see ``config/<task>_config.py::assemble_state``)."""
+        if self._state_fn is None:
+            raise RuntimeError(
+                "No state_fn provided. Pass the task's assemble_state via "
+                "MmtOnlineRlEnv(state_fn=...) (see config/<task>_config.py).")
+        vec = np.asarray(self._state_fn(self, structured), np.float32).reshape(-1)
+        assert vec.shape[0] == self.cfg.state_dim, \
+            f"assemble_state produced dim {vec.shape[0]} != cfg.state_dim {self.cfg.state_dim}"
+        if self.cfg.state_low is not None and self.cfg.state_high is not None:
+            vec = np.clip(vec, np.asarray(self.cfg.state_low, np.float32),
+                          np.asarray(self.cfg.state_high, np.float32))
+        vec = self._normalize_state(vec)
+        return np.expand_dims(vec, 0)   # leading obs_horizon dim (=1 today)
+
+    # --- feature helpers: building blocks a task's assemble_state composes -----
+    def pose_feature(self, structured: dict) -> np.ndarray:
+        """Grasp arm's chassis_T_gripper_tip pose (pose_dim,), or zeros."""
+        p = structured.get("cartesian", {}).get(f"chassis_T_{self.arm}_gripper_tip")
+        return (np.zeros(self.cfg.pose_dim, np.float32) if p is None
+                else np.asarray(p, np.float32)[: self.cfg.pose_dim])
+
+    def twist_feature(self, structured: dict) -> np.ndarray:
+        """EE twist (twist_dim,) via finite-diff of the gripper-tip pose."""
+        return self._finite_diff_twist(self.pose_feature(structured))
+
+    def gripper_feature(self, structured: dict) -> np.ndarray:
+        """Gripper opening scalar(s) (gripper_dim,)."""
+        g = structured.get("gripper", {}).get(self.arm)
+        return np.asarray([0.0 if g is None else g] * self.cfg.gripper_dim, np.float32)
+
+    def ft_feature(self, structured: dict, frame: str = "gripper_tip_in_chassis",
+                   mode: str = "last") -> np.ndarray:
+        """F/T features for the grasp arm in ``frame``, per ``mode``:
+          "last":   latest single measurement        -> (ft_dim,)
+          "mean":   average over the ft_steps buffer  -> (ft_dim,)
+          "window": last ft_steps samples flattened   -> (ft_steps*ft_dim,)
+
+        NOTE: the exposed 200 Hz buffer (``wrench_buffer``) is SENSOR frame only, so
+        "mean"/"window" use it only when ``frame == "sensor"``. For a transformed
+        frame (gripper_tip / gripper_tip_in_chassis) there is no buffer yet, so
+        "mean"/"window" fall back to the latest transformed sample (a valid stand-in
+        under quasi-static contact) with a one-time warning.
+        TODO[mmt-zebase]: add a per-frame (tool / chassis) buffer for true windows.
+        """
+        cfg = self.cfg
+        single = structured.get("wrench", {}).get(frame, {}).get(self.arm)   # transformed single sample
+        buf = structured.get("wrench_buffer", {}).get(self.arm) if frame == "sensor" else None
+
+        def latest() -> np.ndarray:
+            if single is None:
+                return np.zeros(cfg.ft_dim, np.float32)
+            s = np.asarray(single, np.float32)
+            return (s[-1] if s.ndim == 2 else s)[: cfg.ft_dim]
+
+        if mode == "last":
+            return latest()
+        if mode == "mean":
+            if buf is not None:
+                return np.asarray(buf, np.float32)[:, : cfg.ft_dim].mean(axis=0)
+            self._warn_ft_fallback("mean", frame)
+            return latest()
+        if mode == "window":
+            win = np.zeros((cfg.ft_steps, cfg.ft_dim), np.float32)
+            if buf is not None:
+                b = np.asarray(buf, np.float32)[-cfg.ft_steps:, : cfg.ft_dim]
+                win[-b.shape[0]:] = b
+            else:
+                self._warn_ft_fallback("window", frame)
+                win[:] = latest()
+            return win.reshape(-1)
+        raise ValueError(f"ft_feature mode must be last|mean|window, got {mode!r}")
+
+    def _finite_diff_twist(self, pose: np.ndarray) -> np.ndarray:
+        """EE twist via finite-difference of the gripper-tip pose (twist is NOT in
+        the ZZK status). dt = control period. Updates the stored previous pose.
+
+        TODO[rl-agent]: diffs [x,y,z,rx,ry,rz] componentwise, valid only for small
+        per-step rotations. For correct angular velocity use the SO(3) delta (rotvec
+        of R_prev^T @ R_cur / dt), like behavior_action_control's
+        tcp_prev_T_tcp_current. Adequate at 5 Hz small steps.
+        """
+        n = self.cfg.twist_dim
+        if self._prev_pose is None:
+            twist = np.zeros(n, np.float32)
+        else:
+            dt = max(self.control_period, 1e-3)
+            twist = ((pose[:n] - self._prev_pose[:n]) / dt).astype(np.float32)
+        self._prev_pose = pose.copy()
+        return twist
+
+    def _warn_ft_fallback(self, mode: str, frame: str) -> None:
+        """Warn once when a buffer-requiring mode has no F/T buffer in ``frame``."""
+        if not self._ft_fallback_warned:
+            logging.warning(
+                "ft_feature(frame=%r, mode=%r): no F/T buffer in that frame (only a "
+                "sensor-frame buffer is exposed); falling back to the latest sample "
+                "(valid only quasi-statically) until a transformed buffer lands.",
+                frame, mode)
+            self._ft_fallback_warned = True
+
+    def _normalize_state(self, vec: np.ndarray) -> np.ndarray:
+        """Normalize the flat state.
+
+        TODO[rl-agent]: identity today. Plug in fixed per-dimension stats (mean/std
+        or min/max), consistent with the offline dataset, so F/T (~N) and pose (~m)
+        are on comparable scales. hil-serl's proprio LayerNorm helps but does not
+        replace correct input scaling.
+        """
+        return vec
+
+    # --- ZZK status parsing (adapted from OnlineRLTrainer; ptr-local, no vla_foundry) ---
+    @staticmethod
+    def _parse_state(status: dict) -> np.ndarray | None:
+        state = status.get("state")
+        if state is None or getattr(state, "size", 0) == 0:
+            logging.warning("No/empty state in ZZK status")
+            return None
+        state = np.asarray(state, dtype=np.float32)
+        if state.size != ZZK_STATE_ROWS * ZZK_STATE_COLS:
+            logging.warning("Unexpected state size: got %s, expected %s",
+                            state.size, ZZK_STATE_ROWS * ZZK_STATE_COLS)
+            return None
+        return state.reshape(ZZK_STATE_ROWS, ZZK_STATE_COLS)
+
+    @staticmethod
+    def _extract_wrenches(status: dict) -> dict[str, dict[str, np.ndarray]]:
+        frame_keys = {
+            "sensor": "wrench",
+            "gripper_tip": "wrench_at_gripper_tip",
+            "gripper_tip_in_chassis": "wrench_at_gripper_tip_in_chassis",
+        }
+        out: dict[str, dict[str, np.ndarray]] = {}
+        for frame, key in frame_keys.items():
+            arr = status.get(key)
+            if arr is None:
+                continue
+            arr = np.asarray(arr, dtype=np.float32).reshape(2, 6)
+            out[frame] = {"left": arr[WRENCH_ARM_ROW["left"]].copy(),
+                          "right": arr[WRENCH_ARM_ROW["right"]].copy()}
+        return out
+
+    def extract_obs_from_zzk_status(self, status: dict) -> dict:
+        """Parse one raw ZZK status into a structured observation
+        (images / cartesian / joints / gripper / wrench / timestamp).
+
+        Copied from OnlineRLTrainer.extract_obs_from_zzk_status. NOTE: this yields
+        a single-sample wrench and no explicit twist — see the TODOs in
+        ``_assemble_state`` for the fields the flat state additionally needs.
+        """
+        obs: dict = {"timestamp": status.get("timestamp", 0)}
+        cartesian: dict[str, np.ndarray] = {}
+        state = self._parse_state(status)
+        if state is not None:
+            for name, row in STATE_POSE_ROWS.items():
+                cartesian[name] = state[row].copy()
+        obs["cartesian"] = cartesian
+        obs["joints"] = {
+            "sensed_positions": status.get("sensed_joint_positions", {}),
+            "sensed_velocities": status.get("sensed_joint_velocities", {}),
+            "target_positions": status.get("target_joint_positions", {}),
+            "target_velocities": status.get("target_joint_velocities", {}),
+        }
+        obs["gripper"] = {"left": status.get("left_gripper_position"),
+                          "right": status.get("right_gripper_position")}
+        obs["wrench"] = self._extract_wrenches(status)
+        # 200 Hz F/T window (sensor frame) if the client exposes it. Used by
+        # _ft_features in "window"/"mean" mode; None until the colleague's bridge
+        # patch lands (then "window" mode activates).
+        # TODO[mmt-zebase]: transform each buffered sample into cfg.ft_frame
+        #   (gravity-aligned) to match the reward; today it is raw sensor frame.
+        obs["wrench_buffer"] = {"left": status.get("left_arm_wrench_buffer"),
+                                "right": status.get("right_arm_wrench_buffer")}
+        # TODO[gym-env]: image extraction for the pixel path (see OnlineRLTrainer).
+        return obs
+
+    def get_observation(self) -> dict:
+        """Receive one raw ZZK status and return the STRUCTURED observation
+        (images/cartesian/joints/gripper/wrench/timestamp).
+
+        This is the low-level read used by the hardware smoke tests
+        (test_command_sending / test_success_identifier). The RL loop uses
+        reset()/step() instead, which return the flat agent observation.
+        Supersedes OnlineRLTrainer.get_observation.
+        """
+        return self.extract_obs_from_zzk_status(self.zzk_client.receive_status())
+
+    # ======================================================================
+    # Action pipeline
+    # ======================================================================
+    def _zero_command(self) -> dict:
+        """A stop command for the velocity path: zero arm TCP twist."""
+        return {f"{self.arm}_arm": [0.0] * 6}
+
+    def _send_action(self, command: dict, observation_timestamp: int, tcp: str) -> None:
+        """Dispatch a task-prepared command to the matching ZZK send path, chosen by
+        ``cfg.command_mode``: "velocity" -> :meth:`_send_command` (reference twist),
+        "position" -> :meth:`_send_position_command` (reference pose)."""
+        if self.cfg.command_mode == "velocity":
+            self._send_command(command, observation_timestamp, tcp)
+        else:  # "position"
+            self._send_position_command(command, tcp)
+
+    def _send_command(self, command: dict, observation_timestamp: int, tcp: str) -> None:
+        """VELOCITY path: ``command`` is the reference TWIST fed to the admittance
+        controller (``{arm: [vx,vy,vz,wx,wy,wz]}``). Pads the compliance F/T targets,
+        then calls ``zzk_client.send_command()``. Mirrors OnlineRLTrainer.send_action /
+        mmt_inference_policy._run_episode_velocity."""
+        if self.enable_compliance:
+            command = self._pad_arm_actions_for_compliance(command)
+        self.zzk_client.send_command([command], observation_timestamp, tool_center_point=tcp)
+
+    def _send_position_command(self, command: dict, tcp: str) -> None:
+        """POSITION path: ``command`` is the reference POSE fed to the admittance
+        controller — ``{arm: {"pose": [x,y,z,rx,ry,rz], "reference_frame": <0|1|2>}}``
+        (or a bare 6-vec pose; reference_frame defaults to chassis). Calls
+        ``zzk_client.send_position_command()``. Mirrors
+        mmt_inference_policy.step_position_action / send_position_command.
+
+        A position-mode task builds this in its ``denormalize_action`` by integrating
+        the denormalized velocity from the current pose, e.g.
+        ``next_pose = env.current_ee_pose() + velocity * (1 / cfg.control_hz)``.
+        TODO[mmt-zebase]: confirm the reference_frame convention + whether the position
+        path also needs compliance F/T targets.
+        """
+        self.zzk_client.send_position_command(command, tool_center_point=tcp)
+
+    def current_ee_pose(self) -> np.ndarray:
+        """Current grasp-arm gripper-tip pose ``[x,y,z,rx,ry,rz]`` from the last raw
+        status — for position-mode tasks integrating velocity -> next pose. Zeros if
+        unavailable (e.g. before the first observation)."""
+        state = None if self._status is None else self._parse_state(self._status)
+        if state is None:
+            return np.zeros(self.cfg.pose_dim, np.float32)
+        row = STATE_POSE_ROWS[f"chassis_T_{self.arm}_gripper_tip"]
+        return state[row][: self.cfg.pose_dim].astype(np.float32)
+
+    def send_action(self, action: dict, observation_timestamp: int,
+                    tool_center_point: str = "gripper_tip") -> None:
+        """Public single-step command send for the low-level hardware tests.
+        The RL loop uses step(); this mirrors OnlineRLTrainer.send_action."""
+        self._send_action(action, observation_timestamp, tool_center_point)
+
+    _COMPLIANCE_ARM_KEYS = ("left_arm", "right_arm",
+                            "left_arm_at_gripper_tip", "right_arm_at_gripper_tip")
+
+    def _pad_arm_actions_for_compliance(self, action: dict) -> dict:
+        """Pad each arm command to 12 dims (last 6 = F/T targets, zeros).
+        Copied from OnlineRLTrainer / mmt_inference_policy.step_action (:810)."""
+        padded = dict(action)
+        for key in self._COMPLIANCE_ARM_KEYS:
+            if key in padded:
+                vec = list(padded[key])
+                if len(vec) < 12:
+                    vec = vec + [0.0] * (12 - len(vec))
+                padded[key] = vec
+        return padded
+
+    # ======================================================================
+    # Control rate / motion completion (adapted from mmt_inference_policy)
+    # ======================================================================
+    def _sleep_to_control_rate(self, step_start: float) -> None:
+        """Sleep the REMAINDER of the control period after compute.
+        Adapted from mmt_inference_policy._run_episode_velocity (:906)."""
+        sleep_time = max(0.0, self.control_period - (time.time() - step_start))
+        time.sleep(sleep_time)
+
+    def _wait_for_motion_complete(self, timeout: float = 1.0, poll: float = 0.05) -> dict:
+        """Poll ZZK status until motion completes; adapted from
+        mmt_inference_policy._wait_for_motion_complete (:850).
+
+        TODO[mmt-zebase]: only relevant if delta_pose is sent as a move-and-wait
+        position command. Uses zzk_client.navigation_running / parts_actions_running.
+        """
+        start, status = time.time(), None
+        while time.time() - start < timeout:
+            status = self.zzk_client.receive_status()
+            if (not self.zzk_client.navigation_running
+                    and not self.zzk_client.parts_actions_running):
+                return status
+            time.sleep(poll)
+        logging.warning("Motion did not complete within %.1fs", timeout)
+        return status
+
+    # ======================================================================
+    # Reward / termination / safety / interventions
+    # ======================================================================
+    def reward(self, status: dict | None, action: dict | None = None) -> float:
+        """Task-agnostic reward: delegate to the injected SuccessReward, passing the
+        RAW receive_status() dict. Returns 0.0 when no reward_fn is set or in fake_env."""
+        if self.reward_fn is None or status is None:
+            return 0.0
+        return float(self.reward_fn.reward(status, action))
+
+    def _compute_terminated(self, status: dict | None) -> bool:
+        """True on task success (early episode end with reward).
+
+        Uses the reward classifier's ``is_success`` on the RAW receive_status() dict.
+        This (task outcome) is distinct from truncation (time limit).
+        """
+        if self.reward_fn is None or status is None:
+            return False
+        try:
+            return bool(self.reward_fn.is_success(status))
+        except NotImplementedError:
+            return False
+
+    def _is_safe(self, command: dict, status: dict | None) -> bool:
+        """Workspace + force safety gate on the commanded motion, from the RAW status.
+
+        TODO[mmt-zebase]: check the current EE position against
+        cfg.workspace_lo/hi and |F| against cfg.max_force_n; return False to trip.
+        Today: always safe (no-op) — DO NOT run on hardware until implemented.
+        """
+        return True
+
+    # ======================================================================
+    # ZZK connection (adapted from OnlineRLTrainer.__init__)
+    # ======================================================================
+    def _connect_zzk(self, zzk_api_client_path, robot_hostname, robot_port):
+        if not zzk_api_client_path:
+            raise ValueError("zzk_api_client_path is required when fake_env=False.")
+        self.zzk_api_client_path = zzk_api_client_path
+        sys.path.insert(0, zzk_api_client_path)
+        logging.info("Added zzk_api_client path to sys.path: %s", zzk_api_client_path)
+        try:
+            import zzk_api_client
+        except ImportError:
+            logging.error("Failed to import zzk_api_client from %s.", zzk_api_client_path)
+            raise
+        self.zzk_client = zzk_api_client.ZzkApiClient(
+            robot_hostname, port=robot_port, file_path=zzk_api_client_path)
+        # C extension may reset SIGINT; Python handlers cannot interrupt blocking
+        # receive_status(). SIG_DFL lets Ctrl+C kill the process directly.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        logging.info("Connected to ZZK API at %s:%d", robot_hostname, robot_port)

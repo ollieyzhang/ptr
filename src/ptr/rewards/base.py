@@ -1,14 +1,18 @@
 """Task-agnostic success-reward interface.
 
 Each task defines its own reward by subclassing :class:`SuccessReward`, sharing
-this structure so the training loop stays task-agnostic: ``OnlineRLTrainer``
-holds a ``SuccessReward`` and calls ``reset()`` / ``reward()`` without knowing
-which task it is. A concrete reward estimates ``P(success | obs)`` either with a
+this structure so the training loop stays task-agnostic: ``MmtOnlineRlEnv`` holds
+a ``SuccessReward`` and calls ``reset()`` / ``reward()`` without knowing which
+task it is. A concrete reward estimates ``P(success | obs)`` either with a
 heuristic or an offline-learned function.
 
-Observation format: the structured dict produced by
-``OnlineRLTrainer.extract_obs_from_zzk_status`` (keys: ``images``, ``cartesian``,
-``joints``, ``gripper``, ``wrench``, ``timestamp``).
+Observation format: the RAW dict returned by
+``zzk_api_client.ZzkApiClient.receive_status()`` — the full status, e.g. the
+(11,6) pose ``state``; ``wrench`` / ``wrench_at_gripper_tip`` /
+``wrench_at_gripper_tip_in_chassis`` as ``(2,6)`` (row 0 = left, 1 = right);
+``left/right_arm_wrench_buffer`` ``(N,6)``; ``left/right_gripper_position``; joint
+statuses; images; timestamps; command/intervention flags. A reward reads whatever
+keys it needs.
 """
 from __future__ import annotations
 
