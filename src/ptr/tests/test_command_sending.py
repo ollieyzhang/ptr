@@ -39,7 +39,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from src.ptr.config.robot_config import add_robot_args, resolve_robot_params
-from src.ptr.training.mmt_online_rl import OnlineRLTrainer
+from src.ptr.envs.mmt_online_rl_env import MmtEnvConfig, MmtOnlineRlEnv
 
 # 6-vec layout: [vx, vy, vz, wx, wy, wz]
 POS_AXES = [("vx", 0), ("vy", 1), ("vz", 2)]
@@ -107,10 +107,11 @@ def main():
     cfg = resolve_robot_params(args)  # CLI > env > configs/mmt/robots.yaml > default
     args.arm = cfg["arm"]             # resolved arm used by run_phase / stop below
     print(f"[robot] {cfg['robot']} @ {cfg['robot_hostname']}:{cfg['robot_port']} arm={cfg['arm']}")
-    trainer = OnlineRLTrainer(
+    trainer = MmtOnlineRlEnv(
+        MmtEnvConfig(arm=cfg["arm"]), fake_env=False,
         zzk_api_client_path=cfg["zzk_api_client_path"],
         robot_hostname=cfg["robot_hostname"], robot_port=cfg["robot_port"],
-        device="cpu", cameras=(), enable_compliance=args.enable_compliance,
+        enable_compliance=args.enable_compliance,
     )
 
     print(f"\nCommand-sending test | arm={args.arm} tcp={args.tcp} "
