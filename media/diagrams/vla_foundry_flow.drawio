@@ -1,0 +1,178 @@
+<mxfile host="app.diagrams.net">
+  <diagram name="vla-foundry-flow" id="vlaFoundryFlow01">
+    <mxGraphModel grid="1" page="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" pageScale="1" pageWidth="1700" pageHeight="1040" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <!-- config / registry spine -->
+        <mxCell id="cfg" parent="1" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#f5f5f5;strokeColor=#999999;fontStyle=2;fontSize=12;" value="config &amp; registry spine · draccus TrainExperimentParams {model · data · hparams · distributed · ema}  ·  create_model() @register_model / @register_batch_handler  ·  --resolve_configs">
+          <mxGeometry x="20" y="10" width="1620" height="40" as="geometry" />
+        </mxCell>
+
+        <!-- ============ SWIMLANE 1: DATA ============ -->
+        <mxCell id="D" parent="1" vertex="1" style="swimlane;rounded=1;whiteSpace=wrap;html=1;startSize=30;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;fontSize=13;verticalAlign=top;" value="data · WebDataset + RoboticsProcessor">
+          <mxGeometry x="20" y="70" width="380" height="740" as="geometry" />
+        </mxCell>
+        <mxCell id="d1" parent="D" vertex="1" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=11;" value="S3 dataset&#xa;shard_*.tar + manifest.jsonl + stats.json">
+          <mxGeometry x="30" y="46" width="320" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="d2" parent="D" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=11;" value="get_datastring_input()&#xa;shard select · dataset_weighting → RandomMix">
+          <mxGeometry x="20" y="122" width="340" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="d3" parent="D" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=11;" value="WebDataset pipeline&#xa;shuffle → split_by_node/worker → untar → decode + augment">
+          <mxGeometry x="20" y="186" width="340" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="d4" parent="D" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=11;" value="extract_robotics_fields&#xa;select action/proprio fields · crop T = past+1+future · batched">
+          <mxGeometry x="20" y="258" width="340" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="d5" parent="D" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=11;" value="RoboticsProcessor.process_inputs&#xa;apply_chat_template · tokenize · resize images · normalize(stats)">
+          <mxGeometry x="20" y="330" width="340" height="62" as="geometry" />
+        </mxCell>
+        <mxCell id="d6" parent="D" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=11;" value="add_action_and_proprioception_fields&#xa;actions = cat(action_fields) · proprioception = cat(proprio_fields)[:past+1]">
+          <mxGeometry x="20" y="406" width="340" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="d7" parent="D" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d4e6ff;strokeColor=#6c8ebf;fontStyle=1;fontSize=11;" value="batch dict&#xa;input_ids [B,L] · attention_mask · pixel_values [B,N,C,H,W]&#xa;actions [B,T,Da] · proprioception [B,P,Dp]&#xa;past_mask/future_mask [B,T] · point_cloud [B,T,N,6]">
+          <mxGeometry x="20" y="478" width="340" height="104" as="geometry" />
+        </mxCell>
+
+        <!-- ============ SWIMLANE 2: MODEL ============ -->
+        <mxCell id="M" parent="1" vertex="1" style="swimlane;rounded=1;whiteSpace=wrap;html=1;startSize=30;fillColor=#d5e8d4;strokeColor=#82b366;fontStyle=1;fontSize=13;verticalAlign=top;" value="model · create_model (ViT + LLM → action head)">
+          <mxGeometry x="430" y="70" width="400" height="740" as="geometry" />
+        </mxCell>
+        <mxCell id="m1" parent="M" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=11;" value="Vision-Language backbone&#xa;ViT patches --masked_scatter→ LLM token stream&#xa;(VLM native/HF · CLIP · ViT-only)">
+          <mxGeometry x="20" y="46" width="360" height="66" as="geometry" />
+        </mxCell>
+        <mxCell id="m2" parent="M" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=11;" value="conditioning embeddings [B, N, D]&#xa;VLM: action-token probe · CLIP: text+img · ViT: patches">
+          <mxGeometry x="20" y="128" width="360" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="m3" parent="M" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#eaf5e9;strokeColor=#82b366;fontSize=11;" value="Action head A — DiffusionPolicy (2D)&#xa;[cond] + [proprio] + [noisy action] tokens&#xa;→ denoiser Transformer → predicted ε / velocity">
+          <mxGeometry x="20" y="198" width="360" height="74" as="geometry" />
+        </mxCell>
+        <mxCell id="m4" parent="M" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#eaf5e9;strokeColor=#82b366;fontSize=11;" value="Action head B — ManiFlow (3D)&#xa;DP3Encoder(point_cloud + proprio)&#xa;→ DiTX (cross-attn + adaLN(t)) → flow velocity">
+          <mxGeometry x="20" y="286" width="360" height="74" as="geometry" />
+        </mxCell>
+        <mxCell id="m5" parent="M" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=11;" value="scheduler · DDPM / Flow-Matching&#xa;add_noise(x0,ε,t) · step (DDPM posterior / Euler)">
+          <mxGeometry x="20" y="374" width="360" height="52" as="geometry" />
+        </mxCell>
+        <mxCell id="m6" parent="M" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#cfe8cd;strokeColor=#82b366;fontStyle=1;fontSize=11;" value="action chunk [B, T, action_dim]&#xa;generate_actions() — N denoise / ODE steps&#xa;(past pinned, future denoised)">
+          <mxGeometry x="20" y="440" width="360" height="66" as="geometry" />
+        </mxCell>
+
+        <!-- ============ SWIMLANE 3: TRAINING / CLUSTER ============ -->
+        <mxCell id="T" parent="1" vertex="1" style="swimlane;rounded=1;whiteSpace=wrap;html=1;startSize=30;fillColor=#ffe6cc;strokeColor=#d79b00;fontStyle=1;fontSize=13;verticalAlign=top;" value="training · main.py + train.py (FSDP2)">
+          <mxGeometry x="860" y="70" width="380" height="740" as="geometry" />
+        </mxCell>
+        <mxCell id="t1" parent="T" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=11;" value="main.py&#xa;checkpoint-window loop&#xa;budget = total_train_samples / num_checkpoints">
+          <mxGeometry x="20" y="46" width="340" height="62" as="geometry" />
+        </mxCell>
+        <mxCell id="t2" parent="T" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=11;" value="train.py · inner step&#xa;batch_handler.compute_loss (ε / velocity target)&#xa;grad-accum → autocast → clip → optimizer → EMA">
+          <mxGeometry x="20" y="124" width="340" height="74" as="geometry" />
+        </mxCell>
+        <mxCell id="t3" parent="T" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=11;" value="FSDP2 fully_shard / DDP&#xa;identity: global = accum · world · per_gpu&#xa;precision amp_bf16 / pure_bf16 / fp32">
+          <mxGeometry x="20" y="214" width="340" height="68" as="geometry" />
+        </mxCell>
+        <mxCell id="t4" parent="T" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe0b3;strokeColor=#d79b00;fontSize=11;" value="scale-out&#xa;single-GPU → torchrun (N GPU/node) → SageMaker&#xa;(p4de / p5, instance_count × 8 GPU)">
+          <mxGeometry x="20" y="298" width="340" height="66" as="geometry" />
+        </mxCell>
+        <mxCell id="t5" parent="T" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=11;" value="EMA weights (consistency / eval)&#xa;wandb: samples_per_sec_per_gpu · loss">
+          <mxGeometry x="20" y="380" width="340" height="52" as="geometry" />
+        </mxCell>
+        <mxCell id="t6" parent="T" vertex="1" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;fillColor=#ffe0b3;strokeColor=#d79b00;fontStyle=1;fontSize=11;" value="checkpoint → S3 (remote_sync)&#xa;config.yaml · checkpoint_*.pt · ema_*.pt&#xa;+ data cursors (resume)">
+          <mxGeometry x="20" y="448" width="340" height="86" as="geometry" />
+        </mxCell>
+
+        <!-- ============ SWIMLANE 4: INFERENCE / EVAL / DEPLOY ============ -->
+        <mxCell id="I" parent="1" vertex="1" style="swimlane;rounded=1;whiteSpace=wrap;html=1;startSize=30;fillColor=#e1d5e7;strokeColor=#9673a6;fontStyle=1;fontSize=13;verticalAlign=top;" value="inference · sim-eval · deploy">
+          <mxGeometry x="1270" y="70" width="380" height="740" as="geometry" />
+        </mxCell>
+        <mxCell id="i1" parent="I" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;fontSize=11;" value="inference_policy.py&#xa;create_model(load_pretrained=False) + load ckpt (EMA)&#xa;+ RoboticsProcessor (same normalizer)">
+          <mxGeometry x="20" y="46" width="340" height="66" as="geometry" />
+        </mxCell>
+        <mxCell id="i2" parent="I" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;fontSize=11;" value="generate_actions(num_flow_steps, open_loop, guidance)&#xa;→ normalizer.denormalize_tensor → metric action chunk">
+          <mxGeometry x="20" y="128" width="340" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="i3" parent="I" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;fontSize=11;" value="gRPC policy server (:50051)&#xa;MultiarmObservation ↔ PosesAndGrippers (robot_gym)">
+          <mxGeometry x="20" y="198" width="340" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="i4" parent="I" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f2ecf7;strokeColor=#9673a6;fontSize=11;" value="sim rollout&#xa;Drake/Anzu (LBM) · LIBERO · RoboCasa · RoboSuite · CALVIN&#xa;run_eval.py / run_evaluation.py">
+          <mxGeometry x="20" y="266" width="340" height="66" as="geometry" />
+        </mxCell>
+        <mxCell id="i5" parent="I" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f2ecf7;strokeColor=#9673a6;fontSize=11;" value="real robot&#xa;mmt_inference_policy.py → ZZK API&#xa;(Isaac Sim / hardware)">
+          <mxGeometry x="20" y="346" width="340" height="62" as="geometry" />
+        </mxCell>
+        <mxCell id="i6" parent="I" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5c4e0;strokeColor=#9673a6;fontStyle=1;fontSize=11;" value="success rate + CIs (stats.py · STEP test)&#xa;leaderboard / dashboard (DynamoDB)">
+          <mxGeometry x="20" y="422" width="340" height="56" as="geometry" />
+        </mxCell>
+
+        <!-- ===== intra-lane arrows (DATA) ===== -->
+        <mxCell id="ed1" parent="1" source="d1" target="d2" edge="1" style="endArrow=block;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="ed2" parent="1" source="d2" target="d3" edge="1" style="endArrow=block;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="ed3" parent="1" source="d3" target="d4" edge="1" style="endArrow=block;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="ed4" parent="1" source="d4" target="d5" edge="1" style="endArrow=block;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="ed5" parent="1" source="d5" target="d6" edge="1" style="endArrow=block;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="ed6" parent="1" source="d6" target="d7" edge="1" style="endArrow=block;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <!-- ===== intra-lane arrows (MODEL) ===== -->
+        <mxCell id="em1" parent="1" source="m1" target="m2" edge="1" style="endArrow=block;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="em2" parent="1" source="m2" target="m3" edge="1" style="endArrow=block;html=1;rounded=1;" value="2D img+text"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="em3" parent="1" source="m2" target="m4" edge="1" style="endArrow=block;html=1;rounded=1;dashed=1;" value="3D pcd"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="em4" parent="1" source="m3" target="m5" edge="1" style="endArrow=none;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="em5" parent="1" source="m4" target="m5" edge="1" style="endArrow=none;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="em6" parent="1" source="m5" target="m6" edge="1" style="endArrow=block;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <!-- ===== intra-lane arrows (TRAINING) ===== -->
+        <mxCell id="et1" parent="1" source="t1" target="t2" edge="1" style="endArrow=block;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="et2" parent="1" source="t2" target="t3" edge="1" style="endArrow=block;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="et3" parent="1" source="t3" target="t4" edge="1" style="endArrow=none;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="et4" parent="1" source="t2" target="t5" edge="1" style="endArrow=none;html=1;rounded=1;dashed=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="et5" parent="1" source="t2" target="t6" edge="1" style="endArrow=block;html=1;rounded=1;" value="per checkpoint"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <!-- ===== intra-lane arrows (INFERENCE) ===== -->
+        <mxCell id="ei1" parent="1" source="i1" target="i2" edge="1" style="endArrow=block;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="ei2" parent="1" source="i2" target="i3" edge="1" style="endArrow=block;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="ei3" parent="1" source="i3" target="i4" edge="1" style="endArrow=block;html=1;rounded=1;" value="gRPC"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="ei4" parent="1" source="i2" target="i5" edge="1" style="endArrow=block;html=1;rounded=1;dashed=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="ei5" parent="1" source="i4" target="i6" edge="1" style="endArrow=block;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="ei6" parent="1" source="i5" target="i6" edge="1" style="endArrow=block;html=1;rounded=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <!-- ===== cross-lane arrows ===== -->
+        <mxCell id="x1" parent="1" source="d7" target="m1" edge="1" style="endArrow=block;html=1;strokeWidth=2;fontSize=11;fontStyle=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="x2" parent="1" source="m6" target="t2" edge="1" style="endArrow=block;html=1;strokeWidth=2;fontSize=11;fontStyle=1;" value="prediction → loss"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="x3" parent="1" source="t2" target="m1" edge="1" style="endArrow=block;html=1;dashed=1;fontSize=10;exitX=0;exitY=0;entryX=1;entryY=0;" value="backward: optimizer updates params"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="x4" parent="1" source="t6" target="i1" edge="1" style="endArrow=block;html=1;strokeWidth=2;fontSize=11;fontStyle=1;" value="checkpoint (S3)"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="x5" parent="1" source="i1" target="m6" edge="1" style="endArrow=block;html=1;dashed=1;fontSize=10;" value="reuse create_model + generate_actions"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="x6" parent="1" source="i2" target="d5" edge="1" style="endArrow=block;html=1;dashed=1;fontSize=10;" value="reuse RoboticsProcessor (denormalize)"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <!-- config spine dashed links -->
+        <mxCell id="c1" parent="1" source="cfg" target="D" edge="1" style="endArrow=open;html=1;dashed=1;strokeColor=#999999;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="c2" parent="1" source="cfg" target="M" edge="1" style="endArrow=open;html=1;dashed=1;strokeColor=#999999;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="c3" parent="1" source="cfg" target="T" edge="1" style="endArrow=open;html=1;dashed=1;strokeColor=#999999;"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="c4" parent="1" source="cfg" target="I" edge="1" style="endArrow=open;html=1;dashed=1;strokeColor=#999999;"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <!-- explicit 3D data path: point cloud → ManiFlow head -->
+        <mxCell id="x7" parent="1" source="d7" target="m4" edge="1" style="endArrow=block;html=1;dashed=1;strokeColor=#9673a6;fontColor=#9673a6;fontSize=10;fontStyle=1;" value="point_cloud [B,T,N,6] (3D path)"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <!-- ===== MODALITY CALLOUT (which modality enters where) ===== -->
+        <mxCell id="ML" parent="1" vertex="1" style="swimlane;rounded=1;whiteSpace=wrap;html=1;startSize=28;fillColor=#fff2cc;strokeColor=#d6b656;fontStyle=1;fontSize=13;verticalAlign=top;" value="modalities · where each one enters the model">
+          <mxGeometry x="20" y="830" width="1620" height="190" as="geometry" />
+        </mxCell>
+        <mxCell id="ml1" parent="ML" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;fontSize=11;align=left;spacingLeft=8;" value="&lt;b&gt;vision&lt;/b&gt;&#xa;pixel_values [B,N,C,H,W]&#xa;→ ViT patches → (masked_scatter)&#xa;   into LLM token stream">
+          <mxGeometry x="20" y="40" width="300" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="ml2" parent="ML" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;fontSize=11;align=left;spacingLeft=8;" value="&lt;b&gt;language&lt;/b&gt;&#xa;input_ids [B,L]&#xa;→ LLM token stream&#xa;   (task instruction; T5 for ManiFlow)">
+          <mxGeometry x="336" y="40" width="300" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="ml3" parent="ML" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontSize=11;align=left;spacingLeft=8;" value="&lt;b&gt;proprioception incl. FORCE/TORQUE&lt;/b&gt;&#xa;lowdim fields → proprioception [B,past+1,Dp]&#xa;→ proprio token(s) (DiffusionPolicy)&#xa;→ state-MLP (ManiFlow DP3Encoder)&#xa;F/T is just lowdim fields in action/proprio_fields">
+          <mxGeometry x="652" y="40" width="320" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="ml4" parent="ML" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=11;align=left;spacingLeft=8;" value="&lt;b&gt;point cloud (3D)&lt;/b&gt;&#xa;point_cloud [B,T,N,6]&#xa;→ DP3Encoder (PointNet)&#xa;→ ManiFlow only (dashed purple path)">
+          <mxGeometry x="988" y="40" width="300" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="ml5" parent="ML" vertex="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=11;align=left;spacingLeft=8;" value="&lt;b&gt;action&lt;/b&gt;&#xa;actions [B,T,action_dim]&#xa;→ training target (noise / velocity)&#xa;→ generate_actions() output chunk&#xa;past pinned · future denoised (chunking)">
+          <mxGeometry x="1304" y="40" width="300" height="130" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

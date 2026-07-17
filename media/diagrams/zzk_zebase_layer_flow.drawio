@@ -1,0 +1,244 @@
+<mxfile host="65bd71144e">
+    <diagram name="zzk-zebase-layer" id="zzkZebaseLayerFlow">
+        <mxGraphModel dx="1682" dy="553" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1850" pageHeight="1720" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="title" value="ZZK / mmt_zebase — online-RL communication &amp; control layer   (expands the &quot;real robot&quot; lane of rl_env_flow)" style="text;html=1;fontSize=18;fontStyle=1;align=left;verticalAlign=middle;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="8" width="1400" height="26" as="geometry"/>
+                </mxCell>
+                <mxCell id="L1" value="RL agent · online-RL host (external, Python)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;fontSize=13;verticalAlign=top;align=left;spacingLeft=12;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="40" width="1120" height="180" as="geometry"/>
+                </mxCell>
+                <mxCell id="L2" value="ZZK API server · zzk_api_server_module.cc   (TCP :8888 · translator + policy gate)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontStyle=1;fontSize=13;verticalAlign=top;align=left;spacingLeft=12;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="250" width="1120" height="230" as="geometry"/>
+                </mxCell>
+                <mxCell id="L3" value="behavior_control_module.cc · 200 Hz servo loop   (kCycleTimeSeconds = 1/200)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontStyle=1;fontSize=13;verticalAlign=top;align=left;spacingLeft=12;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="510" width="1120" height="250" as="geometry"/>
+                </mxCell>
+                <mxCell id="L4" value="joints_control (hardware bridge) + robot" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontStyle=1;fontSize=13;verticalAlign=top;align=left;spacingLeft=12;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="790" width="1120" height="130" as="geometry"/>
+                </mxCell>
+                <mxCell id="R" value="Human intervention · SpaceMouse teleop" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontStyle=1;fontSize=13;verticalAlign=top;align=left;spacingLeft=12;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="1200" y="40" width="540" height="880" as="geometry"/>
+                </mxCell>
+                <mxCell id="P" value="Perception (Phase 2 — cameras not wired into the loop yet)" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#d0ebe6;strokeColor=#2d7d6f;fontStyle=1;fontSize=13;verticalAlign=top;align=left;spacingLeft=12;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="950" width="1700" height="190" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_rl" value="RL policy loop (actor)&#xa;act → env.step → store transition&#xa;(SAC / RLPD, external)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;" parent="1" vertex="1">
+                    <mxGeometry x="90" y="100" width="250" height="90" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_client" value="ZzkApiClient · zzk_api_client.py&#xa;★ send_command(actions, observation_timestamp) :365&#xa;★ receive_status() → observation dict :240&#xa;★ ready_for_policy :360&#xa;ctypes → zzk_api_ctypes_client.so → zzk_api_client.cc (ReadLoop caches latest :35)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="430" y="90" width="690" height="110" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_poll" value="PollTcpBridge :314&#xa;dispatch by payload name" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="90" y="305" width="185" height="64" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_gate" value="Policy gate :322–327&#xa;if !ready_for_policy&#xa;⇒ DROP motion cmd" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontStyle=1;" parent="1" vertex="1">
+                    <mxGeometry x="300" y="305" width="185" height="64" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_cmd" value="HandleZzkApiCommand :499&#xa;→ PublishBehaviorCommand :747&#xa;compliance gains applied :839–847" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="515" y="305" width="270" height="64" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_status" value="PublishStatus :1005&#xa;assemble ZzkApiStatus:&#xa;• EE / part poses (state 11×6)&#xa;• sensed/target joint pos + vel&#xa;• F/T wrench (sensor / gripper-tip)&#xa;• item bounding boxes · rgb / depth&#xa;• ready_for_policy · timestamps&#xa;trigger = depth image / SpoofData :990" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="815" y="287.5" width="305" height="155" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_bccmd" value="HandleBehaviorCommand :156&#xa;kAction → SetPartsAction :206&#xa;(sets TARGET only — async)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;" parent="1" vertex="1">
+                    <mxGeometry x="50" y="580" width="250" height="85" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_bcloop" value="HandleJointsStatus → UpdateBehaviorStatus :257    (runs every 200 Hz cycle)&#xa;&#xa;• F/T ingest + gravity comp + tare :354–429&#xa;• behavior_control_-&gt;Update() :445   ← admittance law + differential IK&#xa;• pack &amp; publish JointsCommand :448–478&#xa;&#xa;watchdog :245 (abort if JointsStatus stalls) · RT overrun assert :499" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="375" y="545" width="435" height="160" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_bclaw" value="Hybrid Cartesian / admittance ctrl&#xa;(mmt_behavior, external dep)&#xa;&#xa;a = a_ref + G_f(F−F*) − G_x(x−x*) − G_v(v−v*)&#xa;&#xa;ComputeHybridCartesianVelocity :203&#xa;IK: QP velocity (OSQP) differential IK&#xa;solver select: CreateBehaviorControl :443" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8f2fb;strokeColor=#9673a6;align=left;spacingLeft=10;dashed=1;" parent="1" vertex="1">
+                    <mxGeometry x="850" y="542.5" width="295" height="160" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_servo" value="joints_control (HW bridge)&#xa;joint servo · actuators · gripper" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#666666;" parent="1" vertex="1">
+                    <mxGeometry x="375" y="825" width="300" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_ft" value="F/T sensors → wrench&#xa;(carried inside joints_status)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#666666;" parent="1" vertex="1">
+                    <mxGeometry x="760" y="825" width="250" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_sm" value="3Dconnexion SpaceMouse (device)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontStyle=1;" parent="1" vertex="1">
+                    <mxGeometry x="1240" y="100" width="450" height="46" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_snd" value="spacenavd daemon · spacenavd_process.cc&#xa;(keeps daemon alive — publishes no channel)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;" parent="1" vertex="1">
+                    <mxGeometry x="1240" y="168" width="450" height="52" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_tmod" value="teleop_module.cc&#xa;WaitForEvent :550 → AddAction :658–679&#xa;→ 6-D twist  frame_V_tcp_targets  (scaled + deadbanded)&#xa;compliance toggle: HandleTeleopConfig :297 / 601–604" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="1240" y="242" width="450" height="98" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_ma" value="Mode A: --target-behavior-direct&#xa;→ behavior_command  (OVERRIDES policy)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontStyle=1;" parent="1" vertex="1">
+                    <mxGeometry x="1240" y="364" width="450" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_mb" value="Mode B: default&#xa;→ zzk_api_command  (routed via API server)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;" parent="1" vertex="1">
+                    <mxGeometry x="1240" y="434" width="450" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_tgate" value="joystick_module / task (lpp)&#xa;→ zzk_teleop_mode :736&#xa;sets ready_for_policy gate (kLppTaskTeleop / kLppTaskCompleted)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;" parent="1" vertex="1">
+                    <mxGeometry x="1240" y="536" width="450" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_tnote" value="Arbitration = policy GATE  +  LAST-WRITER-WINS on behavior_command.&#xa;No blending mux — the most-recent command wins.&#xa;Closing the gate (kLppTaskCompleted) injects a kStop and cancels queued policy actions :536–544." style="rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#f5f5f5;strokeColor=#999999;fontStyle=2;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="1240" y="632" width="450" height="92" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_cam" value="Basler&#xa;cameras" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="70" y="1018" width="110" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_rect" value="stereo_rectifier&#xa;GPU rectify/debayer" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="210" y="1018" width="150" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_stereo" value="stereo&#xa;learned depth (TensorRT)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="390" y="1018" width="160" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_depth" value="stereo_depth_image_*&#xa;RGB + depth + disparity&#xa;+ robot_T_camera" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#eafaf6;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="580" y="1010" width="175" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_pose" value="pose_estimation :55&#xa;SE(3) demonstrated_T_current&#xa;(GPU exhaustive search — not ICP)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="790" y="982" width="245" height="52" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_seg" value="metal_parts_segmenter :58&#xa;per-pixel instance/class masks (TensorRT)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="790" y="1050" width="245" height="52" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_items" value="items_detector&#xa;→ item_bounding_boxes" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="1070" y="982" width="210" height="52" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_apinote" value="→ ZzkApiStatus surfaces:&#xa;rgb / depth / intrinsics / robot_T_camera + item_bounding_boxes.&#xa;Metal-part MASKS &amp; POSE not exposed yet (extend the struct to add them)." style="rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#f5f5f5;strokeColor=#999999;fontStyle=2;align=left;spacingLeft=8;" parent="1" vertex="1">
+                    <mxGeometry x="1070" y="1046" width="600" height="72" as="geometry"/>
+                </mxCell>
+                <mxCell id="legend" value="Legend:   ── solid = command / forward path      ┄ dashed = status feedback &amp; aux (config, gate, perception)      ★ = key RL entry point&#xa;Edge labels = channel name (message type) + file:line.   Lanes = processes supervised by process_control.   All references are clickable file:line in mmt_zebase." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#333333;align=left;spacingLeft=12;fontSize=12;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="1150" width="1700" height="60" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_rl_client" value="step(action) / obs · reward" style="endArrow=block;startArrow=block;html=1;rounded=1;fontSize=10;" parent="1" source="n_rl" target="n_client" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_client_poll" value="TCP :8888  ⟶  zzk_api_command&#xa;(ZzkApiCommand + observation_timestamp)" style="endArrow=block;html=1;rounded=1;strokeWidth=2;fontSize=10;fontStyle=1;exitX=0.1;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" parent="1" source="n_client" target="n_poll" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_poll_gate" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="n_poll" target="n_gate" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_gate_cmd" value="pass" style="endArrow=block;html=1;rounded=1;fontSize=10;" parent="1" source="n_gate" target="n_cmd" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_cmd_bccmd" value="behavior_command&#xa;(BehaviorCommand · kAction)" style="endArrow=block;html=1;rounded=1;strokeWidth=2;fontSize=10;fontStyle=1;exitX=0.25;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" parent="1" source="n_cmd" target="n_bccmd" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_bccmd_loop" value="set target" style="endArrow=block;html=1;rounded=1;fontSize=10;" parent="1" source="n_bccmd" target="n_bcloop" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_loop_law" value="Update() calls" style="endArrow=block;startArrow=none;html=1;rounded=1;dashed=1;fontSize=10;" parent="1" source="n_bcloop" target="n_bclaw" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_loop_servo" value="joints_command&#xa;(JointsCommand, 200 Hz)" style="endArrow=block;html=1;rounded=1;strokeWidth=2;fontSize=10;fontStyle=1;exitX=0.35;exitY=1;exitDx=0;exitDy=0;entryX=0.4;entryY=0;entryDx=0;entryDy=0;" parent="1" source="n_bcloop" target="n_servo" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_ft_servo" value="" style="endArrow=block;html=1;rounded=1;dashed=1;" parent="1" source="n_ft" target="n_servo" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_servo_loop" value="joints_status  (JointsStatus, incl. F/T wrench)&#xa;→ DRIVES the 200 Hz loop" style="endArrow=block;html=1;rounded=1;dashed=1;strokeWidth=2;fontSize=10;fontStyle=1;exitX=0.7;exitY=0;exitDx=0;exitDy=0;entryX=0.65;entryY=1;entryDx=0;entryDy=0;" parent="1" source="n_servo" target="n_bcloop" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_loop_status" value="behavior_status&#xa;(BehaviorStatus)" style="endArrow=block;html=1;rounded=1;dashed=1;fontSize=10;exitX=0.9;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" parent="1" source="n_bcloop" target="n_status" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_status_client" value="TCP :8888  ⟵  zzk_api_status&#xa;(ZzkApiStatus — cached latest, no request)" style="endArrow=block;html=1;rounded=1;dashed=1;strokeWidth=2;fontSize=10;fontStyle=1;exitX=0.75;exitY=0;exitDx=0;exitDy=0;entryX=0.75;entryY=1;entryDx=0;entryDy=0;" parent="1" source="n_status" target="n_client" edge="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="1040" y="230"/>
+                            <mxPoint x="947" y="230"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_sm_snd" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="n_sm" target="n_snd" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_snd_tmod" value="spnav protocol" style="endArrow=block;html=1;rounded=1;dashed=1;fontSize=10;" parent="1" source="n_snd" target="n_tmod" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_tmod_ma" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="n_tmod" target="n_ma" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_tmod_mb" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="n_tmod" target="n_mb" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_ma_bccmd" value="behavior_command&#xa;(intervention overrides)" style="endArrow=block;html=1;rounded=1;dashed=1;strokeWidth=2;strokeColor=#2d7d2d;fontColor=#1a5c1a;fontSize=10;fontStyle=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" parent="1" source="n_ma" target="n_bccmd" edge="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="215" y="391"/>
+                            <mxPoint x="215" y="650"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_mb_cmd" value="zzk_api_command" style="endArrow=block;html=1;rounded=1;dashed=1;strokeColor=#2d7d2d;fontColor=#1a5c1a;fontSize=10;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" parent="1" source="n_mb" target="n_cmd" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_tgate_gate" value="zzk_teleop_mode&#xa;→ ready_for_policy" style="endArrow=block;html=1;rounded=1;dashed=1;strokeColor=#2d7d2d;fontColor=#1a5c1a;fontSize=10;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" parent="1" source="n_tgate" target="n_gate" edge="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="393" y="337"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_cmd_tmod" value="teleop_config&#xa;(enable_compliance)" style="endArrow=block;html=1;rounded=1;dashed=1;strokeColor=#999999;fontColor=#666666;fontSize=10;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" parent="1" source="n_cmd" target="n_tmod" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_cam_rect" value="camera_image" style="endArrow=block;html=1;rounded=1;fontSize=9;" parent="1" source="p_cam" target="p_rect" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_rect_stereo" value="gpu_stereo_images_*" style="endArrow=block;html=1;rounded=1;fontSize=9;" parent="1" source="p_rect" target="p_stereo" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_stereo_depth" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="p_stereo" target="p_depth" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_depth_pose" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="p_depth" target="p_pose" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_depth_seg" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="p_depth" target="p_seg" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_depth_items" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="p_depth" target="p_items" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_items_apinote" value="" style="endArrow=block;html=1;rounded=1;dashed=1;" parent="1" source="p_items" target="p_apinote" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_perc_status" value="camera obs → PublishStatus  (Phase 2)" style="endArrow=block;html=1;rounded=1;dashed=1;strokeColor=#2d7d6f;fontColor=#1f5a4f;fontSize=10;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=1;entryY=0.9;entryDx=0;entryDy=0;" parent="1" source="p_apinote" target="n_status" edge="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="1300" y="470"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="seq_title" value="End-to-end call sequences  (self-contained reference — the three questions this layer answers)" style="text;html=1;fontSize=15;fontStyle=1;align=left;verticalAlign=middle;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="1216" width="1500" height="24" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqA" value="Scenario ①   RL agent requests STATE   —   status = client.receive_status()" style="swimlane;rounded=1;whiteSpace=wrap;html=1;startSize=34;fontStyle=1;fontSize=13;fillColor=#dae8fc;strokeColor=#6c8ebf;verticalAlign=top;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="1250" width="560" height="440" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqA_steps" value="1.  receive_status() → ctypes zzk_api_get_last_status returns the CACHED latest frame (zzk_api_ctypes_client.cc:145). No request goes on the wire.&#xa;&#xa;2.  That cache is filled by the client background ReadLoop draining TCP:8888, keeping only the newest &quot;zzk_api_status&quot; payload (zzk_api_client.cc:35).&#xa;&#xa;3.  Server built it in PublishStatus (:1005), triggered by a depth-image arrival — or SpoofData (:990) when camera-less.&#xa;&#xa;4.  Fuses the nearest-in-time BehaviorStatus (joint pos/vel, gripper, F/T wrench), GlobalRobotPose, ItemsImage bboxes, rgb/depth/intrinsics.&#xa;&#xa;5.  You receive a dict: state (11×6 poses), sensed/target joint pos+vel, wrench(_at_gripper_tip), timestamp, ready_for_policy, last_executed_observation_timestamp." style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=11;" parent="seqA" vertex="1">
+                    <mxGeometry x="8" y="42" width="544" height="336" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqA_gotcha" value="⚠ Gotcha: status cadence = producer cadence; with no camera, rgb/depth are empty arrays (client warns on invalid dims :219)." style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=middle;spacingLeft=8;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=11;fontStyle=2;" parent="seqA" vertex="1">
+                    <mxGeometry x="8" y="384" width="544" height="48" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqB" value="Scenario ②   RL agent sends a COMMAND   —   client.send_command(actions, obs_ts)" style="swimlane;rounded=1;whiteSpace=wrap;html=1;startSize=34;fontStyle=1;fontSize=13;fillColor=#ffe6cc;strokeColor=#d79b00;verticalAlign=top;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="630" y="1250" width="560" height="440" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqB_steps" value="1.  Python packs each part dict → ZzkApiPartAction (delta/pose; a 12-element arm action adds F/T targets for compliance), zzk_api_client.py:365.&#xa;&#xa;2.  SerializeAndSend(&quot;zzk_api_command&quot;) → TCP:8888 → server PollTcpBridge (:314).&#xa;&#xa;3.  GATE :322–327 — if gate_policy_commands_on_ready &amp;&amp; !ready_for_policy → command is DROPPED.&#xa;&#xa;4.  Else HandleZzkApiCommand (:499) latches it; PublishBehaviorCommand (:747) emits BehaviorCommand{kAction} on behavior_command (compliance gains :839–847); records observation_timestamp (:971).&#xa;&#xa;5.  behavior_control HandleBehaviorCommand (:156) → SetPartsAction sets the TARGET.&#xa;&#xa;6.  Every 200 Hz cycle: UpdateBehaviorStatus → Update() (:445) runs admittance + QP diff-IK → JointsCommand → servo." style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#ffffff;strokeColor=#d79b00;fontSize=11;" parent="seqB" vertex="1">
+                    <mxGeometry x="8" y="42" width="544" height="336" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqB_gotcha" value="⚠ Gotcha: the command is a setpoint consumed by an async 200 Hz loop → use small Cartesian deltas; pass the status timestamp you acted on; ready_for_policy must be TRUE or it silently vanishes." style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=middle;spacingLeft=8;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=11;fontStyle=2;" parent="seqB" vertex="1">
+                    <mxGeometry x="8" y="384" width="544" height="48" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqC" value="Scenario ③   HUMAN intervention via SpaceMouse   —   teleop overrides the policy" style="swimlane;rounded=1;whiteSpace=wrap;html=1;startSize=34;fontStyle=1;fontSize=13;fillColor=#d5e8d4;strokeColor=#82b366;verticalAlign=top;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="1220" y="1250" width="560" height="440" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqC_steps" value="1.  Device → spacenavd daemon (spacenavd_process.cc) → teleop_module reads it directly via hardware::Spacemouse (:550).&#xa;&#xa;2.  AddAction (:658–679) scales + deadbands the 6 axes into a Cartesian twist frame_V_tcp_targets inside a HybridCartesianController.&#xa;&#xa;3.  Mode A (--target-behavior-direct): teleop publishes BehaviorCommand straight to behavior_command (:364–371) — the SAME channel the policy uses.&#xa;&#xa;4.  behavior_control applies the most-recent command (SetPartsAction) → the human OVERRIDES the policy (last-writer-wins).&#xa;&#xa;5.  Gate: joystick/task ZzkTeleopMode can close the policy gate (kLppTaskCompleted → inject kStop, cancel queued actions :536–544).&#xa;&#xa;6.  Compliance during teleop toggled by TeleopConfig.enable_compliance (:297, 601–604)." style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#ffffff;strokeColor=#82b366;fontSize=11;" parent="seqC" vertex="1">
+                    <mxGeometry x="8" y="42" width="544" height="336" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqC_gotcha" value="⚠ Gotcha: no blend/mux — if the policy keeps streaming it competes on behavior_command. Gate the policy off (or pause send_command) while the human is active, and log the switch for training." style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=middle;spacingLeft=8;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=11;fontStyle=2;" parent="seqC" vertex="1">
+                    <mxGeometry x="8" y="384" width="544" height="48" as="geometry"/>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+</mxfile>
