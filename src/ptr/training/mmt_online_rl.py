@@ -220,15 +220,19 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
         if intervened:
             action = info.pop("intervene_action")
 
-        running_return += reward
-        transition = dict(
-            observations=obs, actions=np.asarray(action, np.float32),
-            next_observations=next_obs, rewards=float(reward),
-            masks=1.0 - float(terminated),   # bootstrap through truncation, not termination
-            dones=bool(terminated))
-        data_store.insert(transition)          # online replay: ALWAYS
-        if intervened:
-            intvn_data_store.insert(transition)  # demo buffer: only on override
+        # Safety hold: while the env's safety latch is engaged and the expert is NOT
+        # actively teleoperating, the policy is stopped and the arm holds — that is not a
+        # policy transition, so skip it. The expert's teleop steps (intervened) ARE stored.
+        if intervened or not info.get("expert_control"):
+            running_return += reward
+            transition = dict(
+                observations=obs, actions=np.asarray(action, np.float32),
+                next_observations=next_obs, rewards=float(reward),
+                masks=1.0 - float(terminated),   # bootstrap through truncation, not termination
+                dones=bool(terminated))
+            data_store.insert(transition)          # online replay
+            if intervened:
+                intvn_data_store.insert(transition)  # demo buffer: only on expert override
 
         obs = next_obs
         if terminated or truncated:

@@ -1,0 +1,45 @@
+# Per-robot connection profiles for the ZZK API.
+#
+# Select a robot with `--robot <name>` (defaults to `default_robot` below).
+# Any field is overridable per run:  CLI flag > env var > this file > built-in.
+#   env vars: ZZK_API_CLIENT_PATH, ROBOT_HOSTNAME, ROBOT_PORT
+#
+# zzk_api_client_path is the directory (on the machine running the client) that
+# holds zzk_api_client.py + zzk_api_ctypes_client.so — see src/mmt/tutorial.md.
+
+default_robot: tzkm0004
+
+robots:
+  tzkm0004:
+    robot_hostname: tzkm0004.local   # use "localhost" instead if running ON the robot
+    robot_port: 8888
+    # Bazel runfiles dir — has zzk_api_client.py + zzk_api_ctypes_client.so co-located.
+    # Build once on the robot:  bazel build //mmt/zebase/clients:zzk_api_client_example
+    # Adjust the mmt_zebase checkout prefix (before /bazel-bin) to match the robot.
+    zzk_api_client_path: /home/user/tzkm0004.runfiles/_main/mmt/zebase/clients
+    arm: right
+    gripper: magnetic
+
+  # Loopback simulation — mmt_zebase's kinematic sim on THIS PC, exposing the SAME
+  # ZZK interface (localhost:8888) as a real robot. Use for integration testing.
+  #   cd <mmt_zebase> && bazel run //mmt/zebase/launch:tzkm0004_loopback
+  #   then in the visualizer Processes panel click Start on `zzk_api_server` (:8888).
+  # NOTE: loopback is KINEMATIC (no contact physics) — the F/T grasp reward reads ~0,
+  #   so it validates the pipeline plumbing, NOT grasp learning. See rl_env.md Verify->run.
+  loopback:
+    robot_hostname: localhost
+    robot_port: 8888
+    # Launch runfiles dir on this PC — has zzk_api_client.py + zzk_api_ctypes_client.so
+    # co-located. Populated after `bazel run //...:tzkm0004_loopback` at least once.
+    zzk_api_client_path: /home/yanzhang/Documents/mmt_zebase/bazel-bin/mmt/zebase/launch/tzkm0004.runfiles/_main/mmt/zebase/clients
+    # Loopback: single SpaceMouse teleops the LEFT arm (mmt_zebase teleop device #0),
+    # so drive the LEFT arm here to match. Real robot (tzkm0004) uses the right arm.
+    arm: left
+    gripper: magnetic
+
+  # Add more robots here. Example (Robotiq-gripper robot):
+  # tzkmc0003:
+  #   robot_hostname: tzt0001.local
+  #   robot_port: 8888
+  #   zzk_api_client_path: /home/user/tzkmc0003.runfiles/_main/mmt/zebase/clients
+  #   gripper: robotiq
