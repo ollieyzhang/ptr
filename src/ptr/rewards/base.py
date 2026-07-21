@@ -45,12 +45,14 @@ class SuccessReward(ABC):
         """
 
     def is_success(self, obs: dict, action: dict | None = None) -> bool:
+        """Boolean task success (drives episode termination).
+
+        Default: threshold the instantaneous probability at 0.5. Subclasses may override
+        for a stronger criterion — e.g. ``PickSuccessClassifier`` requires the probability
+        to stay high for a sustained window (a momentary spike is not a grasp). A stateful
+        override must be called once per step and reset each episode via :meth:`reset`.
         """
-        Boolean success by thresholding the probability.
-        
-        is_success() may not only depends on the predicted probability, 
-        users are free to override this function to implement their own success criteria.
-        """
+        return self.success_probability(obs, action) >= 0.5
 
     def reward(self, obs: dict, action: dict | None = None) -> float:
         """Scalar reward for ``(obs, action)``.
