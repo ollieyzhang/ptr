@@ -19,6 +19,22 @@ real robot) over the same ZZK interface — the next layer up from the fake-env 
                    learns continuously against the sim. (The two-process agentlace path is
                    covered separately by running ``mmt_online_rl.py --learner/--actor``.)
 
+  --mode resume    crash-recovery check. Runs the loopback loop while snapshotting the
+                   agent + both buffers every episode (exactly what ``learner()`` does),
+                   SIMULATES a crash (drops agent + buffers), then rebuilds fresh objects
+                   and restores from disk using the production ``save_buffer`` /
+                   ``restore_buffer`` + flax checkpoint calls. Asserts the buffers come back
+                   to the EXACT last-saved size/index (so a crash loses <= 1 episode), the
+                   restored policy reproduces the saved policy's action, and training
+                   resumes on the restored state. No robot needed beyond the loopback.
+
+  --mode navigation  isolated check of ``MmtOnlineRlEnv.move_mobile_base`` (relative
+                   [dx, dy, dyaw] in the base's CURRENT heading -> composed onto a fresh
+                   ``local_T_chassis`` -> ``send_navigation_command``). No learner. Reads the
+                   chassis pose before/after each commanded move and checks the achieved
+                   pose against the same SE(2) composition ``move_mobile_base`` uses,
+                   within ``--nav_pos_tol`` / ``--nav_yaw_tol_deg``.
+
 Prereqs (loopback):
     cd <mmt_zebase> && bazel run //mmt/zebase/launch:tzkm0004_loopback
     # then in the visualizer Processes panel click Start on `zzk_api_server` (binds :8888)
@@ -27,21 +43,31 @@ Caveats:
   * Loopback is KINEMATIC — no contact physics — so the F/T grasp reward reads ~0
     (reward is validated on hardware; the learning ALGORITHM on reach2d). The value here
     is plumbing + safety, not grasp learning.
-  * Homing runs only if ``pick_config.env_config.home_ee_pose`` is set to a reachable pose;
-    otherwise reset() skips it. The default safety box (±0.5 m chassis) may not match the
-    arm's real chassis-frame positions — a dry run is exactly how you find that out (the
-    safety latch will trip). Calibrate ``workspace_lo/hi`` from what you observe.
-  * SAFETY: on a REAL robot, random actions move the arm. Start in free space; the safety
-    latch + workspace/force limits are the guard. Prefer loopback for the first runs.
+  * Homing is NOT automatic — reset() only prints a reminder to home the robot manually
+    via the mmt_zebase visualizer's Postures window. The default safety box (±0.5 m
+    chassis) may not match the arm's real chassis-frame positions — a dry run is exactly
+    how you find that out (the safety latch will trip). Calibrate ``workspace_lo/hi``
+    from what you observe.
+  * SAFETY: on a REAL robot, random actions move the arm (and, in ``--mode navigation``,
+    the base). Start in free space; the safety latch + workspace/force limits guard the
+    arm modes, but navigation moves the base directly with no such gate — start with small
+    deltas.
 
 Usage:
     uv run python src/ptr/tests/test_onlinerl_training_loopback.py --mode dry_run --robot loopback
     uv run python src/ptr/tests/test_onlinerl_training_loopback.py --mode dry_run --robot loopback --seek_edge
     uv run python src/ptr/tests/test_onlinerl_training_loopback.py --mode loopback --robot loopback --steps 400
+    uv run python src/ptr/tests/test_onlinerl_training_loopback.py --mode resume --robot loopback --steps 400
+    uv run python src/ptr/tests/test_onlinerl_training_loopback.py --mode navigation --robot loopback \\
+        --nav_dx 0.3 --nav_dyaw 15
+    uv run python src/ptr/tests/test_onlinerl_training_loopback.py --mode navigation --robot loopback --nav_square
 """
 import argparse
+import os
+import shutil
 import signal
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -126,6 +152,8 @@ def run_dry_run(task, args):
 
     obs, _ = env.reset()
     ok(f"reset() -> state {_fmt(obs['state'])}")
+
+    time.sleep(5)
     if args.seek_edge:
         info("seek_edge: driving +x every step to push the EE toward the workspace bound "
              "(should trip the safety latch -> expert-takeover HOLD).")
@@ -139,7 +167,11 @@ def run_dry_run(task, args):
     for t in range(args.steps):
         action = (edge_action if args.seek_edge
                   else rng.uniform(-1, 1, env.action_space.shape).astype(np.float32))
-        command = task.denormalize_action(env, action)          # for display (step recomputes)
+        vcmd = task.denormalize_action(env, action)             # physical twist (linear vel, m/s)
+
+        print(_c(f"\nstep {t:3d} | state {_fmt(obs['state'])} | "
+                 f"action {_fmt(action)} | vcmd {_fmt(vcmd)[:3]} (m/s)", "96"))
+
         next_obs, reward, terminated, truncated, step_info = env.step(action)
 
         expert = bool(step_info.get("expert_control"))
@@ -147,9 +179,8 @@ def run_dry_run(task, args):
         n_term += terminated
         n_trunc += truncated
         if t % args.print_every == 0 or expert or terminated:
-            arm_cmd = command.get(f"{env.arm}_arm", [])
             line = (f"  t={t:3d} s={_fmt(next_obs['state'])} a={_fmt(action)} "
-                    f"cmd[{env.arm}]={_fmt(arm_cmd)[:3]} r={reward:+.3f} "
+                    f"v[{env.arm}]={_fmt(vcmd)[:3]} r={reward:+.3f} "
                     f"term={int(terminated)} trunc={int(truncated)} expert={int(expert)}")
             print(_c(line, "91" if expert else "96"))
             if step_info.get("safety_reason"):
@@ -172,6 +203,61 @@ def run_dry_run(task, args):
        + (" + safety-latch expert takeover" if n_expert else ""))
     env.close()
     return True
+
+
+# ---------------------------------------------------------------------------
+# Mode: navigation — isolated check of MmtOnlineRlEnv.move_mobile_base.
+# ---------------------------------------------------------------------------
+def _wrap_angle(a):
+    """Wrap an angle (rad) to [-pi, pi] — needed since yaw error can cross the +-pi seam."""
+    return (a + np.pi) % (2 * np.pi) - np.pi
+
+
+def _chassis_xyyaw(env):
+    """Current (x, y, yaw) of local_T_chassis via the public get_observation() read."""
+    pose = env.get_observation()["cartesian"].get("local_T_chassis")
+    if pose is None:
+        raise RuntimeError("local_T_chassis missing from get_observation() — check the ZZK status.")
+    return float(pose[0]), float(pose[1]), float(pose[5])
+
+
+def run_navigation(task, args):
+    """Command relative [dx, dy, dyaw] base moves via move_mobile_base and verify the
+    achieved local_T_chassis matches the same SE(2) composition move_mobile_base itself
+    uses (rotate [dx, dy] by the pre-move yaw, add; add dyaw to yaw), within tolerance."""
+    print(_c("\n=== navigation: relative move_mobile_base tests ===", "93"))
+    env = build_env(task, args, with_reward=False)
+
+    moves = ([(0.3, 0.0, 0.0), (0.0, 0.3, 0.0), (-0.3, 0.0, 0.0), (0.0, -0.3, 0.0)]
+             if args.nav_square else [(args.nav_dx, args.nav_dy, np.radians(args.nav_dyaw))])
+
+    passed = True
+    for i, (dx, dy, dyaw) in enumerate(moves):
+        x0, y0, yaw0 = _chassis_xyyaw(env)
+        info(f"move {i}: current pose x={x0:.3f} y={y0:.3f} yaw={np.degrees(yaw0):.1f}deg | "
+             f"commanding delta dx={dx:.3f} dy={dy:.3f} dyaw={np.degrees(dyaw):.1f}deg")
+
+        env.move_mobile_base([dx, dy, dyaw])
+        x1, y1, yaw1 = _chassis_xyyaw(env)
+
+        exp_x = x0 + dx * np.cos(yaw0) - dy * np.sin(yaw0)
+        exp_y = y0 + dx * np.sin(yaw0) + dy * np.cos(yaw0)
+        exp_yaw = yaw0 + dyaw
+        d_pos = float(np.hypot(x1 - exp_x, y1 - exp_y))
+        d_yaw = abs(float(_wrap_angle(yaw1 - exp_yaw)))
+        info(f"  reached x={x1:.3f} y={y1:.3f} yaw={np.degrees(yaw1):.1f}deg | "
+             f"pos err={d_pos * 1000:.1f}mm yaw err={np.degrees(d_yaw):.2f}deg")
+
+        if d_pos > args.nav_pos_tol or d_yaw > np.radians(args.nav_yaw_tol_deg):
+            fail(f"move {i}: pose error exceeds tolerance "
+                 f"(pos {d_pos * 1000:.1f}mm > {args.nav_pos_tol * 1000:.0f}mm, or "
+                 f"yaw {np.degrees(d_yaw):.2f}deg > {args.nav_yaw_tol_deg}deg)")
+            passed = False
+        else:
+            ok(f"move {i}: reached target within tolerance")
+
+    env.close()
+    return passed
 
 
 # ---------------------------------------------------------------------------
@@ -264,13 +350,160 @@ def run_loopback(task, args):
 
 
 # ---------------------------------------------------------------------------
+# Mode: resume — crash-recovery of the agent + buffers (the checkpoint path).
+# ---------------------------------------------------------------------------
+def run_resume(task, args):
+    print(_c("\n=== resume: per-episode checkpoint + simulated crash + restore ===", "93"))
+    import jax
+    from flax.training import checkpoints
+    from serl_launcher.data.data_store import ReplayBufferDataStore
+    from src.ptr.training.mmt_online_rl import (
+        _buffer_paths, make_sac_state_agent, restore_buffer, sample_rlpd, save_buffer)
+
+    ckpt_dir = os.path.abspath(args.checkpoint_path or tempfile.mkdtemp(prefix="mmt_resume_ckpt_"))
+    os.makedirs(ckpt_dir, exist_ok=True)
+    rb_path, db_path = _buffer_paths(ckpt_dir)
+    info(f"checkpoint dir: {ckpt_dir}")
+
+    env = build_env(task, args, with_reward=True)
+    probe_obs = env.observation_space.sample()        # fixed obs -> deterministic action probe
+    probe_key = jax.random.PRNGKey(0)
+
+    def probe(ag):
+        """Deterministic (argmax) action for the fixed probe obs — a params fingerprint."""
+        return np.asarray(jax.device_get(ag.sample_actions(
+            observations=jax.device_put(probe_obs), seed=probe_key, argmax=True)))
+
+    agent = make_sac_state_agent(
+        args.seed, env.observation_space.sample(), env.action_space.sample(), discount=args.discount)
+    replay = ReplayBufferDataStore(env.observation_space, env.action_space, capacity=args.capacity)
+    demo = ReplayBufferDataStore(env.observation_space, env.action_space, capacity=args.capacity)
+    ok("built state-only SAC agent + online/demo RLPD buffers")
+
+    saved = {}          # state captured at the LAST save == what a crash would restore
+    n_saves = 0
+
+    def snapshot(ag, step):
+        """Mirror learner.save_all: persist both buffers + the agent as one episode snapshot."""
+        save_buffer(replay, rb_path)
+        save_buffer(demo, db_path)
+        checkpoints.save_checkpoint(ckpt_dir, ag.state, step=step, keep=5, overwrite=True)
+        saved.update(replay_size=len(replay), demo_size=len(demo),
+                     replay_idx=replay._insert_index, demo_idx=demo._insert_index, action=probe(ag))
+
+    # ---- phase 1: collect + learn, snapshotting every episode -----------------
+    obs, _ = env.reset()
+    key = jax.random.PRNGKey(args.seed)
+    for step in range(args.steps):
+        if step < args.random_steps:
+            action = env.action_space.sample()
+        else:
+            key, sk = jax.random.split(key)
+            action = np.asarray(jax.device_get(agent.sample_actions(
+                observations=jax.device_put(obs), seed=sk, argmax=False)))
+        next_obs, reward, terminated, truncated, step_info = env.step(action)
+
+        intervened = "intervene_action" in step_info
+        if intervened:
+            action = step_info.pop("intervene_action")
+        if intervened or not step_info.get("expert_control"):
+            tr = dict(observations=obs, actions=np.asarray(action, np.float32),
+                      next_observations=next_obs, rewards=float(reward),
+                      masks=1.0 - float(terminated), dones=bool(terminated))
+            replay.insert(tr)
+            if intervened:
+                demo.insert(tr)
+        obs = next_obs
+
+        if len(replay) >= args.training_starts:
+            for _ in range(args.cta_ratio - 1):
+                agent, _ = agent.update(sample_rlpd(replay, demo, args.batch_size),
+                                        networks_to_update=frozenset({"critic"}))
+            agent, _ = agent.update(sample_rlpd(replay, demo, args.batch_size),
+                                    networks_to_update=frozenset({"critic", "actor", "temperature"}))
+
+        if terminated or truncated:
+            snapshot(agent, step)                     # per-episode crash-resume point
+            n_saves += 1
+            obs, _ = env.reset()
+
+    if n_saves == 0:
+        fail("no episode completed -> no per-episode snapshot; raise --steps.")
+        env.close()
+        return False
+    in_mem_replay = len(replay)
+    ok(f"phase 1: {n_saves} per-episode snapshots; last-saved replay={saved['replay_size']} "
+       f"demo={saved['demo_size']}")
+    info(f"in-memory replay={in_mem_replay} >= last-saved {saved['replay_size']} "
+         f"(the gap = the <=1 episode a crash drops)")
+
+    # ---- simulate the crash ---------------------------------------------------
+    del agent, replay, demo
+    ok("simulated crash: dropped agent + buffers from memory")
+
+    # ---- phase 2: fresh objects, restore from disk ----------------------------
+    agent2 = make_sac_state_agent(                    # different seed -> different fresh init
+        args.seed + 1, env.observation_space.sample(), env.action_space.sample(), discount=args.discount)
+    action_fresh = probe(agent2)
+    replay2 = ReplayBufferDataStore(env.observation_space, env.action_space, capacity=args.capacity)
+    demo2 = ReplayBufferDataStore(env.observation_space, env.action_space, capacity=args.capacity)
+    n_rb = restore_buffer(replay2, rb_path)
+    n_db = restore_buffer(demo2, db_path)
+    agent2 = agent2.replace(state=checkpoints.restore_checkpoint(ckpt_dir, agent2.state))
+    action_restored = probe(agent2)
+
+    passed = True
+    # 1) buffers restored to EXACTLY the last-saved state (the <=1-episode guarantee)
+    if n_rb == saved["replay_size"] and replay2._insert_index == saved["replay_idx"]:
+        ok(f"online buffer restored exactly: {n_rb} transitions, idx={replay2._insert_index}")
+    else:
+        fail(f"online buffer mismatch: got {n_rb}/idx {replay2._insert_index}, "
+             f"expected {saved['replay_size']}/idx {saved['replay_idx']}")
+        passed = False
+    if n_db == saved["demo_size"] and demo2._insert_index == saved["demo_idx"]:
+        ok(f"demo buffer restored exactly: {n_db} transitions, idx={demo2._insert_index}")
+    else:
+        fail(f"demo buffer mismatch: got {n_db}/idx {demo2._insert_index}, "
+             f"expected {saved['demo_size']}/idx {saved['demo_idx']}")
+        passed = False
+    # 2) agent (params + optimizer) restored: policy action matches the saved policy,
+    #    and differs from the fresh re-init (proves the checkpoint, not the init, won).
+    d_restored = float(np.abs(action_restored - saved["action"]).max())
+    d_fresh = float(np.abs(action_fresh - saved["action"]).max())
+    if d_restored < 1e-5 and d_fresh > 1e-4:
+        ok(f"agent restored: policy action matches saved (|Δ|={d_restored:.2e}; "
+           f"fresh-init differed by {d_fresh:.3f})")
+    else:
+        fail(f"agent restore suspect: |Δ restored|={d_restored:.2e}, |Δ fresh|={d_fresh:.2e} "
+             f"(want restored~0, fresh>>0)")
+        passed = False
+    # 3) training resumes on the restored state without error
+    try:
+        for _ in range(args.cta_ratio):
+            agent2, _ = agent2.update(sample_rlpd(replay2, demo2, args.batch_size),
+                                      networks_to_update=frozenset({"critic", "actor", "temperature"}))
+        ok("training resumed: RLPD updates run on the restored agent + buffers")
+    except Exception as e:
+        fail(f"resumed update failed: {e}")
+        passed = False
+
+    env.close()
+    if args.checkpoint_path is None and not args.keep_ckpt:
+        shutil.rmtree(ckpt_dir, ignore_errors=True)
+    else:
+        info(f"left checkpoint dir in place: {ckpt_dir}")
+    return passed
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 def parse_args():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_robot_args(p)                             # --robot/--config/--zzk_api_client_path/...
-    p.add_argument("--mode", choices=["dry_run", "loopback"], default="loopback",)
+    p.add_argument("--mode", choices=["dry_run", "loopback", "resume", "navigation"],
+                  default="loopback",)
     p.add_argument("--task", default="pick", help="src/ptr/config/<task>_config.py")
     p.add_argument("--steps", type=int, default=50, help="env steps to run.")
     p.add_argument("--print_every", type=int, default=1)
@@ -292,17 +525,37 @@ def parse_args():
     p.add_argument("--sim_intervene_prob", type=float, default=0.0,
                    help="loopback: fraction of steps to SIMULATE as interventions "
                         "(exercises the demo buffer; 0 = only real teleop interventions).")
+    # resume (crash-recovery)
+    p.add_argument("--checkpoint_path", default=None,
+                   help="resume: checkpoint dir (default: a temp dir, removed on exit).")
+    p.add_argument("--keep_ckpt", action="store_true",
+                   help="resume: keep the temp checkpoint dir after the test (for inspection).")
+    # navigation (relative base moves)
+    p.add_argument("--nav_dx", type=float, default=0.2,
+                   help="navigation: relative x delta (m, base's current heading).")
+    p.add_argument("--nav_dy", type=float, default=0.0,
+                   help="navigation: relative y delta (m, base's current heading).")
+    p.add_argument("--nav_dyaw", type=float, default=0.0,
+                   help="navigation: relative yaw delta (degrees).")
+    p.add_argument("--nav_square", action="store_true",
+                   help="navigation: run a fixed 4-move square (+x,+y,-x,-y by 0.3m each) "
+                        "instead of the single --nav_dx/--nav_dy/--nav_dyaw move.")
+    p.add_argument("--nav_pos_tol", type=float, default=0.05,
+                   help="navigation: max allowed position error (m) vs the expected SE(2) target.")
+    p.add_argument("--nav_yaw_tol_deg", type=float, default=5.0,
+                   help="navigation: max allowed yaw error (degrees) vs the expected target.")
     return p.parse_args()
 
 
 def main():
     args = parse_args()
-    if args.mode == "loopback" and args.steps == 50:
+    if args.mode in ("loopback", "resume") and args.steps == 50:
         args.steps = 400                          # a 50-step default is too short to learn
     print(_c(f"MMT online-RL loopback test | mode={args.mode} | task={args.task} | "
              f"steps={args.steps}", "96"))
     task = load_task(args.task)
-    runner = run_dry_run if args.mode == "dry_run" else run_loopback
+    runner = {"dry_run": run_dry_run, "loopback": run_loopback, "resume": run_resume,
+             "navigation": run_navigation}[args.mode]
     try:
         passed = runner(task, args)
     except Exception as e:

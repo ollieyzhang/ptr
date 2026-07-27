@@ -35,18 +35,17 @@ env_config = MmtEnvConfig(
     state_dim=3,                             # relative EE position [x, y, z]
     state_low=(-STATE_RANGE,) * 3,
     state_high=(STATE_RANGE,) * 3,
-    arm_action_dim=3,                        # policy outputs delta-position (xyz) only
-    command_mode="position",                 # -> send_position_command() (absolute pose;
-                                             #    orientation held at the reset-time value)
+    arm_action_dim=3,                        # policy outputs 3D translation -> linear velocity (xyz)
+    command_mode="velocity",                 # -> send_command() (reference TWIST to the admittance
+                                             #    controller). Compliance is a HARD requirement for
+                                             #    picking and ONLY the velocity path supports it
+                                             #    (a position command runs STIFF). velocity / position
     gripper_control="fixed",                 # contact/magnetic grasp; no gripper action
     arm=ARM,
     control_hz=5.0,
     max_traj_length=100,
-    # reset(): home the grasp arm to a top-down pose above the pick region via
-    # send_motion_planning_command (planner + IK), then release + re-arm the magnet, settle.
-    home_ee_pose=None,   # TODO[calibrate]: grasp-arm home pose [x,y,z,rx,ry,rz] (chassis frame).
-                         #   Drive the arm to the desired top-down home and read it off the status
-                         #   (e.g. via ptr_top_down). None -> homing skipped. Set before hardware.
+    # reset(): print a reminder for the operator to home the arm manually (mmt_zebase
+    # visualizer's Postures window), then release + re-arm the magnet, settle.
     arm_gripper_on_reset=True,               # magnetic gripper: release then re-energize (ON) at reset
     gripper_engage_position=0.0,             # magnet ON ~= 0 (virtual-joint min)
     reset_settle_seconds=1.0,
@@ -58,25 +57,22 @@ env_config = MmtEnvConfig(
 )
 
 
-def denormalize_action(env, action) -> dict:
-    """POSITION mode: integrate the normalized [-1,1] delta-position action into an
-    absolute chassis-frame gripper-tip POSE target, holding orientation fixed at the
-    value captured on the last reset() (``env.reset_ee_orientation``). Only xyz is
-    commanded; the fixed orientation setpoint stops the tool from re-orienting as it
-    translates (a zero angular *velocity* would not — it has no absolute setpoint).
+def denormalize_action(env, action) -> np.ndarray:
+    """Map the normalized policy action [-1,1] to a physical end-effector TWIST
+    (linear velocity, m/s) over the dims the policy controls — here the 3 translation
+    axes. This is MODE-AGNOSTIC: the env augments it to a full 6-DoF twist (zero
+    angular velocity, so the tool does not spin), then either sends it straight as a
+    twist (velocity mode -> admittance/compliant control) or integrates it to an
+    absolute pose (position mode). Compliance F/T targets are appended by the env when
+    ``enable_compliance`` is set.
 
-    Per step the tool advances by ``action * MAX_SPEED * (1/control_hz)`` from the
-    current pose — the same effective speed as the old velocity twist. Sent via
-    zzk_client.send_position_command(); the bare 6-vec pose defaults to the chassis
-    frame."""
-    a = np.clip(np.asarray(action, np.float32), -1.0, 1.0)               # (3,)
-    dt = 1.0 / env.cfg.control_hz
-    ee = env.current_ee_pose()                                           # [x,y,z,rx,ry,rz], chassis
-    xyz = ee[:3] + a * MAX_SPEED * dt                                    # integrate delta-position
-    rpy = env.reset_ee_orientation                                       # hold reset-time orientation
-    pose = [float(xyz[0]), float(xyz[1]), float(xyz[2]),
-            float(rpy[0]), float(rpy[1]), float(rpy[2])]
-    return {f"{env.arm}_arm": pose}
+    Returns the (arm_action_dim,) linear-velocity vector; the tool moves at
+    ``action * MAX_SPEED`` m/s (i.e. ``action * MAX_SPEED / control_hz`` per tick).
+
+    NOTE: returning a POSE here while command_mode="velocity" would ship the absolute
+    orientation as an ANGULAR VELOCITY through send_command -> a fast EE spin. Keep this
+    a twist; the env owns the twist->pose mapping for position mode."""
+    return (np.clip(np.asarray(action, np.float32), -1.0, 1.0) * MAX_SPEED).astype(np.float32)
 
 
 def normalize_action(env, status):
