@@ -18,6 +18,13 @@ SAFETY:
   * The numeric meaning (per-step delta vs velocity) is server-defined — start
     small. The +/- oscillation returns to start regardless of exact scaling.
 
+After each leg, reads back mmt_zebase's ZzkApiStatus v5 executed-reference-motion
+feedback (``executed_parts_reference_motions`` — see "Add executed reference-motion
+feedback to the ZZK API status.") and prints the echoed ``chassis_V_tcp`` twist next
+to what was sent, so a MISMATCH there (frame convention drift, wrong part_name,
+compliance not engaging) shows up immediately instead of only being inferred from
+watching the arm.
+
 Usage (on the robot):
     uv run python src/ptr/tests/test_command_sending.py \
         --zzk_api_client_path /path/to/zzk_api_client_dir \
@@ -74,8 +81,28 @@ def parse_args():
     return p.parse_args()
 
 
+def read_executed_twist(trainer, arm, timeout=0.5, poll=0.05):
+    """Poll the newest `executed_parts_reference_motions` sample for `{arm}_arm`'s
+    echoed reference twist (ZzkApiStatus v5 admittance-controller feedback).
+    Returns the (6,) chassis-frame ``chassis_V_tcp`` array, or None on timeout or
+    if the part reported a pose reference instead (not velocity-sourced)."""
+    part_name = f"{arm}_arm"
+    start = time.time()
+    while time.time() - start < timeout:
+        status = trainer.zzk_client.receive_status()
+        motions = status.get("executed_parts_reference_motions") or []
+        if motions:
+            motion = motions[-1].get("part_motions", {}).get(part_name)
+            if motion is not None and motion["chassis_V_tcp"] is not None:
+                return np.asarray(motion["chassis_V_tcp"], np.float32)
+        time.sleep(poll)
+    return None
+
+
 def send_leg(trainer, arm, tcp, axis_idx, value, steps, rate, dry_run):
-    """Send `steps` twist commands with `value` on one axis; zero elsewhere."""
+    """Send `steps` twist commands with `value` on one axis; zero elsewhere.
+    After the last send, read back the echoed twist and compare (see module
+    docstring)."""
     arm_key = f"{arm}_arm"
     period = 1.0 / rate
     for i in range(steps):
@@ -90,6 +117,21 @@ def send_leg(trainer, arm, tcp, axis_idx, value, steps, rate, dry_run):
             trainer.send_action(action, ts, tool_center_point=tcp)
             print(f"  send {arm_key} {np.round(vec, 4).tolist()}  ts={ts}")
         time.sleep(period)
+
+    if dry_run:
+        return
+    sent = np.zeros(6, np.float32)
+    sent[axis_idx] = value
+    echoed = read_executed_twist(trainer, arm)
+    if echoed is None:
+        print("  \033[91m[echo] no executed_parts_reference_motions twist sample for "
+              f"'{arm_key}' — status did not report what we sent.\033[0m")
+        return
+    d = float(np.abs(echoed - sent).max())
+    tag = "OK" if d <= max(abs(value) * 0.5, 1e-3) else "MISMATCH"
+    color = "92" if tag == "OK" else "91"
+    print(f"  \033[{color}m[echo] status chassis_V_tcp={np.round(echoed, 4).tolist()} "
+          f"vs sent {np.round(sent, 4).tolist()}  (|Δ|={d:.4f})  {tag}\033[00m")
 
 
 def run_phase(trainer, args, name, axes, delta):
