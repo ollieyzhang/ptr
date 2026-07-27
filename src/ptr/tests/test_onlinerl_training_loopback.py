@@ -35,6 +35,15 @@ real robot) over the same ZZK interface — the next layer up from the fake-env 
                    pose against the same SE(2) composition ``move_mobile_base`` uses,
                    within ``--nav_pos_tol`` / ``--nav_yaw_tol_deg``.
 
+  --mode command_echo  verifies mmt_zebase's ZzkApiStatus v5 executed-reference-motion
+                   feedback (``executed_parts_reference_motions``) actually echoes what we
+                   send: a velocity/twist command's ``chassis_V_tcp``, a position command's
+                   ``chassis_T_tcp_reference``, the command-source attribution
+                   (policy/teleop), and a smoke test of the new compliant
+                   ``send_position_command`` path (``ZzkApiPositionPartAction``
+                   ``compliance_request``). No learner. Small real motions -- start in free
+                   space (see ``--echo_delta``).
+
 Prereqs (loopback):
     cd <mmt_zebase> && bazel run //mmt/zebase/launch:tzkm0004_loopback
     # then in the visualizer Processes panel click Start on `zzk_api_server` (binds :8888)
@@ -61,6 +70,7 @@ Usage:
     uv run python src/ptr/tests/test_onlinerl_training_loopback.py --mode navigation --robot loopback \\
         --nav_dx 0.3 --nav_dyaw 15
     uv run python src/ptr/tests/test_onlinerl_training_loopback.py --mode navigation --robot loopback --nav_square
+    uv run python src/ptr/tests/test_onlinerl_training_loopback.py --mode command_echo --robot loopback
 """
 import argparse
 import os
@@ -80,7 +90,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from src.ptr.config.robot_config import add_robot_args, resolve_robot_params
-from src.ptr.envs.mmt_online_rl_env import MmtOnlineRlEnv
+from src.ptr.envs.mmt_online_rl_env import MmtOnlineRlEnv, STATE_POSE_ROWS
 
 
 # --- tiny console helpers (match test_onlinerl_training.py) -------------------
@@ -258,6 +268,195 @@ def run_navigation(task, args):
 
     env.close()
     return passed
+
+
+# ---------------------------------------------------------------------------
+# Mode: command_echo — verify the ZZK status echoes back what we send.
+# ---------------------------------------------------------------------------
+# mmt_zebase's ZzkApiStatus v5 ("Add executed reference-motion feedback to the ZZK
+# API status.") added `executed_parts_reference_motions`: a ring of per-tick samples
+# of what the hybrid cartesian (admittance) controller was ACTUALLY tracking --
+# `chassis_T_tcp_reference` for pose-sourced commands, `chassis_V_tcp_linear/angular`
+# for velocity-sourced ones -- plus which command source (policy/teleop) produced it.
+# These checks send a known command and confirm the echo matches, i.e. that "action
+# in status" faithfully reports the command we sent, not just that the send call
+# didn't raise.
+#
+# NOTE: the echo covers POSE/TWIST tracking only. The compliance (admittance)
+# force/torque TARGET itself is not echoed anywhere in ZzkApiStatus, so
+# _check_compliant_position_echo can only smoke-test that a compliant
+# send_position_command (ZzkApiPositionPartAction.compliance_request, added
+# alongside "Support teleop interruption of compliant policy actions.") is accepted
+# and completes -- not that the force target took effect (use the F/T reward /
+# test_success_identifier.py for that).
+_SOURCE_NAMES = {0: "unknown", 1: "policy", 2: "teleop"}
+
+
+def _latest_reference_motion(env, part_name, timeout=1.0, poll=0.05, settle=0.15):
+    """Poll `executed_parts_reference_motions` until the newest ring sample includes
+    `part_name`; return (sample, part_motion), or (None, None) on timeout. `settle`
+    is slept first so the per-tick ring has time to pick up the command just sent."""
+    time.sleep(settle)
+    start = time.time()
+    while time.time() - start < timeout:
+        status = env.zzk_client.receive_status()
+        motions = status.get("executed_parts_reference_motions") or []
+        if motions:
+            sample = motions[-1]                  # ring is oldest-first -> newest last
+            motion = sample["part_motions"].get(part_name)
+            if motion is not None:
+                return sample, motion
+        time.sleep(poll)
+    return None, None
+
+
+def _check_velocity_echo(env, args):
+    """Send a known chassis-frame twist for a short burst; confirm the echoed
+    `chassis_V_tcp` matches and the command source is attributed correctly (this
+    script sends over the TCP bridge, which the server attributes to 'policy')."""
+    part_name = f"{env.arm}_arm"
+    twist = [args.echo_delta, 0.0, 0.0, 0.0, 0.0, 0.0]
+    info(f"velocity echo: sending {part_name} twist {twist} x{args.echo_steps} "
+         f"(tcp={env.tcp})")
+    period = 1.0 / args.echo_rate
+    for _ in range(args.echo_steps):
+        obs = env.get_observation()
+        env.send_action({part_name: twist}, obs["timestamp"], tool_center_point=env.tcp)
+        time.sleep(period)
+
+    sample, motion = _latest_reference_motion(env, part_name, timeout=args.echo_timeout)
+    # Always leave the arm at rest before checking, regardless of outcome.
+    env.send_action({part_name: [0.0] * 6}, env.get_observation()["timestamp"],
+                    tool_center_point=env.tcp)
+    if motion is None:
+        fail(f"velocity echo: no executed_parts_reference_motions sample for "
+             f"'{part_name}' arrived within {args.echo_timeout}s.")
+        return False
+
+    passed = True
+    if motion["chassis_V_tcp"] is None:
+        fail("velocity echo: chassis_V_tcp is None for a velocity-sourced command "
+             "(expected the sent twist to be echoed).")
+        passed = False
+    else:
+        echoed = np.asarray(motion["chassis_V_tcp"], np.float32)
+        d = float(np.abs(echoed - np.asarray(twist, np.float32)).max())
+        if d > args.echo_tol:
+            fail(f"velocity echo: sent {twist} but status echoed {echoed.tolist()} "
+                 f"(|Δ|={d:.4f} > {args.echo_tol}).")
+            passed = False
+        else:
+            ok(f"velocity echo: status echoed {echoed.tolist()} (|Δ|={d:.4f})")
+
+    source = _SOURCE_NAMES.get(sample["source"], sample["source"])
+    if source != "policy":
+        fail(f"velocity echo: command source reported as '{source}', expected "
+             f"'policy' (this script sends over the TCP bridge).")
+        passed = False
+    else:
+        ok(f"velocity echo: command source correctly attributed to '{source}'")
+    return passed
+
+
+def _current_full_pose(env):
+    """Full 6D chassis-frame [x,y,z,rx,ry,rz] pose of the TCP `send_position_command`
+    targets -- arm tip or gripper tip, per ``env.tcp`` (must match, or "current +
+    small delta" silently becomes a big jump equal to the arm-tip/gripper-tip
+    offset). Unlike ``env.current_ee_pose()``, not truncated to ``cfg.pose_dim``
+    (some tasks set pose_dim < 6, which would build an invalid <6-element
+    send_position_command)."""
+    state = env._parse_state(env.zzk_client.receive_status())
+    if state is None:
+        raise RuntimeError("command_echo: could not read the current pose from the ZZK status.")
+    suffix = "gripper_tip" if env.tcp == "gripper_tip" else "arm_tip"
+    return state[STATE_POSE_ROWS[f"chassis_T_{env.arm}_{suffix}"]].astype(np.float32).copy()
+
+
+def _check_position_echo(env, args):
+    """Send a small absolute-pose delta via send_position_command; confirm the
+    echoed `chassis_T_tcp_reference` matches the commanded target and that
+    chassis_V_tcp is NOT populated (pose-sourced, not velocity-sourced)."""
+    part_name = f"{env.arm}_arm"
+    target = _current_full_pose(env)
+    target[0] += args.echo_delta
+    info(f"position echo: sending {part_name} target {np.round(target, 4).tolist()} "
+         f"(tcp={env.tcp})")
+    env.zzk_client.send_position_command(
+        {part_name: {"pose": [float(x) for x in target]}}, tool_center_point=env.tcp)
+    _wait_position_idle(env, args.echo_timeout)
+
+    sample, motion = _latest_reference_motion(env, part_name, timeout=args.echo_timeout)
+    if motion is None:
+        fail(f"position echo: no executed_parts_reference_motions sample for "
+             f"'{part_name}' arrived within {args.echo_timeout}s.")
+        return False
+
+    passed = True
+    if motion["chassis_V_tcp"] is not None:
+        fail("position echo: chassis_V_tcp is populated for a position-sourced "
+             "command (expected None -- only velocity-sourced commands should "
+             "report a twist).")
+        passed = False
+    echoed = np.asarray(motion["chassis_T_tcp_reference"], np.float32)
+    d = float(np.abs(echoed[:3] - target[:3]).max())
+    if d > args.echo_tol:
+        fail(f"position echo: sent target {target.tolist()} but status echoed "
+             f"{echoed.tolist()} (position |Δ|={d:.4f} > {args.echo_tol}).")
+        passed = False
+    else:
+        ok(f"position echo: status echoed {echoed.tolist()} (position |Δ|={d:.4f})")
+    return passed
+
+
+def _check_compliant_position_echo(env, args):
+    """Smoke-test the new compliant send_position_command path
+    (ZzkApiPositionPartAction v1 compliance_request): confirm a compliant position
+    move is accepted and completes. The force/torque TARGET is not echoed anywhere
+    in ZzkApiStatus, so this cannot verify the target took effect -- only that the
+    compliant request path runs end-to-end without error."""
+    part_name = f"{env.arm}_arm"
+    target = _current_full_pose(env)
+    target[0] -= args.echo_delta   # roughly cancel _check_position_echo's move
+    info(f"compliant position echo: sending {part_name} target "
+         f"{np.round(target, 4).tolist()} with compliance enabled (force=torque=0)")
+    try:
+        env.zzk_client.send_position_command(
+            {part_name: {"pose": [float(x) for x in target],
+                        "compliance": {"force": (0.0, 0.0, 0.0),
+                                       "torque": (0.0, 0.0, 0.0)}}},
+            tool_center_point=env.tcp)
+        _wait_position_idle(env, args.echo_timeout)
+    except Exception as e:
+        fail(f"compliant position echo: send_position_command raised: {e}")
+        return False
+    status = env.zzk_client.receive_status()
+    if status.get("parts_position_command_running"):
+        fail("compliant position echo: parts_position_command_running is still True "
+             "after waiting -- the move did not complete.")
+        return False
+    ok("compliant position echo: compliant send_position_command accepted and "
+       "completed (the force/torque target itself is not echoed in status -- verify "
+       "its effect via test_success_identifier.py / the F/T reward).")
+    return True
+
+
+def _wait_position_idle(env, timeout, poll=0.05):
+    """Poll ZZK status until the position command finishes (or timeout)."""
+    start = time.time()
+    while time.time() - start < timeout:
+        if not env.zzk_client.receive_status().get("parts_position_command_running"):
+            return
+        time.sleep(poll)
+    fail(f"position command did not report idle within {timeout:.1f}s.")
+
+
+def run_command_echo(task, args):
+    print(_c("\n=== command_echo: verify the ZZK status echoes the sent command ===", "93"))
+    env = build_env(task, args, with_reward=False)
+    checks = [_check_velocity_echo, _check_position_echo, _check_compliant_position_echo]
+    results = [check(env, args) for check in checks]   # run all -- don't short-circuit
+    env.close()
+    return all(results)
 
 
 # ---------------------------------------------------------------------------
@@ -502,8 +701,9 @@ def parse_args():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_robot_args(p)                             # --robot/--config/--zzk_api_client_path/...
-    p.add_argument("--mode", choices=["dry_run", "loopback", "resume", "navigation"],
-                  default="loopback",)
+    p.add_argument("--mode",
+                   choices=["dry_run", "loopback", "resume", "navigation", "command_echo"],
+                   default="loopback",)
     p.add_argument("--task", default="pick", help="src/ptr/config/<task>_config.py")
     p.add_argument("--steps", type=int, default=50, help="env steps to run.")
     p.add_argument("--print_every", type=int, default=1)
@@ -544,6 +744,19 @@ def parse_args():
                    help="navigation: max allowed position error (m) vs the expected SE(2) target.")
     p.add_argument("--nav_yaw_tol_deg", type=float, default=5.0,
                    help="navigation: max allowed yaw error (degrees) vs the expected target.")
+    # command_echo (ZzkApiStatus executed-reference-motion feedback)
+    p.add_argument("--echo_delta", type=float, default=0.02,
+                   help="command_echo: twist (m/s) / position delta (m) magnitude "
+                        "used for the round-trip checks.")
+    p.add_argument("--echo_tol", type=float, default=0.01,
+                   help="command_echo: max allowed |echoed - sent| before FAIL.")
+    p.add_argument("--echo_steps", type=int, default=5,
+                   help="command_echo: number of twist sends in the velocity-echo burst.")
+    p.add_argument("--echo_rate", type=float, default=10.0,
+                   help="command_echo: send rate (Hz) for the velocity-echo burst.")
+    p.add_argument("--echo_timeout", type=float, default=3.0,
+                   help="command_echo: seconds to wait for a fresh echo sample / for a "
+                        "position move to go idle.")
     return p.parse_args()
 
 
@@ -555,7 +768,7 @@ def main():
              f"steps={args.steps}", "96"))
     task = load_task(args.task)
     runner = {"dry_run": run_dry_run, "loopback": run_loopback, "resume": run_resume,
-             "navigation": run_navigation}[args.mode]
+             "navigation": run_navigation, "command_echo": run_command_echo}[args.mode]
     try:
         passed = runner(task, args)
     except Exception as e:
