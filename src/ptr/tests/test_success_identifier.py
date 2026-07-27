@@ -11,6 +11,12 @@ Baseline: at startup it captures the tared vertical-force baseline from the firs
 observation — so START WITH THE GRIPPER EMPTY / NOT HOLDING ANYTHING. Then grasp
 an object and watch `grasped` flip.
 
+Also prints ZzkApiStatus's command-source attribution (`active_command_source`)
+and whether the grasp arm's part appears in the executed-reference-motion ring
+(`executed_parts_reference_motions`, ZzkApiStatus v5) — while you teleoperate by
+hand this should read `src=teleop, ref=yes`; anything else means the status/command
+alignment for this arm/part_name is off.
+
 Usage (on the robot):
     uv run python src/ptr/tests/test_success_identifier.py \
         --zzk_api_client_path /path/to/zzk_api_client_dir \
@@ -33,6 +39,9 @@ from src.ptr.config.robot_config import add_robot_args, resolve_robot_params
 from src.ptr.rewards.gripper import GripperPositionDetector
 from src.ptr.rewards.pick_success_classifier_state import PickSuccessClassifier
 from src.ptr.envs.mmt_online_rl_env import MmtEnvConfig, MmtOnlineRlEnv
+
+
+_SOURCE_NAMES = {0: "unknown", 1: "policy", 2: "teleop"}
 
 
 def build_detector(gripper, args):
@@ -103,8 +112,9 @@ def main():
     print(f"[baseline] fz0 = {reward._baseline!r}  frame={args.frame}  "
           f"gripper={gripper}\n")
     print(f"{'t(s)':>6} {'fz':>8} {'fz-net':>8} {'|F|':>8} "
-          f"{'grip':>8} {'closed':>6} {'p':>6}  grasped")
+          f"{'grip':>8} {'closed':>6} {'p':>6}  grasped  {'src':>7} {'ref':>3}")
 
+    part_name = f"{arm}_arm"
     period = 1.0 / args.rate
     t0 = time.time()
     while True:
@@ -121,8 +131,15 @@ def main():
         grasped = p >= 0.5
         t = time.time() - t0
         grip_s = f"{grip:.3f}" if isinstance(grip, (int, float)) else "  n/a"
+        # ZzkApiStatus v5 command/status alignment: which source is actually driving
+        # this arm right now, and whether it's showing up in the executed-reference
+        # -motion ring under the part_name we expect.
+        source = _SOURCE_NAMES.get(status.get("active_command_source"), "?")
+        motions = status.get("executed_parts_reference_motions") or []
+        has_ref = bool(motions) and part_name in motions[-1].get("part_motions", {})
         print(f"{t:6.1f} {fz:8.3f} {fz_net:8.3f} {fmag:8.3f} "
-              f"{grip_s:>8} {str(closed):>6} {p:6.3f}  {'YES' if grasped else '-'}")
+              f"{grip_s:>8} {str(closed):>6} {p:6.3f}  {'YES' if grasped else '-':<7} "
+              f"{source:>7} {'yes' if has_ref else 'no':>3}")
 
         if args.duration and t >= args.duration:
             break
