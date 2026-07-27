@@ -110,13 +110,87 @@ flags.DEFINE_integer("training_starts", 100, "Transitions before the learner tra
 flags.DEFINE_integer("steps_per_update", 50, "Learner steps between weight broadcasts.")
 flags.DEFINE_integer("max_steps", 1_000_000, "Total learner/actor steps.")
 flags.DEFINE_integer("log_period", 10, "Learner logging period.")
-flags.DEFINE_integer("checkpoint_period", 0, "Learner checkpoint period (0 = off).")
+flags.DEFINE_integer("checkpoint_period", 0,
+                     "DEPRECATED/optional: fixed-step checkpoint period. Crash-resume now "
+                     "saves every episode (on env reset); leave 0 to rely on that.")
+flags.DEFINE_integer("checkpoint_keep", 20, "Number of agent checkpoints to retain.")
 flags.DEFINE_integer("critic_ensemble_size", 2, "Q-ensemble size (2 = clipped double-Q).")
 flags.DEFINE_integer("critic_subsample_size", 0, "REDQ target subsample (0 = use all).")
 
 
 def print_green(x):
     print("\033[92m {}\033[00m".format(x))
+
+
+# ---------------------------------------------------------------------------
+# Crash-resume persistence for the replay buffers.
+#
+# hil-serl checkpoints the agent (actor+critic+optimizer via flax), but NOT the
+# replay buffers -- they live only in the learner's RAM. On a real robot the
+# collected transitions are the expensive asset, so we snapshot both buffers to
+# disk every episode (see learner()), alongside the agent checkpoint. A crash
+# then costs at most the one in-progress episode.
+#
+# We save only the FILLED portion of the ring (rows [:size]) and restore it into
+# a fresh, same-capacity buffer, preserving _insert_index/_size exactly.
+# ---------------------------------------------------------------------------
+def _copy_filled(node, size):
+    """Recursively copy the first `size` rows of a (possibly nested) dataset_dict."""
+    if isinstance(node, np.ndarray):
+        return node[:size].copy()
+    if isinstance(node, dict):
+        return {k: _copy_filled(v, size) for k, v in node.items()}
+    raise TypeError(f"unexpected dataset_dict node: {type(node)}")
+
+
+def _write_filled(dst, src, size):
+    """Recursively write `src` into the first `size` rows of dst (nested dataset_dict)."""
+    if isinstance(dst, np.ndarray):
+        dst[:size] = src
+    elif isinstance(dst, dict):
+        for k in dst:
+            _write_filled(dst[k], src[k], size)
+    else:
+        raise TypeError(f"unexpected dataset_dict node: {type(dst)}")
+
+
+def save_buffer(buffer, path):
+    """Atomically snapshot a ReplayBufferDataStore's filled transitions to `path`.
+
+    Copies the arrays under the buffer's lock (fast memcpy), then pickles/writes
+    outside the lock so the learner's sampler is barely blocked. Temp-file +
+    os.replace makes the on-disk file atomic (never a half-written snapshot)."""
+    with buffer._lock:
+        snap = {
+            "size": buffer._size,
+            "insert_index": buffer._insert_index,
+            "capacity": buffer._capacity,
+            "data": _copy_filled(buffer.dataset_dict, buffer._size),
+        }
+    tmp = f"{path}.tmp"
+    with open(tmp, "wb") as f:
+        pkl.dump(snap, f, protocol=pkl.HIGHEST_PROTOCOL)
+    os.replace(tmp, path)   # atomic on POSIX
+
+
+def restore_buffer(buffer, path):
+    """Restore a snapshot written by save_buffer into `buffer`. Returns #transitions."""
+    with open(path, "rb") as f:
+        snap = pkl.load(f)
+    if snap["size"] > buffer._capacity:
+        raise ValueError(
+            f"snapshot has {snap['size']} transitions > buffer capacity {buffer._capacity}")
+    with buffer._lock:
+        _write_filled(buffer.dataset_dict, snap["data"], snap["size"])
+        buffer._size = snap["size"]
+        buffer._insert_index = snap["insert_index"] % buffer._capacity
+    return snap["size"]
+
+
+def _buffer_paths(ckpt_path):
+    """(online_buffer, demo_buffer) snapshot file paths inside the checkpoint dir."""
+    return (os.path.join(ckpt_path, "replay_buffer.pkl"),
+            os.path.join(ckpt_path, "demo_buffer.pkl"))
 
 
 # ---------------------------------------------------------------------------
@@ -236,11 +310,13 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
 
         obs = next_obs
         if terminated or truncated:
-            stats = {"environment": info}
-            client.request("send-stats", stats)
+            # Order matters for crash-resume: ship this episode's transitions FIRST,
+            # then signal episode-end. The learner handles both on one thread in order,
+            # so its per-episode snapshot includes the data we just shipped.
+            client.update()                     # ship this episode's data
+            client.request("send-stats", {"environment": info})  # -> learner save
             pbar.set_description(f"return: {running_return:.2f}")
             running_return = 0.0
-            client.update()                     # ship this episode's data
             obs, _ = env.reset()
 
 
@@ -248,20 +324,47 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
 
 
 def learner(agent, replay_buffer, demo_buffer, wandb_logger=None):
-    """Learner loop: fill -> RLPD updates -> periodic weight broadcast."""
+    """Learner loop: fill -> RLPD updates -> periodic weight broadcast.
+
+    Crash-resume: every time the actor finishes an episode (env reset) it pings us
+    via the "send-stats" request; we then snapshot both replay buffers AND the agent
+    checkpoint to FLAGS.checkpoint_path. So an unexpected process/robot stop loses at
+    most the one in-progress episode. Saves run on THIS (main) thread -- the callback
+    only bumps an episode counter -- so there is no cross-thread race on `agent`/buffers."""
+    ckpt_path = os.path.abspath(FLAGS.checkpoint_path) if FLAGS.checkpoint_path else None
+    rb_path, db_path = _buffer_paths(ckpt_path) if ckpt_path else (None, None)
+
     start_step = (
-        int(os.path.basename(checkpoints.latest_checkpoint(
-            os.path.abspath(FLAGS.checkpoint_path)))[11:]) + 1
-        if FLAGS.checkpoint_path and os.path.exists(FLAGS.checkpoint_path)
-        and checkpoints.latest_checkpoint(os.path.abspath(FLAGS.checkpoint_path))
+        int(os.path.basename(checkpoints.latest_checkpoint(ckpt_path))[11:]) + 1
+        if ckpt_path and os.path.exists(ckpt_path)
+        and checkpoints.latest_checkpoint(ckpt_path)
         else 0
     )
     step = start_step
+    # Shared with the save path: newest agent + grad-step, and the episode counter
+    # the stats callback bumps (dict writes are atomic under the GIL).
+    latest = {"agent": agent, "step": step, "episodes": 0}
+    saved_episodes = 0
+
+    def save_all():
+        """Persist both buffers + the agent (params+optimizer) as one episode snapshot."""
+        if not ckpt_path:
+            return
+        try:
+            os.makedirs(ckpt_path, exist_ok=True)
+            save_buffer(replay_buffer, rb_path)     # the irreplaceable data first
+            save_buffer(demo_buffer, db_path)
+            checkpoints.save_checkpoint(            # actor+critic+temperature+optimizer
+                ckpt_path, latest["agent"].state, step=int(latest["step"]),
+                keep=FLAGS.checkpoint_keep, overwrite=True)
+        except Exception as e:   # a transient disk error must not kill training
+            print_green(f"[warn] checkpoint save failed: {e}")
 
     def stats_callback(req_type: str, payload: dict) -> dict:
         assert req_type == "send-stats", f"Invalid request type: {req_type}"
+        latest["episodes"] += 1        # episode ended (env reset) -> due for a save
         if wandb_logger is not None:
-            wandb_logger.log(payload, step=step)
+            wandb_logger.log(payload, step=latest["step"])
         return {}
 
     server = TrainerServer(make_trainer_config(), request_callback=stats_callback)
@@ -269,10 +372,13 @@ def learner(agent, replay_buffer, demo_buffer, wandb_logger=None):
     server.register_data_store("actor_env_intvn", demo_buffer)
     server.start(threaded=True)
 
-    # Wait until enough online data has arrived.
+    # Wait until enough online data has arrived (still snapshot warmup episodes).
     pbar = tqdm.tqdm(total=FLAGS.training_starts, initial=len(replay_buffer),
                      desc="filling replay buffer")
     while len(replay_buffer) < FLAGS.training_starts:
+        if latest["episodes"] > saved_episodes:
+            save_all()
+            saved_episodes = latest["episodes"]
         pbar.update(len(replay_buffer) - pbar.n)
         time.sleep(1)
     pbar.close()
@@ -297,10 +403,12 @@ def learner(agent, replay_buffer, demo_buffer, wandb_logger=None):
         if wandb_logger is not None and step % FLAGS.log_period == 0:
             wandb_logger.log(update_info, step=step)
 
-        if (FLAGS.checkpoint_path and FLAGS.checkpoint_period
-                and step > 0 and step % FLAGS.checkpoint_period == 0):
-            checkpoints.save_checkpoint(
-                os.path.abspath(FLAGS.checkpoint_path), agent.state, step=step, keep=20)
+        # Publish the newest agent/step for the save path, then snapshot on each
+        # episode boundary (the actor's "send-stats" bumped latest["episodes"]).
+        latest["agent"], latest["step"] = agent, step
+        if latest["episodes"] > saved_episodes:
+            save_all()
+            saved_episodes = latest["episodes"]
 
 
 ##############################################################################
@@ -352,6 +460,16 @@ def main(_):
             with open(path, "rb") as f:
                 for transition in pkl.load(f):
                     demo_buffer.insert(transition)
+
+        # Crash-resume: reload the latest per-episode buffer snapshots, if any. The
+        # demo snapshot already contains the offline demos above (plus any collected
+        # interventions), so restoring it supersedes the fresh preload -- no double count.
+        if FLAGS.checkpoint_path:
+            rb_path, db_path = _buffer_paths(os.path.abspath(FLAGS.checkpoint_path))
+            if os.path.exists(rb_path):
+                print_green(f"restored online buffer: {restore_buffer(replay_buffer, rb_path)}")
+            if os.path.exists(db_path):
+                print_green(f"restored demo buffer: {restore_buffer(demo_buffer, db_path)}")
         print_green(f"demo buffer: {len(demo_buffer)}  |  online buffer: {len(replay_buffer)}")
 
         wandb_logger = None
