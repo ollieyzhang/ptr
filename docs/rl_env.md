@@ -1,7 +1,8 @@
-# Online RL env — `MmtOnlineRlEnv` — remaining work (picking first)
+# Online RL env — `MmtOnlineRlEnv` — design & remaining work (picking first)
 
-Living checklist for the real-world online-RL **picking** run (hil-serl / RLPD,
-state-only). Completed phases have been pruned; what's below is what's left.
+Living doc for the real-world online-RL **picking** run (hil-serl / RLPD, state-only):
+the **design** of the implemented episode/safety logic (tagged **(common)** vs **(pick)**)
+plus the **remaining checkpoints** to a run. Assembly is future work at the end.
 
 ## Node graph — information flow
 
@@ -101,24 +102,73 @@ flowchart LR
 
 ---
 
-## Pick — remaining checkpoints
+## Pick
 
-### Episode logic + safety (required before any hardware motion)
-- [ ] `_is_safe` — workspace bounds + `|F|` limit → clamp/abort.
-      **SAFETY-CRITICAL — must land before any hardware motion.** `TODO[mmt-zebase]`
-- [ ] `reset()` — home arm, open/settle gripper, re-tare F/T, (re)present object,
-      capture reward baseline. `TODO[mmt-zebase]`
-- [ ] **F/T tare** — solve **first** (the grasp-success reward reads payload weight, which
-      is meaningless without a zeroed baseline). Capture the wrench baseline at a known
-      **no-contact / no-payload** pose (not wherever `reset()` lands), store it, and have
-      the reward's F/T read subtract it. Establishes the tare mechanism the assembly
-      wrench-window reuses. `TODO[mmt-zebase]`
-- [ ] `_compute_terminated` — success via `reward_fn.is_success` (grasp [+ lift]);
-      failure (dropped / out-of-bounds); truncation already handled. `TODO[gym-env]`
+### Episode logic & safety — design (implemented)
+
+The env implements a reusable **online-RL-on-hardware** episode structure; picking fills in
+the task-specific pieces. Tags: **(common)** = a pattern that generalizes to any real-robot
+online-RL task; **(pick)** = a picking-specific choice.
+
+- **Reset.** **(common)** home → settle → capture the reward baseline (`MmtOnlineRlEnv.reset`
+  / `_reset_robot`); homing is `env.move_to_posture(pose)` → `send_motion_planning_command`
+  (motion planner + IK, collision-aware — **existing** zzk_api, no mmt_zebase change; the
+  planner runs in loopback too). **(pick)** home the grasp arm to `cfg.home_ee_pose` (a
+  top-down pose above the pick region, chassis frame) → RELEASE then re-arm the magnet
+  (`arm_gripper_on_reset`; Cartesian homing doesn't touch the gripper, so the drop is
+  explicit) → settle. Object re-presentation is manual/static for the fixed-object v1.
+- **F/T tare.** **(pick)** none needed — the ZZK status is already *tared* server-side
+  (`tared_force_torque_wrench`, incl. `wrench_at_gripper_tip_in_chassis`) and
+  `PickSuccessClassifier` also subtracts a per-episode baseline. A `tare_force_sensors` API
+  (mirroring the GUI / `PtrTask::TareForceSensors`) is only worth adding for the assembly
+  wrench-window / compliance.
+- **Safety + expert takeover.** **(common)** `_is_safe` gates the **predicted** next EE
+  position (`current + v·dt`) against `workspace_lo/hi` and measured `|F|` against
+  `max_force_n`; on a violation the env **latches** into expert control — the policy is
+  stopped for the rest of the episode (arm holds), a loud banner requests teleop, and the
+  expert drives via server-side SpaceMouse. Clears on `reset()` (or `touch resume_signal_path`
+  once safe). The actor skips storing pure holds; expert teleop → `intervene_action` → demo
+  buffer. *(Stronger than hil-serl, which soft-clips the workspace and never force-gates.)*
+  **(pick)** limits default to `±0.5 m` (chassis frame) / `50 N` — calibrate.
+- **Termination.** **(common)** `_compute_terminated` via `reward_fn.is_success`; truncation
+  at `max_traj_length`; `masks = 1 − terminated` (bootstrap through truncation, cut on
+  success). **(pick)** **sustained-grasp** success — `P(success) ≥ 0.8` for the last 5 steps
+  (= 1 s at 5 Hz), a stateful window cleared each `reset()` (so a momentary force spike does
+  not terminate). Failure: out-of-bounds → the safety latch (not termination); dropped
+  object → probability falls → truncation.
+
+### Calibrate before hardware (pick)
+- [ ] `pick_config` safety: `workspace_lo/hi` (chassis frame) + `max_force_n` — defaults
+      `±0.5 m` / `50 N`. Set to the real cell before any hardware motion.
+- [ ] `home_ee_pose` — the grasp-arm top-down home `[x,y,z,rx,ry,rz]` (chassis frame); read it
+      off the robot at the desired home (e.g. drive to `ptr_top_down`). `None` → homing skipped.
+- [ ] `OBJECT_POSITION` (or a vision estimate) so the object-relative state is meaningful,
+      + a `random_steps` warmup for the actor.
 
 ### Verify → run
-- [ ] Dry-run: learner `fake_env=True` + real-robot actor with **learning disabled** —
-      verify obs/action shapes, live reward signal, safety trips, control rate.
+
+First launch the sim once: `cd <mmt_zebase> && bazel run //mmt/zebase/launch:tzkm0004_loopback`,
+then in the visualizer **Processes** panel click **Start** on `zzk_api_server` (binds `:8888`).
+Test layers (test script: `tests/test_onlinerl_training_loopback.py`, `--robot loopback`):
+
+- [ ] **Dry run** (env ↔ robot only, no learner/agentlace):
+      `test_onlinerl_training_loopback.py --mode dry_run --robot loopback [--seek_edge]`.
+      Runs the real `reset()`→`step()` loop with random (or `--seek_edge`, drive +x) actions;
+      prints per step state/action/command/reward/terminated/expert_control. Verifies obs→
+      action→command→send, live reward, reset/homing, control rate, and the **safety-latch
+      expert takeover** (`--seek_edge` pushes to the workspace bound to trip it).
+- [ ] **Loopback integration** (whole pipeline, one process):
+      `test_onlinerl_training_loopback.py --mode loopback --robot loopback --steps 400`.
+      Real env ↔ loopback + state-only SAC + RLPD 50/50 buffers + inline learner updates
+      (+ `--sim_intervene_prob` to exercise the demo buffer). Verifies the loop runs + learns.
+      *(The two-process agentlace path is the separate `mmt_online_rl.py --learner/--actor`
+      launch — same `--robot loopback` connection.)*
+      **Caveats:** loopback is KINEMATIC — no contact physics, so the F/T grasp reward reads
+      ~0 (validates plumbing, not grasp learning — use reach2d for the algorithm). Reset
+      homing works in loopback (the motion planner is in the loopback process set) once
+      `cfg.home_ee_pose` is set to a reachable pose; leave it `None` to skip homing. The
+      default safety box (±0.5 m) may trip immediately if it doesn't match the arm's real
+      chassis-frame position — the dry run is how you find that out.
 - [ ] Collect teleop **demos** in the same obs/action encoding → seed the demo buffer
       (fill `pick_config.demo_paths`).
 - [ ] Autonomous RLPD (state-only, CPU) → validate learning → then enable interventions.
@@ -212,5 +262,7 @@ transform+tare, tare in `reset`) → (2) `assembly_config` wiring (encoder load,
 ---
 
 ## Suggested next step
-**`_is_safe`** (workspace + `|F|` clamp/abort) — safety-critical, gates every hardware run —
-then `reset()` and `_compute_terminated`.
+Episode logic + safety is **complete** (`_is_safe` + expert takeover, `reset()`, tare,
+`_compute_terminated`). Next: **calibrate** `pick_config` safety (`workspace_lo/hi`,
+`max_force_n`) and the object pose, then run the **loopback integration** (Verify → run) to
+exercise the full stack — obs/action/reset/timing/agentlace + the workspace safety latch.
