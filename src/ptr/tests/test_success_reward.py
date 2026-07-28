@@ -24,11 +24,23 @@ Usage (on the robot):
     uv run python src/ptr/tests/test_success_reward.py \
         --zzk_api_client_path /path/to/zzk_api_client_dir \
         --arm right --gripper magnetic
+
+Saving readings: by default every printed row is ALSO appended to a CSV file (plus a
+.meta.json sidecar with the run's baseline/config), so you can plot the readings later
+and line them up with a separately-recorded video. Each row carries a wall-clock
+``wall_time`` (unix epoch seconds) — sync it against your recording's own start time.
+Rows are flushed to disk immediately (Ctrl+C kills this process abruptly, without a
+graceful shutdown — see ``_connect_zzk``), so nothing up to the last printed line is
+lost. Always saved into THIS SAME ``src/ptr/tests/`` folder (no path to configure):
+``success_reward_<robot>_<arm>_<timestamp>.csv``; turn saving off with ``--no_save``.
 """
 import argparse
+import csv
+import json
 import signal
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -57,12 +69,12 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     add_robot_args(p)  # --robot/--config/--zzk_api_client_path/--robot_hostname/--robot_port/--arm
-    p.add_argument("--gripper", default=None,
+    p.add_argument("--gripper", default="magnetic",
                    choices=["none", "robotiq", "magnetic"],
                    help="Override gripper-close detector; 'none' = force-only.")
     p.add_argument("--frame", default="gripper_tip_in_chassis",
                    help="Wrench frame (gravity-aligned recommended).")
-    p.add_argument("--force-threshold", type=float, default=3.0,
+    p.add_argument("--force-threshold", type=float, default=1.0,
                    help="|fz| (N) at logistic midpoint = payload weight for p=0.5.")
     p.add_argument("--force-scale", type=float, default=1.0)
     p.add_argument("--gripper-closed-below", type=float, default=0.2,
@@ -74,6 +86,9 @@ def parse_args():
     p.add_argument("--rate", type=float, default=5.0, help="Print rate (Hz).")
     p.add_argument("--duration", type=float, default=0.0,
                    help="Seconds to run; 0 = until Ctrl+C.")
+    p.add_argument("--no_save", action="store_true",
+                   help="Don't save readings to disk (default: always save into this "
+                        "same tests/ folder) — print only.")
     return p.parse_args()
 
 
@@ -95,7 +110,7 @@ def main():
         gripper_detector=build_detector(gripper, args),
     )
 
-    trainer = MmtOnlineRlEnv(
+    env = MmtOnlineRlEnv(
         MmtEnvConfig(arm=cfg["arm"]), fake_env=False, reward_fn=reward,
         zzk_api_client_path=cfg["zzk_api_client_path"],
         robot_hostname=cfg["robot_hostname"], robot_port=cfg["robot_port"],
@@ -111,20 +126,49 @@ def main():
     }.get(args.frame, args.frame)
     arm_row = {"left": 0, "right": 1}[arm]
 
+    # check the wrench buffer length
+    structured_status = env.get_observation()
+    wrench_buffer = structured_status.get(frame_key)
+    print(f"[status] wrench_buffer length = {len(wrench_buffer) if wrench_buffer is not None else 'n/a'}")
+    time.sleep(2)
+    
     print(f"\n[baseline] capturing tared fz baseline for arm='{arm}' — "
           f"ENSURE THE GRIPPER IS EMPTY NOW.")
-    status = trainer.zzk_client.receive_status()   # RAW status = reward input
+    status = env.zzk_client.receive_status()   # RAW status = reward input
     reward.reset(status)                            # captures reward._baseline
-    print(f"[baseline] fz0 = {reward._baseline!r}  frame={args.frame}  "
+    print(f"\n[baseline] fz0 = {reward._baseline!r}  frame={args.frame}  "
           f"gripper={gripper}\n")
-    print(f"{'t(s)':>6} {'fz':>8} {'fz-net':>8} {'|F|':>8} "
-          f"{'grip':>8} {'closed':>6} {'p':>6}  grasped  {'src':>7} {'ref':>3}")
+    time.sleep(2)
 
     part_name = f"{arm}_arm"
     period = 1.0 / args.rate
     t0 = time.time()
+
+    csv_file = writer = None
+    if not args.no_save:
+        # Always this same tests/ folder — no path to configure.
+        save_path = (Path(__file__).resolve().parent /
+                     f"success_reward_{cfg['robot']}_{arm}_{datetime.now():%Y%m%d_%H%M%S}.csv")
+        csv_file = open(save_path, "w", newline="")
+        writer = csv.writer(csv_file)
+        writer.writerow(["wall_time", "t", "zzk_timestamp", "fz", "fz_net", "force_mag",
+                          "gripper_position", "gripper_closed", "success_prob", "grasped",
+                          "command_source", "has_ref"])
+        csv_file.flush()
+        meta_path = save_path.with_suffix(".meta.json")
+        with open(meta_path, "w") as f:
+            json.dump({
+                "robot": cfg["robot"], "robot_hostname": cfg["robot_hostname"],
+                "robot_port": cfg["robot_port"], "arm": arm, "gripper": gripper,
+                "frame": args.frame, "force_threshold": args.force_threshold,
+                "force_scale": args.force_scale, "baseline_fz0": reward._baseline,
+                "started_wall_time": t0,   # unix epoch at t=0 -- sync point for a video
+            }, f, indent=2)
+        print(f"[save] readings -> {save_path}")
+        print(f"[save] metadata -> {meta_path}\n")
+
     while True:
-        status = trainer.zzk_client.receive_status()
+        status = env.zzk_client.receive_status()
         w = status.get(frame_key)                   # (2,6) or None
         row = np.asarray(w, np.float32)[arm_row] if w is not None else None
         fz = float(row[2]) if row is not None else float("nan")
@@ -143,13 +187,25 @@ def main():
         source = SOURCE_NAMES.get(status.get("active_command_source"), "?")
         motions = status.get("executed_parts_reference_motions") or []
         has_ref = bool(motions) and part_name in motions[-1].get("part_motions", {})
+
+        if writer is not None:
+            writer.writerow([f"{time.time():.3f}", f"{t:.3f}", status.get("timestamp", ""),
+                              fz, fz_net, fmag, grip if grip is not None else "",
+                              closed, p, grasped, source, has_ref])
+            csv_file.flush()   # Ctrl+C kills abruptly (SIG_DFL) -- flush every row, not on close
+
+        print(f"\n{'t(s)':>6} {'fz':>8} {'fz-net':>8} {'|F|':>8} "
+                  f"{'grip':>8} {'closed':>6} {'p':>6}  grasped  {'src':>7} {'ref':>3}")
         print(f"{t:6.1f} {fz:8.3f} {fz_net:8.3f} {fmag:8.3f} "
               f"{grip_s:>8} {str(closed):>6} {p:6.3f}  {'YES' if grasped else '-':<7} "
-              f"{source:>7} {'yes' if has_ref else 'no':>3}")
+              f"{source:>7} {'yes' if has_ref else 'no':>3}\n")
 
         if args.duration and t >= args.duration:
             break
         time.sleep(period)
+
+    if csv_file is not None:
+        csv_file.close()
 
 
 if __name__ == "__main__":
