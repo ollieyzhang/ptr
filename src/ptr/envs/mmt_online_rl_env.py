@@ -20,9 +20,10 @@ hil-serl environment contract (what the actor loop in examples/train_rlpd.py use
   * ``step(a)``           -> (obs, reward, terminated, truncated, info)   [5-tuple]
   * teleop intervention is arbitrated SERVER-SIDE (SpaceMouse <-> ZZK API server); the
         env surfaces it: when ``status["policy_interrupted"]`` is set it recovers the
-        human's action (the task's ``normalize_action`` applied to the status's applied
-        command) and emits ``info["intervene_action"]`` so the actor routes the
-        transition to the demo buffer. Needs ``parts_action`` in receive_status().
+        human's action (the task's ``normalize_action`` applied to the status's
+        ``executed_parts_reference_motions`` teleop-sourced samples) and emits
+        ``info["intervene_action"]`` so the actor routes the transition to the demo
+        buffer.
   * optional ``info["grasp_penalty"]``     -> only for a learned gripper (hybrid agent).
 
 State representation (per-task, composable via MmtEnvConfig)
@@ -67,11 +68,11 @@ Open TODOs (see inline for details):
      settle, then capture the reward baseline. Today it only reads one observation.
   6. TODO[gym-env] Termination/safety: ``_compute_terminated`` (task success via the
      reward classifier), ``_is_safe`` (workspace + force limits).
-  7. TODO[mmt-zebase] Interventions (server-side): the env emits info["intervene_action"]
-     when status["policy_interrupted"], recovering the human action via the task's
-     ``normalize_action(env, status)`` (inverse of denormalize_action). Blocked on
-     ``parts_action`` (the applied command) being exposed in receive_status(); until then
-     ``normalize_action`` returns None and no interventions are recorded.
+  7. Interventions (server-side): the env emits info["intervene_action"] when
+     status["policy_interrupted"], recovering the human action via the task's
+     ``normalize_action(env, status)`` (inverse of denormalize_action), which reads
+     the teleop-sourced samples in status["executed_parts_reference_motions"]
+     (see pick_config.normalize_action).
   8. TODO[rl-agent] Learned gripper: if the action includes a gripper dim, emit
      ``info["grasp_penalty"]`` and switch the training factory to the hybrid agent.
   9. TODO[gym-env] obs_horizon > 1 stacking (today horizon is 1; hil-serl's
@@ -197,6 +198,12 @@ class MmtEnvConfig:
                                              # before re-arming.
     reset_settle_seconds: float = 1.0        # settle after homing/arming so F/T transients decay
                                              # before the reward baseline is captured.
+
+    # --- mobile-base reset randomization (hil-serl Franka RANDOM_RESET pattern,
+    #     ported to the base) ---------------------------------------------------
+    random_base_reset: bool = False          # jitter the mobile base each reset()
+    random_base_xy_range: float = 0.0        # meters, uniform in [-r, r] per axis (x, y)
+    random_base_yaw_range: float = 0.0       # radians, uniform in [-r, r]
 
     # --- safety latch / expert takeover (used by step()'s safety handling) ---
     # When _is_safe trips, the policy is STOPPED for the rest of the episode and the
@@ -381,6 +388,22 @@ class MmtOnlineRlEnv(gym.Env):
             self._set_gripper(cfg.gripper_engage_position)    # re-arm for the next grasp
             print(f"Gripper re-armed (magnet ON) for the next grasp.")
         time.sleep(max(0.0, cfg.reset_settle_seconds))
+        self._randomize_base()
+
+    def _randomize_base(self) -> None:
+        """Jitter the mobile base by a random SE(2) delta (uniform in
+        ``[-random_base_xy_range, +range]`` per translation axis and
+        ``[-random_base_yaw_range, +range]`` for yaw), via :meth:`move_mobile_base`.
+        No-op unless ``cfg.random_base_reset`` and at least one range is nonzero.
+        Uses ``self.np_random`` (seeded by ``super().reset(seed=...)``, called before
+        ``_reset_robot()``), not a fresh RNG, so episodes are reproducible under a seed."""
+        cfg = self.cfg
+        if not cfg.random_base_reset or not (cfg.random_base_xy_range or cfg.random_base_yaw_range):
+            return
+        dx, dy = self.np_random.uniform(-cfg.random_base_xy_range, cfg.random_base_xy_range, 2)
+        dyaw = self.np_random.uniform(-cfg.random_base_yaw_range, cfg.random_base_yaw_range)
+        print(f"Randomizing base reset pose: dx={dx:.3f} dy={dy:.3f} dyaw={np.degrees(dyaw):.1f}deg")
+        self.move_mobile_base([float(dx), float(dy), float(dyaw)])
 
     def move_to_posture(self, pose) -> None:
         """Move the grasp arm to ``pose`` in chassis frame via the motion planner (IK + collision-aware).
@@ -546,10 +569,10 @@ class MmtOnlineRlEnv(gym.Env):
                 info["safety_reason"] = self._safety_reason
         # Server-side intervention: teleop is arbitrated by the ZZK server. When the
         # status flags policy_interrupted, recover the human's action from the status's
-        # applied command (via the task's intervene_fn, normalized to the policy's
-        # [-1,1]) and surface it as info["intervene_action"], so the actor overrides the
-        # stored action and routes this transition to the demo buffer. Inert until
-        # parts_action is exposed in receive_status() (intervene_fn returns None).
+        # executed_parts_reference_motions teleop-sourced samples (via the task's
+        # intervene_fn, normalized to the policy's [-1,1]) and surface it as
+        # info["intervene_action"], so the actor overrides the stored action and routes
+        # this transition to the demo buffer.
         if (self._intervene_fn is not None and self._status is not None
                 and self._status.get("policy_interrupted")):
             a = self._intervene_fn(self, self._status)

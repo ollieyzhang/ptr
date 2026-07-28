@@ -18,6 +18,10 @@ from src.ptr.rewards.pick_success_classifier_state import PickSuccessClassifier
 
 ARM = "right"
 
+# active_command_source / executed_parts_reference_motions[i]["source"] enum, per
+# zzk_api_client.py::_extract_executed_parts_reference_motions (0=unknown, 1=policy).
+TELEOP_SOURCE = 2
+
 # Fixed object position in the chassis frame. The state is the tool position
 # RELATIVE to this. TODO: set to the real object location (replace with a
 # vision / object-pose estimate later — see the object-pose feature follow-up).
@@ -77,19 +81,32 @@ def denormalize_action(env, action) -> np.ndarray:
 
 def normalize_action(env, status):
     """Inverse of denormalize_action for SERVER-SIDE interventions: recover the human's
-    delta-position action from the actual command the ZZK server applied (the reference
-    fed to the admittance controller), mapped back to the policy's [-1,1].
+    linear-velocity action from the ZZK server's executed-action feedback, mapped back
+    to the policy's [-1,1].
 
-    Reads status["parts_action"][<arm>_arm]["translation"] (the applied linear velocity)
-    and divides by MAX_SPEED. Returns None until parts_action is exposed in
-    receive_status() (then interventions start recording automatically).
+    Reads status["executed_parts_reference_motions"] — a ring buffer, oldest first, of
+    samples each tagged with a "source" (TELEOP_SOURCE for teleop) and, per part, an
+    applied "chassis_V_tcp" twist when velocity_command_valid (see
+    zzk_api_client.py::_extract_executed_parts_reference_motions). Averages the linear
+    part of chassis_V_tcp over the teleop-sourced samples for this arm since the last
+    observation — mirrors the F/T buffer-mean pattern in ft_feature(mode="mean").
+    Returns None if no teleop-sourced sample with a valid velocity command is present
+    (no intervention this step).
     """
-    pa = status.get("parts_action")
-    arm_cmd = pa.get(f"{env.arm}_arm") if pa else None
-    if not arm_cmd or "translation" not in arm_cmd:
+    part = f"{env.arm}_arm"
+    motions = status.get("executed_parts_reference_motions") or []
+    velocities = []
+    for sample in motions:
+        if sample.get("source") != TELEOP_SOURCE:
+            continue
+        arm_motion = sample.get("part_motions", {}).get(part)
+        v = None if arm_motion is None else arm_motion.get("chassis_V_tcp")
+        if v is not None:
+            velocities.append(np.asarray(v, np.float32)[:3])   # linear part only
+    if not velocities:
         return None
-    v = np.asarray(arm_cmd["translation"], np.float32)[:3]   # applied linear velocity (m/s)
-    return np.clip(v / MAX_SPEED, -1.0, 1.0).astype(np.float32)   # (3,) normalized delta-position
+    v_mean = np.mean(velocities, axis=0)
+    return np.clip(v_mean / MAX_SPEED, -1.0, 1.0).astype(np.float32)   # (3,) normalized
 
 
 def assemble_state(env, structured) -> np.ndarray:

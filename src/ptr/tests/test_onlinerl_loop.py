@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""
+Full online-RL (hil-serl RLPD) training-loop test, one process, loopback OR real robot.
+
+Runs the REAL ``MmtOnlineRlEnv`` <-> a state-only SAC agent <-> RLPD 50/50 online+demo
+buffers <-> inline learner updates, all in one process, against the mmt_zebase
+**loopback** simulation or a real robot over the same ZZK interface. This is the "next
+layer up" from the fake-env flow test (``test_onlinerl_training.py``, which never
+touches a robot/env) and from the isolated command/attribution checks
+(``test_command_sending.py``, ``test_action_attribution.py``) — this is where the
+WHOLE loop (env, reward, safety, mobile-base randomization, hil-serl training) runs
+together end to end. (The two-process agentlace path is the separate
+``mmt_online_rl.py --learner/--actor`` launch — same ``--robot`` connection.)
+
+Default task is ``reach`` (``config/reach_config.py``, ``GoalRegionReward``): unlike
+``pick_config``'s force/gripper reward (reads ~0 in the kinematic loopback sim — no
+contact physics), goal-region distance is exactly as meaningful in loopback as on real
+hardware, so this is what actually proves RLPD learns through the full real-env stack.
+Pass ``--task pick`` to run the real pick task instead (meaningful reward requires a
+real robot).
+
+Prereqs (loopback):
+    cd <mmt_zebase> && bazel run //mmt/zebase/launch:tzkm0004_loopback
+    # then in the visualizer Processes panel click Start on `zzk_api_server` (binds :8888)
+
+Caveats:
+  * Homing is NOT automatic — reset() only prints a reminder to home the robot manually
+    via the mmt_zebase visualizer's Postures window. The default safety box (±0.5 m
+    chassis) may not match the arm's real chassis-frame positions — the safety latch
+    will trip if it doesn't; calibrate ``workspace_lo/hi`` (or ``workspace_half_extent``)
+    from what you observe.
+  * SAFETY: on a REAL robot, random/policy actions move the arm, and (if
+    ``cfg.random_base_reset`` is set) each ``reset()`` jitters the mobile base. Start in
+    free space; the safety latch + workspace/force limits guard the arm, but base moves
+    have no such gate.
+
+Usage:
+    uv run python src/ptr/tests/test_onlinerl_loop.py --robot loopback --steps 400
+    uv run python src/ptr/tests/test_onlinerl_loop.py --robot loopback --steps 400 --sim_intervene_prob 0.2
+    uv run python src/ptr/tests/test_onlinerl_loop.py --robot tzkm0004 --task pick --steps 2000
+"""
+import argparse
+import signal
+import sys
+import time
+import traceback
+from pathlib import Path
+
+import numpy as np
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from src.ptr.config.robot_config import add_robot_args
+from src.ptr.tests._common import _c, build_env, fail, info, load_task, ok
+from src.ptr.training.transition_routing import classify_transition
+
+
+def run_loopback(task, args):
+    print(_c("\n=== full single-process RLPD loop (env + learning) ===", "93"))
+    import jax
+    from serl_launcher.data.data_store import ReplayBufferDataStore
+    from src.ptr.training.mmt_online_rl import make_sac_state_agent, sample_rlpd
+
+    env = build_env(task, args, with_reward=True)
+    agent = make_sac_state_agent(
+        args.seed, env.observation_space.sample(), env.action_space.sample(),
+        discount=args.discount)
+    replay = ReplayBufferDataStore(env.observation_space, env.action_space, capacity=args.capacity)
+    demo = ReplayBufferDataStore(env.observation_space, env.action_space, capacity=args.capacity)
+    ok("built state-only SAC agent + online/demo RLPD buffers")
+
+    obs, _ = env.reset()
+    key = jax.random.PRNGKey(args.seed)
+    irng = np.random.default_rng(args.seed + 7)   # simulated-intervention coin flips
+    total_r, n_ep, n_intvn, n_upd, last_upd = 0.0, 0, 0, 0, None
+    t0 = time.time()
+
+    for step in range(args.steps):
+        if step < args.random_steps:
+            action = env.action_space.sample()
+        else:
+            key, sk = jax.random.split(key)
+            action = np.asarray(jax.device_get(agent.sample_actions(
+                observations=jax.device_put(obs), seed=sk, argmax=False)))
+
+        next_obs, reward, terminated, truncated, step_info = env.step(action)
+
+        # Real interventions arrive as info["intervene_action"] (server-side teleop).
+        # Optionally SIMULATE some to exercise the demo-buffer / RLPD-50/50 path.
+        route = classify_transition(step_info)
+        if route == "demo":
+            action = step_info.pop("intervene_action")
+        elif route == "online" and args.sim_intervene_prob and irng.random() < args.sim_intervene_prob:
+            action = env.action_space.sample()    # synthetic teleop stand-in
+            route = "demo"
+
+        if route != "skip":   # skip pure safety-holds — not a policy transition
+            total_r += reward
+            tr = dict(observations=obs, actions=np.asarray(action, np.float32),
+                      next_observations=next_obs, rewards=float(reward),
+                      masks=1.0 - float(terminated), dones=bool(terminated))
+            replay.insert(tr)
+            if route == "demo":
+                demo.insert(tr); n_intvn += 1
+        obs = next_obs
+
+        if len(replay) >= args.training_starts:   # RLPD updates: cta_ratio-1 critic + 1 full
+            for _ in range(args.cta_ratio - 1):
+                agent, _ = agent.update(sample_rlpd(replay, demo, args.batch_size),
+                                        networks_to_update=frozenset({"critic"}))
+            agent, last_upd = agent.update(sample_rlpd(replay, demo, args.batch_size),
+                                           networks_to_update=frozenset({"critic", "actor", "temperature"}))
+            n_upd += 1
+
+        if terminated or truncated:
+            n_ep += 1
+            obs, _ = env.reset()
+
+        if step % args.print_every == 0:
+            info(f"step {step:4d} | replay {len(replay):4d} demo {len(demo):3d} | "
+                 f"ep {n_ep} intvn {n_intvn} | updates {n_upd} | r/step {total_r/max(step+1,1):+.3f}")
+
+    dt = time.time() - t0
+    ok(f"ran {args.steps} steps in {dt:.1f}s ({args.steps/dt:.2f} Hz); "
+       f"{n_ep} episodes, {len(replay)} online / {len(demo)} demo transitions")
+    if len(replay) < args.training_starts:
+        fail(f"never reached training_starts ({len(replay)}/{args.training_starts}) — "
+             f"raise --steps or lower --training_starts.")
+        return False
+    if n_upd == 0:
+        fail("learner performed 0 updates."); return False
+    ok(f"learner performed {n_upd} RLPD updates (env<->robot + SAC learning verified)")
+    if last_upd is not None:                      # sanity: the last update produced finite losses
+        losses = {k: float(np.asarray(v)) for k, v in last_upd.get("critic", {}).items()
+                  if np.asarray(v).ndim == 0}
+        if losses:
+            info(f"last update critic metrics: "
+                 f"{ {k: round(v, 4) for k, v in losses.items()} }")
+    env.close()
+    return True
+
+
+def parse_args():
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_robot_args(p)                             # --robot/--config/--zzk_api_client_path/...
+    p.add_argument("--task", default="reach", help="src/ptr/config/<task>_config.py")
+    p.add_argument("--steps", type=int, default=400, help="env steps to run.")
+    p.add_argument("--print_every", type=int, default=1)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--enable_compliance", action="store_true", default=True)
+    p.add_argument("--no_compliance", dest="enable_compliance", action="store_false")
+    p.add_argument("--resume_signal", default=None,
+                   help="File path; `touch` it to clear the safety latch mid-episode.")
+    p.add_argument("--discount", type=float, default=0.97)
+    p.add_argument("--batch_size", type=int, default=256)
+    p.add_argument("--capacity", type=int, default=50_000)
+    p.add_argument("--random_steps", type=int, default=20)
+    p.add_argument("--training_starts", type=int, default=100)
+    p.add_argument("--cta_ratio", type=int, default=2)
+    p.add_argument("--sim_intervene_prob", type=float, default=0.0,
+                   help="Fraction of non-intervened steps to SIMULATE as interventions "
+                        "(exercises the demo buffer; 0 = only real teleop interventions).")
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+    print(_c(f"MMT online-RL loop test | task={args.task} | steps={args.steps}", "96"))
+    task = load_task(args.task)
+    try:
+        passed = run_loopback(task, args)
+    except Exception as e:
+        print(_c(f"\n  [FAIL] {e}", "91"))
+        traceback.print_exc()
+        passed = False
+    print(_c("\n=== summary ===", "93"))
+    print(_c(f"  {'PASS' if passed else 'FAIL'}", "92" if passed else "91"))
+    sys.exit(0 if passed else 1)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    main()

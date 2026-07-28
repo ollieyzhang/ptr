@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """
-Real-robot test: grasp success identifier (READ-ONLY, no commands sent).
+Real-robot-only test: grasp success reward (READ-ONLY, no commands sent).
 
 Teleoperate the mmt_zebase robot by hand; this script continuously reads the
 ZZK status (wrench + gripper), runs the PickSuccessClassifier, and prints whether
 the object is judged grasped. It never sends an action, so it is safe to run
 while a human drives the arm.
+
+REAL ROBOT ONLY — the loopback sim is kinematic (no contact physics), so the
+force-based reward always reads ~0 there; there is nothing to validate in loopback.
 
 Baseline: at startup it captures the tared vertical-force baseline from the first
 observation — so START WITH THE GRIPPER EMPTY / NOT HOLDING ANYTHING. Then grasp
@@ -18,7 +21,7 @@ hand this should read `src=teleop, ref=yes`; anything else means the status/comm
 alignment for this arm/part_name is off.
 
 Usage (on the robot):
-    uv run python src/ptr/tests/test_success_identifier.py \
+    uv run python src/ptr/tests/test_success_reward.py \
         --zzk_api_client_path /path/to/zzk_api_client_dir \
         --arm right --gripper magnetic
 """
@@ -39,9 +42,7 @@ from src.ptr.config.robot_config import add_robot_args, resolve_robot_params
 from src.ptr.rewards.gripper import GripperPositionDetector
 from src.ptr.rewards.pick_success_classifier_state import PickSuccessClassifier
 from src.ptr.envs.mmt_online_rl_env import MmtEnvConfig, MmtOnlineRlEnv
-
-
-_SOURCE_NAMES = {0: "unknown", 1: "policy", 2: "teleop"}
+from src.ptr.tests._common import SOURCE_NAMES
 
 
 def build_detector(gripper, args):
@@ -79,6 +80,11 @@ def parse_args():
 def main():
     args = parse_args()
     cfg = resolve_robot_params(args)  # CLI > env > configs/mmt/robots.yaml > default
+    if cfg["robot"] == "loopback":
+        raise SystemExit(
+            "test_success_reward.py is real-robot only: the loopback sim is kinematic "
+            "(no contact physics), so the force-based reward always reads ~0 there — "
+            "there is nothing to validate. Pass --robot <a real robot profile>.")
     gripper = args.gripper or cfg["gripper"]
     print(f"[robot] {cfg['robot']} @ {cfg['robot_hostname']}:{cfg['robot_port']} "
           f"arm={cfg['arm']} gripper={gripper}")
@@ -134,7 +140,7 @@ def main():
         # ZzkApiStatus v5 command/status alignment: which source is actually driving
         # this arm right now, and whether it's showing up in the executed-reference
         # -motion ring under the part_name we expect.
-        source = _SOURCE_NAMES.get(status.get("active_command_source"), "?")
+        source = SOURCE_NAMES.get(status.get("active_command_source"), "?")
         motions = status.get("executed_parts_reference_motions") or []
         has_ref = bool(motions) and part_name in motions[-1].get("part_motions", {})
         print(f"{t:6.1f} {fz:8.3f} {fz_net:8.3f} {fmag:8.3f} "
