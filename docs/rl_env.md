@@ -111,12 +111,19 @@ the task-specific pieces. Tags: **(common)** = a pattern that generalizes to any
 online-RL task; **(pick)** = a picking-specific choice.
 
 - **Reset.** **(common)** home → settle → capture the reward baseline (`MmtOnlineRlEnv.reset`
-  / `_reset_robot`); homing is `env.move_to_posture(pose)` → `send_motion_planning_command`
-  (motion planner + IK, collision-aware — **existing** zzk_api, no mmt_zebase change; the
-  planner runs in loopback too). **(pick)** home the grasp arm to `cfg.home_ee_pose` (a
-  top-down pose above the pick region, chassis frame) → RELEASE then re-arm the magnet
-  (`arm_gripper_on_reset`; Cartesian homing doesn't touch the gripper, so the drop is
-  explicit) → settle. Object re-presentation is manual/static for the fixed-object v1.
+  / `_reset_robot`). **Homing is MANUAL today, not automated** — `_reset_robot` only
+  prints an operator reminder to return the robot to its home configuration via the
+  mmt_zebase visualizer's Postures window; there is no `cfg.home_ee_pose` field on
+  `MmtEnvConfig` and no `move_to_posture` call in the reset path. (`env.move_to_posture(pose)`
+  → `send_motion_planning_command` exists as a *manually-callable* method — see
+  `test_command_sending.py` / ad-hoc use — but `reset()` does not invoke it.) Automating
+  homing via a `cfg.home_ee_pose` is a real, open follow-up, not done here. **(pick)**
+  RELEASE then re-arm the magnet (`arm_gripper_on_reset`; Cartesian homing doesn't touch
+  the gripper, so the drop is explicit) → settle. Object re-presentation is manual/static
+  for the fixed-object v1. **(common, new)** optional per-episode mobile-base jitter
+  (`cfg.random_base_reset` / `random_base_xy_range` / `random_base_yaw_range`, mirroring
+  hil-serl's Franka `RANDOM_RESET` pattern), applied via `move_mobile_base` at the end of
+  `_reset_robot` — off by default, used by `reach_config.py`.
 - **F/T tare.** **(pick)** none needed — the ZZK status is already *tared* server-side
   (`tared_force_torque_wrench`, incl. `wrench_at_gripper_tip_in_chassis`) and
   `PickSuccessClassifier` also subtracts a per-episode baseline. A `tare_force_sensors` API
@@ -140,8 +147,11 @@ online-RL task; **(pick)** = a picking-specific choice.
 ### Calibrate before hardware (pick)
 - [ ] `pick_config` safety: `workspace_lo/hi` (chassis frame) + `max_force_n` — defaults
       `±0.5 m` / `50 N`. Set to the real cell before any hardware motion.
-- [ ] `home_ee_pose` — the grasp-arm top-down home `[x,y,z,rx,ry,rz]` (chassis frame); read it
-      off the robot at the desired home (e.g. drive to `ptr_top_down`). `None` → homing skipped.
+- [ ] Automated homing — NOT YET IMPLEMENTED (`_reset_robot` only prints a manual
+      reminder). If wanted: add a `cfg.home_ee_pose` field to `MmtEnvConfig` and call
+      `env.move_to_posture(pose)` from `_reset_robot` (the method already exists and works
+      in loopback — it's just not wired into `reset()`). Until then, homing each episode
+      is a manual step.
 - [ ] `OBJECT_POSITION` (or a vision estimate) so the object-relative state is meaningful,
       + a `random_steps` warmup for the actor.
 
@@ -149,36 +159,49 @@ online-RL task; **(pick)** = a picking-specific choice.
 
 First launch the sim once: `cd <mmt_zebase> && bazel run //mmt/zebase/launch:tzkm0004_loopback`,
 then in the visualizer **Processes** panel click **Start** on `zzk_api_server` (binds `:8888`).
-Test layers (test script: `tests/test_onlinerl_training_loopback.py`, `--robot loopback`):
+Test scripts live in `src/ptr/tests/`, each scoped to one concern (all accept
+`--robot loopback` or `--robot <real robot profile>` unless noted):
 
-- [ ] **Dry run** (env ↔ robot only, no learner/agentlace):
-      `test_onlinerl_training_loopback.py --mode dry_run --robot loopback [--seek_edge]`.
-      Runs the real `reset()`→`step()` loop with random (or `--seek_edge`, drive +x) actions;
-      prints per step state/action/command/reward/terminated/expert_control. Verifies obs→
-      action→command→send, live reward, reset/homing, control rate, and the **safety-latch
-      expert takeover** (`--seek_edge` pushes to the workspace bound to trip it).
-- [ ] **Loopback integration** (whole pipeline, one process):
-      `test_onlinerl_training_loopback.py --mode loopback --robot loopback --steps 400`.
-      Real env ↔ loopback + state-only SAC + RLPD 50/50 buffers + inline learner updates
-      (+ `--sim_intervene_prob` to exercise the demo buffer). Verifies the loop runs + learns.
-      *(The two-process agentlace path is the separate `mmt_online_rl.py --learner/--actor`
-      launch — same `--robot loopback` connection.)*
-      **Caveats:** loopback is KINEMATIC — no contact physics, so the F/T grasp reward reads
-      ~0 (validates plumbing, not grasp learning — use reach2d for the algorithm). Reset
-      homing works in loopback (the motion planner is in the loopback process set) once
-      `cfg.home_ee_pose` is set to a reachable pose; leave it `None` to skip homing. The
-      default safety box (±0.5 m) may trip immediately if it doesn't match the arm's real
-      chassis-frame position — the dry run is how you find that out.
+- [ ] **Command interfaces** (no learner, no task reward):
+      `test_command_sending.py --robot loopback [--dry-run]`. Four phases in sequence
+      (each gated by a human confirmation): arm twist (`send_command`), arm pose
+      (`send_position_command` + a compliant-path smoke test), base navigation
+      (`send_navigation_command` via `move_mobile_base`), gripper reset (`send_command`
+      scalar path). Verifies obs→action→command→send, frame conventions, and that
+      `executed_parts_reference_motions` actually echoes what was sent.
+- [ ] **Reward** (real robot only — loopback has no contact physics):
+      `test_success_reward.py --robot <real robot>`. Read-only grasp-success monitor
+      while a human teleoperates.
+- [ ] **Action attribution + buffer bookkeeping**:
+      `test_action_attribution.py --robot loopback --steps 400`. Dummy random policy +
+      human intervention; verifies `info["intervene_action"]`/`info["expert_control"]`
+      route correctly (`transition_routing.classify_transition` — the same rule the real
+      actor loop uses) and that the online/demo buffer lengths actually grow as expected.
+- [ ] **Full RLPD loop** (whole pipeline, one process):
+      `test_onlinerl_loop.py --robot loopback --steps 400 [--sim_intervene_prob 0.2]`.
+      Real env ↔ loopback + state-only SAC + RLPD 50/50 buffers + inline learner updates.
+      Defaults to `--task reach` (`GoalRegionReward`, distance-to-a-point) rather than
+      `pick`, because the F/T grasp reward reads ~0 in the kinematic loopback sim (no
+      contact physics) — `reach` is what actually proves RLPD learns through the full
+      real-env stack; `reach2d` (`sims/reach2d_env.py`) is a separate, algorithm-only 2D
+      toy, unrelated to the real env. Pass `--task pick` for a real-robot run. The default
+      safety box (±0.5 m) may trip immediately if it doesn't match the arm's real
+      chassis-frame position — `test_command_sending.py`'s twist phase is how you'd find
+      that out first.
+- [ ] **Crash-resume** (run before trusting it on an actual robot session):
+      `test_crash_resume.py --robot loopback --steps 400`. Snapshots agent + both buffers
+      every episode, simulates a crash, restores from disk, asserts the buffers and the
+      restored policy match exactly.
 - [ ] Collect teleop **demos** in the same obs/action encoding → seed the demo buffer
       (fill `pick_config.demo_paths`).
 - [ ] Autonomous RLPD (state-only, CPU) → validate learning → then enable interventions.
 
-### Blocked on colleague (`mmt_zebase`)
-- [ ] **Interventions** — path is fully wired (env `intervene_fn` + actor routing) but
-      inert: reconcile `pick_config.normalize_action` with the **real** `parts_action`
-      format once the commit is merged (current `parts_action[<arm>_arm]["translation"]`
-      parsing is a placeholder that does NOT match the actual key/shape/units). Not needed
-      for autonomous picking. `TODO[mmt-zebase]`
+### Interventions — status
+Fully wired and no longer blocked: `pick_config.normalize_action` (and
+`reach_config.normalize_action`) read the real `executed_parts_reference_motions` ring
+from `receive_status()` (teleop-sourced samples' `chassis_V_tcp`), not the old
+`parts_action` placeholder that never matched the actual key/shape. Validate on hardware
+via `test_action_attribution.py`.
 
 ---
 

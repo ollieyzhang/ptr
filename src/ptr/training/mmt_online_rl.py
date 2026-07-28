@@ -84,6 +84,7 @@ from serl_launcher.utils.launcher import make_trainer_config
 from serl_launcher.utils.train_utils import concat_batches
 
 from src.ptr.envs.mmt_online_rl_env import MmtOnlineRlEnv
+from src.ptr.training.transition_routing import classify_transition
 
 FLAGS = flags.FLAGS
 flags.DEFINE_boolean("learner", False, "Run as the learner (GPU box, no robot).")
@@ -290,14 +291,14 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
         next_obs, reward, terminated, truncated, info = env.step(action)
         # HIL: an intervention overrides the action AND routes the transition to
         # the demo buffer (train_rlpd.py:178-202).
-        intervened = "intervene_action" in info
-        if intervened:
+        route = classify_transition(info)
+        if route == "demo":
             action = info.pop("intervene_action")
 
-        # Safety hold: while the env's safety latch is engaged and the expert is NOT
-        # actively teleoperating, the policy is stopped and the arm holds — that is not a
-        # policy transition, so skip it. The expert's teleop steps (intervened) ARE stored.
-        if intervened or not info.get("expert_control"):
+        # Safety hold ("skip"): the env's safety latch is engaged and the expert is NOT
+        # actively teleoperating, so the policy is stopped and the arm holds — that is not
+        # a policy transition. The expert's teleop steps ("demo") ARE stored.
+        if route != "skip":
             running_return += reward
             transition = dict(
                 observations=obs, actions=np.asarray(action, np.float32),
@@ -305,7 +306,7 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
                 masks=1.0 - float(terminated),   # bootstrap through truncation, not termination
                 dones=bool(terminated))
             data_store.insert(transition)          # online replay
-            if intervened:
+            if route == "demo":
                 intvn_data_store.insert(transition)  # demo buffer: only on expert override
 
         obs = next_obs
