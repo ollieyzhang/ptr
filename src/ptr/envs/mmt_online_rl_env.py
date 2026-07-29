@@ -196,6 +196,15 @@ class MmtEnvConfig:
                                              # Scripted, NOT a policy action.
     gripper_engage_position: float = 0.0     # gripper joint value that engages (magnetic: ON ~= 0).
     gripper_release_position: float = 1.571  # gripper joint value that releases (magnetic: OFF ~= pi/2).
+    gripper_command_velocity: float = 5.0    # rad/s -- matches teleop's full-speed gripper velocity
+                                             # (teleop.json part_spacemouse_command_maps gripper entries'
+                                             # max_rotation_velocity.x); ZZK's gripper_command field is a
+                                             # VELOCITY, not a position (see _set_gripper), so this is
+                                             # sent SUSTAINED, not once.
+    gripper_move_seconds: float = 3.0        # how long to send gripper_command_velocity in _set_gripper
+                                             # -- long enough to actually reach the joint limit (the
+                                             # server clamps there, so this is safe even if it arrives
+                                             # early), same idea as holding the teleop button.
     gripper_release_seconds: float = 0.5     # pause after releasing so a held object falls clear
                                              # before re-arming.
     reset_settle_seconds: float = 1.0        # settle after homing/arming so F/T transients decay
@@ -275,6 +284,10 @@ class MmtOnlineRlEnv(gym.Env):
         # Gripper-tip orientation [rx,ry,rz] captured at reset(); a position-mode task
         # holds this fixed while commanding only translation (see reset_ee_orientation).
         self._reset_ee_orientation = np.zeros(self.cfg.pose_dim - 3, np.float32)
+        # Gripper-tip position [x,y,z] captured at reset(); a task whose goal is defined
+        # relative to the episode-start pose (e.g. a fixed reach offset) reads this via
+        # reset_ee_position (see config/reach_config.py::assemble_state).
+        self._reset_ee_position = np.zeros(3, np.float32)
 
         # Spaces (buildable without a robot).
         self.observation_space = self._build_observation_space()
@@ -334,19 +347,29 @@ class MmtOnlineRlEnv(gym.Env):
 
             #TODO maybe automate F/T sensor tare here by sending a tare command to the ZZK API.
 
-        #TODO read the first observation and set self._status (raw reward input) so the
-        #     reward_fn can reset its baseline. This is needed for a force-based reward.
-        flat = self._read_observation()          # sets self._status (raw reward input)
+        # Poll the status FIRST (sets self._status, the raw reward input), but do NOT
+        # build the flat state yet -- reset_ee_orientation/reset_ee_position and
+        # reward_fn.reset() must update from this fresh status BEFORE state assembly,
+        # since a task's assemble_state may read them (e.g. a reach goal defined
+        # relative to the episode-start pose, see config/reach_config.py).
+        structured = self._poll_status()
 
         if not self.fake_env:
-            # Freeze the reset-time gripper-tip orientation so a position-mode task can
-            # hold it while commanding only translation (see reset_ee_orientation).
+            # Freeze the reset-time gripper-tip pose so a task can define things
+            # relative to the episode start: orientation (a position-mode task holds it
+            # fixed while commanding only translation, see reset_ee_orientation) and
+            # position (a reach-style goal offset from the start pose, see
+            # reset_ee_position).
             self._reset_ee_orientation = (
                 self.current_ee_pose()[3:self.cfg.pose_dim].astype(np.float32))
+            self._reset_ee_position = self.current_ee_pose()[:3].astype(np.float32)
             if self.cfg.workspace_half_extent is not None:
                 self._set_relative_workspace()   # box = current EE xyz ± half_extent
         if self.reward_fn is not None and self._status is not None:
             self.reward_fn.reset(self._status)   # captures the F/T baseline post-settle
+
+        flat = self.observation_space.sample() if self.fake_env else {
+            "state": self._assemble_state(structured)}
         return flat, {}
 
     def _set_relative_workspace(self) -> None:
@@ -373,9 +396,17 @@ class MmtOnlineRlEnv(gym.Env):
         2. Sleep ``cfg.reset_settle_seconds`` so F/T transients decay before the reward
            baseline is captured.
 
-        Homing to a repeatable start pose is NOT done here — print a reminder for the
-        operator to return the robot to its home configuration manually (mmt_zebase
-        visualizer's Postures window) before/between episodes.
+        Homing to a repeatable start pose is NOT automated — the operator must move the
+        robot to its home configuration manually (mmt_zebase visualizer's Postures
+        window), then type "go" to release control back to this reset(). This BLOCKS
+        (repeats the prompt on anything else) rather than just printing a reminder and
+        continuing regardless, because everything below assumes homing is already
+        done: the gripper release/re-arm and settle happen next, and reset() captures
+        reset_ee_position/reset_ee_orientation and the workspace safety box right after
+        this returns -- all from wherever the arm happens to be AT THAT MOMENT. If the
+        operator were still mid-move, a reach task's goal (reset_ee_position + a fixed
+        offset, see config/reach_config.py) would anchor to the wrong pose for the
+        whole episode.
 
         Object re-presentation (placing the part back in the pick region) is out of scope
         for the fixed-object picking v1 — static / manual between episodes.
@@ -383,6 +414,8 @@ class MmtOnlineRlEnv(gym.Env):
         cfg = self.cfg
         print("\033[91mReturn the robot to its home configuration (mmt_zebase visualizer -> "
               "Postures window) before continuing.\033[0m")
+        while input("Type 'go' once homed and ready to start the episode: ").strip().lower() != "go":
+            pass
         if cfg.arm_gripper_on_reset:
             self._set_gripper(cfg.gripper_release_position)   # drop any held object
             print(f"Gripper released for {cfg.gripper_release_seconds:.1f}s to drop any held object...")
@@ -494,13 +527,65 @@ class MmtOnlineRlEnv(gym.Env):
         self._wait_until_idle(self.cfg.reset_motion_timeout)
 
     def _set_gripper(self, position: float) -> None:
-        """Command the grasp arm's gripper joint to ``position`` (scripted, not a
-        policy action). A scalar routes through ZZK's ``use_gripper_command`` path;
-        for the magnetic gripper ~0 energizes the magnet (ON), ~1.571 releases it."""
-        print(f"Setting {self.arm} gripper to {position:.3f} via send_command...")
-        self.zzk_client.send_command(
-            [{f"{self.arm}_gripper": float(position)}], self._obs_timestamp,
-            tool_center_point=self.tcp)
+        """Drive the grasp arm's gripper joint toward ``position`` (scripted, not a
+        policy action): for the magnetic gripper ~0 energizes the magnet (ON), ~1.571
+        releases it (see gripper_engage_position/gripper_release_position).
+
+        A scalar under a "*_gripper" key routes through ZZK's ``use_gripper_command``
+        path (zzk_api_client.py's "New scalar API"), but the field it sets --
+        ``gripper_command`` -- is a JOINT VELOCITY, not a position (confirmed in
+        zzk_api_server_module.cc: "Scalar gripper API: convert to joint velocity").
+        Sending ``position`` there ONCE (the previous behavior) just nudges the joint by
+        a tiny amount for one instant -- it never reaches a real open/closed state. This
+        mirrors how teleop actually drives the gripper (teleop_module.cc's
+        CommandFullSpeed/CommandStop): send a SUSTAINED full-speed velocity, in
+        whichever direction moves toward ``position``, for cfg.gripper_move_seconds,
+        then stop. The server clamps the joint at its physical limits
+        (GripperInfo.min/max_position), so holding it longer than needed is safe -- it
+        simply stays pinned at the limit, exactly like holding the teleop button too
+        long.
+
+        Refreshes the status first (self._poll_status()) rather than reusing whatever
+        self._obs_timestamp already holds: this is called from _reset_robot(), which
+        runs BEFORE reset()'s own status poll for the episode -- so self._obs_timestamp
+        would still be its stale value from the END OF THE PREVIOUS episode (or 0, on
+        the very first reset() ever). The server rejects any policy command whose
+        observation_timestamp is <= the last teleop command's timestamp as stale, to
+        stop it replaying a pre-intervention command (zzk_api_server_module.cc
+        ShouldBlockPolicyCommand, ":504-511") -- if you'd just used teleop, that stale/0
+        timestamp is <= teleop's recent one, and the command is silently dropped
+        server-side (a throttled warning on the SERVER's console, nothing visible on
+        the client) -- exactly the "gripper is quiet" symptom this fixes.
+        """
+        self._poll_status()
+        current = self._status.get(f"{self.arm}_gripper_position") if self._status else None
+        sign = 1.0 if (current is None or position >= current) else -1.0
+        velocity = sign * self.cfg.gripper_command_velocity
+        print(f"Driving {self.arm} gripper toward {position:.3f} "
+              f"(current={current}): {velocity:+.1f} rad/s for "
+              f"{self.cfg.gripper_move_seconds:.1f}s...")
+        # Re-poll status EVERY iteration (not once before the loop) so
+        # observation_timestamp is always fresh. The server treats each
+        # send_command() call as ONE action (command.parts_actions.size() == 1) and
+        # drops it as already-consumed once it's more than ~one server cycle old
+        # (zzk_api_server_module.cc HandleZzkApiCommand, ":815-829" -- elapsed/
+        # api_cycle_time_seconds_ rounds up to a stale index past the single action).
+        # Reusing one timestamp for the whole 3s window meant only the very first send
+        # in this loop ever actually applied -- everything after it was silently
+        # treated as stale, which is exactly the slow, barely-moving symptom observed.
+        # Resending fast (not at the 5 Hz control_period -- that's the policy's rate,
+        # unrelated to this) also keeps the reference continuously refreshed, closer to
+        # how teleop's own high-rate polling drives it.
+        end_time = time.time() + self.cfg.gripper_move_seconds
+        while time.time() < end_time:
+            self._poll_status()
+            self.zzk_client.send_command(
+                [{f"{self.arm}_gripper": velocity}], self._obs_timestamp,
+                tool_center_point=self.tcp)
+            time.sleep(0.02)
+        self._poll_status()
+        self.zzk_client.send_command(   # stop, mirroring teleop's CommandStop on release
+            [{f"{self.arm}_gripper": 0.0}], self._obs_timestamp, tool_center_point=self.tcp)
 
     def _wait_until_idle(self, timeout: float, poll: float = 0.05) -> None:
         """Block until the robot reports no motion running (homing complete) or
@@ -615,6 +700,27 @@ class MmtOnlineRlEnv(gym.Env):
     # ======================================================================
     # Observation pipeline
     # ======================================================================
+    def _poll_status(self) -> dict | None:
+        """Read one status and set ``self._status`` (the RAW receive_status() dict,
+        which is the reward's input) / ``self._obs_timestamp``. Returns the structured
+        view (or None in fake_env mode), WITHOUT building the flat state yet.
+
+        Split out of :meth:`_read_observation` so :meth:`reset` can update per-episode
+        anchors (``_reset_ee_orientation``/``_reset_ee_position``, ``reward_fn.reset()``)
+        from the fresh status BEFORE assembling the state that may reference them (e.g.
+        a reach task's goal-relative-to-reset-pose state, see
+        ``config/reach_config.py::assemble_state``) -- otherwise the very first
+        observation of each episode would assemble against the PREVIOUS episode's
+        anchors.
+        """
+        if self.fake_env:
+            self._status = None
+            return None
+        status = self.zzk_client.receive_status()
+        self._status = status                      # raw dict -> reward input
+        self._obs_timestamp = status.get("timestamp", 0)
+        return self.extract_obs_from_zzk_status(status)
+
     def _read_observation(self) -> dict:
         """Read one status: set ``self._status`` (the RAW receive_status() dict, which
         is the reward's input) and return the flat agent observation (state assembled
@@ -625,10 +731,7 @@ class MmtOnlineRlEnv(gym.Env):
         if self.fake_env:
             self._status = None
             return self.observation_space.sample()
-        status = self.zzk_client.receive_status()
-        self._status = status                      # raw dict -> reward input
-        self._obs_timestamp = status.get("timestamp", 0)
-        structured = self.extract_obs_from_zzk_status(status)
+        structured = self._poll_status()
         # TODO[gym-env]: add resized image keys to the obs for the pixel path.
         return {"state": self._assemble_state(structured)}
 
@@ -961,6 +1064,14 @@ class MmtOnlineRlEnv(gym.Env):
         position-mode task holds this fixed while commanding translation, so the arm
         keeps its start orientation instead of drifting under velocity-only control."""
         return self._reset_ee_orientation
+
+    @property
+    def reset_ee_position(self) -> np.ndarray:
+        """Gripper-tip position ``[x,y,z]`` captured at the last reset(). A task whose
+        goal is defined relative to the episode-start pose (e.g. reach_config's fixed
+        offset from wherever the arm happens to be at reset) reads this instead of a
+        fixed absolute chassis-frame point."""
+        return self._reset_ee_position
 
     def send_action(self, action: dict, observation_timestamp: int,
                     tool_center_point: str = "gripper_tip") -> None:
