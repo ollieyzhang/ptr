@@ -128,10 +128,25 @@ def main():
     }.get(args.frame, args.frame)
     arm_row = {"left": 0, "right": 1}[arm]
 
-    # check the wrench buffer length
-    structured_status = env.get_observation()
-    wrench_buffer = structured_status.get(frame_key)
-    print(f"[status] wrench_buffer length = {len(wrench_buffer) if wrench_buffer is not None else 'n/a'}")
+    # Sanity-check that the raw ZZK status actually carries this wrench frame
+    # (must read the RAW status here -- env.get_observation() returns the
+    # STRUCTURED obs, which re-nests this under obs["wrench"][args.frame], not
+    # under the raw key name in frame_key).
+    raw_status = env.zzk_client.receive_status()
+    wrench = raw_status.get(frame_key)
+    wrench_shape = np.asarray(wrench).shape if wrench is not None else "n/a"
+    print(f"[status] raw '{frame_key}' shape = {wrench_shape}")
+
+    # 200 Hz sensor-frame F/T ring buffer accumulated server-side BETWEEN ZZK API
+    # status ticks (camera-framerate-gated, here ~5 Hz) -- capped at
+    # kMaxWrenchMeasurements=40, so ~(200/tick_rate) samples/tick is expected.
+    # zzk_api_client already trims left/right_arm_wrench_buffer down to the
+    # populated (N,6) rows; num_wrench_measurements is that shared N.
+    buf = raw_status.get(f"{arm}_arm_wrench_buffer")
+    n = raw_status.get("num_wrench_measurements")
+    buf_shape = np.asarray(buf).shape if buf is not None else "n/a"
+    print(f"[status] '{arm}_arm_wrench_buffer' shape = {buf_shape}  "
+          f"num_wrench_measurements = {n!r} (cap=40)")
     time.sleep(2)
     
     print(f"\n[baseline] capturing tared fz baseline for arm='{arm}' — "
@@ -155,7 +170,7 @@ def main():
         writer = csv.writer(csv_file)
         writer.writerow(["wall_time", "t", "zzk_timestamp", "fz", "fz_net", "force_mag",
                           "gripper_position", "gripper_closed", "success_prob", "grasped",
-                          "command_source", "has_ref"])
+                          "command_source", "has_ref", "wrench_buffer_n"])
         csv_file.flush()
         meta_path = save_path.with_suffix(".meta.json")
         with open(meta_path, "w") as f:
@@ -190,18 +205,20 @@ def main():
         source = SOURCE_NAMES.get(status.get("active_command_source"), "?")
         motions = status.get("executed_parts_reference_motions") or []
         has_ref = bool(motions) and part_name in motions[-1].get("part_motions", {})
+        # 200 Hz samples accumulated since the last (~5 Hz) status tick; capped at 40.
+        buf_n = status.get("num_wrench_measurements")
 
         if writer is not None:
             writer.writerow([f"{time.time():.3f}", f"{t:.3f}", status.get("timestamp", ""),
                               fz, fz_net, fmag, grip if grip is not None else "",
-                              closed, p, grasped, source, has_ref])
+                              closed, p, grasped, source, has_ref, buf_n])
             csv_file.flush()   # Ctrl+C kills abruptly (SIG_DFL) -- flush every row, not on close
 
         print(f"\n{'t(s)':>6} {'fz':>8} {'fz-net':>8} {'|F|':>8} "
-                  f"{'grip':>8} {'closed':>6} {'p':>6}  grasped  {'src':>7} {'ref':>3}")
+                  f"{'grip':>8} {'closed':>6} {'p':>6}  grasped  {'src':>7} {'ref':>3} {'buf':>3}")
         print(f"{t:6.1f} {fz:8.3f} {fz_net:8.3f} {fmag:8.3f} "
               f"{grip_s:>8} {str(closed):>6} {p:6.3f}  {'YES' if grasped else '-':<7} "
-              f"{source:>7} {'yes' if has_ref else 'no':>3}\n")
+              f"{source:>7} {'yes' if has_ref else 'no':>3} {buf_n!s:>3}\n")
 
         if args.duration and t >= args.duration:
             break
