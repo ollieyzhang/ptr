@@ -98,9 +98,15 @@ def main():
             # is the raw receive_status() dict this step() call just read.
             raw_source = env._status.get("active_command_source") if env._status else None
             src = SOURCE_NAMES.get(raw_source, "?")
+            # Surface the safety latch here too -- once it trips, EVERY twist is zeroed
+            # for the rest of the episode (see MmtOnlineRlEnv.step()/_enter_expert_control),
+            # so a "dummy policy isn't moving the arm" report could just be this latching
+            # silently on step 0 and holding for the rest of the run. The loud stderr
+            # banner also prints once when it trips, but this makes it visible every step.
+            latch = f" LATCHED({step_info.get('safety_reason', '?')})" if step_info.get("expert_control") else ""
             print(f"  t={t:4d} route={route:<6} src={src:<7} "
                   f"replay={len(replay):4d} demo={len(demo):3d} "
-                  f"a={fmt(action)}")
+                  f"a={fmt(action)}{latch}")
 
         obs = next_obs
         if terminated or truncated:

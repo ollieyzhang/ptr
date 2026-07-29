@@ -26,6 +26,8 @@ from src.ptr.envs.mmt_online_rl_env import MmtOnlineRlEnv
 
 # ZzkApiStatus v5 active_command_source / executed_parts_reference_motions[i]["source"].
 SOURCE_NAMES = {0: "unknown", 1: "policy", 2: "teleop"}
+SOURCE_POLICY = 1
+SOURCE_TELEOP = 2
 
 
 # --- console helpers ---------------------------------------------------------
@@ -47,6 +49,22 @@ def info(msg):
 
 def fmt(a):
     return np.round(np.asarray(a, np.float32).reshape(-1), 3).tolist()
+
+
+# --- saved-dataset output location ---------------------------------------------
+OUTPUT_SUBDIR = "outputs"
+
+
+def output_path(filename: str) -> Path:
+    """Path for a saved-dataset file (CSV/.meta.json), inside THIS SAME tests/
+    folder's ``outputs/`` subfolder (created on demand, no path to configure).
+    Shared so every test script's saved files land in one place regardless of
+    which script produced them -- keeps ``src/ptr/tests/`` itself free of
+    generated data, with only the ``outputs/`` subfolder needing a .gitignore
+    entry."""
+    out_dir = Path(__file__).resolve().parent / OUTPUT_SUBDIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir / filename
 
 
 # --- task / env construction ---------------------------------------------------
@@ -90,18 +108,29 @@ def build_env(task, args, *, with_reward):
 
 
 # --- executed-reference-motion echo polling ------------------------------------
-def latest_reference_motion(env, part_name, timeout=1.0, poll=0.05, settle=0.0):
-    """Poll ``executed_parts_reference_motions`` until the newest ring sample
-    includes ``part_name``; return ``(sample, part_motion)``, or ``(None, None)``
-    on timeout. ``settle`` is slept first so the per-tick ring has time to pick up
-    a command just sent."""
+def latest_reference_motion(env, part_name, timeout=1.0, poll=0.05, settle=0.0, source=None):
+    """Poll ``executed_parts_reference_motions`` for the newest ring sample that
+    includes ``part_name`` and, if ``source`` is given (e.g. ``SOURCE_POLICY``),
+    matches that command source; return ``(sample, part_motion)``, or
+    ``(None, None)`` on timeout. ``settle`` is slept first so the per-tick ring has
+    time to pick up a command just sent.
+
+    The ``source`` filter matters on any robot/loopback with an active teleop
+    channel on this part (e.g. loopback's SpaceMouse teleops the left arm, per
+    ``configs/mmt/robots.yaml``): a teleop-sourced sample for the SAME part can land
+    in the ring AFTER the one echoing your own command, and taking the literal
+    newest entry (ignoring who sent it) would silently return the teleop's sample
+    instead of yours -- a real bug this function used to have. Pass
+    ``source=SOURCE_POLICY`` when checking the echo of a command YOU sent over the
+    API (never attributed as teleop)."""
     time.sleep(settle)
     start = time.time()
     while time.time() - start < timeout:
         status = env.zzk_client.receive_status()
         motions = status.get("executed_parts_reference_motions") or []
-        if motions:
-            sample = motions[-1]                  # ring is oldest-first -> newest last
+        for sample in reversed(motions):          # ring is oldest-first -> scan newest-first
+            if source is not None and sample.get("source") != source:
+                continue
             motion = sample["part_motions"].get(part_name)
             if motion is not None:
                 return sample, motion
