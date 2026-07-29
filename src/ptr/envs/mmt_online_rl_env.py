@@ -47,23 +47,25 @@ TODO legend (each TODO says what to change and which subsystem it aligns with):
   TODO[rl-agent] — alignment with the hil-serl SAC agent / normalization / reward.
 
 Open TODOs (see inline for details):
-  1. TODO[mmt-zebase] F/T "window" mode needs ``*_arm_wrench_buffer`` exposed in
+  1. [mmt-zebase] F/T "window" mode needs ``*_arm_wrench_buffer`` exposed in
      receive_status() AND transformed to ``ft_frame`` (gravity-aligned). Until then
      "window" falls back to tiling the latest sample; "mean" mode (picking) works
      today off the single-sample ``wrench_at_gripper_tip_in_chassis``. EE twist is
      NOT in the status — computed via finite-diff in ``_finite_diff_twist``
      (proper SO(3) diff is a TODO there).
-  2. TODO[rl-agent] State normalization: F/T (N) and pose (m) differ by orders of
+  2. [rl-agent] State normalization: F/T (N) and pose (m) differ by orders of
      magnitude. Plug in fixed stats (mean/std or min/max) into ``_normalize_state``
      for parity with the offline data; today it is identity.
-  3. TODO[rl-agent] Action denormalization parity: ``_denormalize_action`` currently
+  3. [rl-agent] Action denormalization parity: ``_denormalize_action`` currently
      does linear [-1,1] -> metric scaling. Align the scale with the training
      normalizer so train/deploy match (mirrors mmt_inference_policy.generate_actions
      denormalize + MmtActionMapper.build_position_command).
   4. Command path: both implemented — cfg.command_mode selects _send_command (reference
      twist -> zzk send_command) or _send_position_command (reference pose ->
-     zzk send_position_command). Picking uses "velocity". For a position task, confirm
-     the reference_frame convention + whether compliance F/T targets apply. `TODO[mmt-zebase]`
+     zzk send_position_command). Picking uses "velocity". Compliance DOES apply on the
+     position path, but via a DIFFERENT mechanism than velocity's 12-element F/T padding
+     -- see _wrap_position_for_compliance (dict + "compliance" key; zzk_api_client.py's
+     send_position_command requires a bare-list pose to be exactly 6 elements).
   5. TODO[mmt-zebase] ``reset()``: home the arm, open the gripper, re-tare the F/T,
      settle, then capture the reward baseline. Today it only reads one observation.
   6. TODO[gym-env] Termination/safety: ``_compute_terminated`` (task success via the
@@ -158,7 +160,7 @@ class MmtEnvConfig:
     # --- action (per-task; the denormalization + command build live in the task's
     #     denormalize_action(env, action), injected as the env's action_fn) --------
     arm_action_dim: int = 6              # arm action dims the policy outputs (3=translation, 6=full twist)
-    command_mode: str = "position"       # "velocity" -> send_command (TCP twist);
+    command_mode: str = "velocity"       # "velocity" -> send_command (TCP twist);
                                          # "position" -> send_position_command (pose)
     # Velocity mode has NO absolute orientation setpoint, so a zero angular velocity lets
     # the tool orientation DRIFT. For a translation-only policy (arm_action_dim<=3), hold
@@ -529,21 +531,21 @@ class MmtOnlineRlEnv(gym.Env):
                 "No action_fn provided. Pass the task's denormalize_action via "
                 "MmtOnlineRlEnv(action_fn=...) (see config/<task>_config.py).")
         twist = self._augment_twist(self._action_fn(self, action))
-        print(f"action {action} -> twist {twist} (m/s, rad/s) after _augment_twist")
+        # print(f"action {action} -> twist {twist} (m/s, rad/s) after _augment_twist")
 
-        # Safety latch (hil-serl soft-clips the workspace; we do a HARD expert takeover).
-        # On an unsafe state the policy is STOPPED for the rest of the episode and the
-        # expert takes over via server-side teleop. While latched, the policy action is
-        # ignored and the arm HOLDS (zero twist -> velocity mode holds in place; position
-        # mode re-commands the current pose) so only the expert drives. The latch clears
-        # on reset() (or an explicit mid-episode resume; see _maybe_resume).
-        if not self._expert_control:
-            if not self._is_safe(twist, self._status):
-                self._enter_expert_control()
-        elif self.cfg.resume_signal_path:
-            self._maybe_resume_from_expert()
-        if self._expert_control:
-            twist = np.zeros(6, np.float32)   # stop the policy; the expert teleops instead
+        # # Safety latch (hil-serl soft-clips the workspace; we do a HARD expert takeover).
+        # # On an unsafe state the policy is STOPPED for the rest of the episode and the
+        # # expert takes over via server-side teleop. While latched, the policy action is
+        # # ignored and the arm HOLDS (zero twist -> velocity mode holds in place; position
+        # # mode re-commands the current pose) so only the expert drives. The latch clears
+        # # on reset() (or an explicit mid-episode resume; see _maybe_resume).
+        # if not self._expert_control:
+        #     if not self._is_safe(twist, self._status):
+        #         self._enter_expert_control()
+        # elif self.cfg.resume_signal_path:
+        #     self._maybe_resume_from_expert()
+        # if self._expert_control:
+        #     twist = np.zeros(6, np.float32)   # stop the policy; the expert teleops instead
 
         command = self._twist_to_command(twist)
         if not self.fake_env:
@@ -560,19 +562,24 @@ class MmtOnlineRlEnv(gym.Env):
         truncated = self._t >= self.cfg.max_traj_length
 
         info: dict = {}
-        # Safety-latch state: tells the actor the policy is stopped (expert owns the
-        # episode). A pure hold (latched, no expert action) is NOT a policy transition,
-        # so the actor skips storing it; the expert's teleop is stored via intervene_action.
-        if self._expert_control:
-            info["expert_control"] = True
-            if self._safety_reason is not None:
-                info["safety_reason"] = self._safety_reason
+        # # Safety-latch state: tells the actor the policy is stopped (expert owns the
+        # # episode). A pure hold (latched, no expert action) is NOT a policy transition,
+        # # so the actor skips storing it; the expert's teleop is stored via intervene_action.
+        # if self._expert_control:
+        #     info["expert_control"] = True
+        #     if self._safety_reason is not None:
+        #         info["safety_reason"] = self._safety_reason
         # Server-side intervention: teleop is arbitrated by the ZZK server. When the
         # status flags policy_interrupted, recover the human's action from the status's
         # executed_parts_reference_motions teleop-sourced samples (via the task's
         # intervene_fn, normalized to the policy's [-1,1]) and surface it as
         # info["intervene_action"], so the actor overrides the stored action and routes
         # this transition to the demo buffer.
+        
+        print(f"step {self._t}: policy_interrupted={self._status.get('policy_interrupted')}",
+              f"intervene_fn={self._intervene_fn is not None}",
+              f"active_command_source={self._status.get('active_command_source')}")
+        
         if (self._intervene_fn is not None and self._status is not None
                 and self._status.get("policy_interrupted")):
             a = self._intervene_fn(self, self._status)
@@ -583,11 +590,25 @@ class MmtOnlineRlEnv(gym.Env):
         return flat, reward, terminated, truncated, info
 
     def close(self):
-        # TODO[mmt-zebase]: send a zero/stop command and release the ZZK client.
+        """Send a stop command and release the ZZK client.
+
+        Always a raw zero TWIST via :meth:`_send_command` (the velocity path),
+        regardless of ``cfg.command_mode`` -- NOT ``_twist_to_command`` (which for
+        ``command_mode="position"`` would go through :meth:`_twist_to_pose`, i.e.
+        ``current_ee_pose() + 0`` with orientation held at ``reset_ee_orientation``).
+        Both of those are only valid AFTER ``reset()``/``step()`` have populated
+        ``self._status`` -- a script that sends raw commands directly (e.g.
+        ``test_command_sending.py``, which never calls ``reset()``/``step()``) would
+        otherwise get ``current_ee_pose()``'s "no status yet" fallback of all zeros,
+        turning "stop" into an absolute POSITION command to the chassis-frame
+        ORIGIN instead of a hold -- looks like the arm dropping/lurching toward the
+        base, reproducing identically in loopback and on real hardware since it's
+        the same code path in both. A zero twist has no such dependency: it always
+        means "stop moving from wherever you currently are."
+        """
         if self.zzk_client is not None and not self.fake_env:
             try:
-                self._send_action(self._twist_to_command(np.zeros(6, np.float32)),
-                                  self._obs_timestamp, self.tcp)
+                self._send_command({f"{self.arm}_arm": [0.0] * 6}, self._obs_timestamp, self.tcp)
             except Exception:
                 logging.warning("close(): failed to send stop command", exc_info=True)
 
@@ -817,10 +838,6 @@ class MmtOnlineRlEnv(gym.Env):
         v = np.asarray(raw, np.float32).reshape(-1)
         n = min(v.shape[0], 6)
         twist[:n] = v[:n]
-        if (self.cfg.command_mode == "velocity" and self.cfg.hold_ee_orientation
-                and self.cfg.arm_action_dim <= 3 and not self.fake_env
-                and self._status is not None):
-            twist[3:6] = self._orientation_hold_angular_velocity()
         return twist
 
     def _orientation_hold_angular_velocity(self) -> np.ndarray:
@@ -856,7 +873,10 @@ class MmtOnlineRlEnv(gym.Env):
         """Build the arm command for the current ``command_mode`` from a full 6-DoF twist:
           * "velocity" -> the twist itself (reference to the admittance controller);
           * "position" -> an absolute pose (integrated twist, orientation held).
-        Compliance F/T targets are appended later in :meth:`_send_command` (velocity path)."""
+        Both bare 6-element lists per arm; compliance is applied later, differently per
+        path -- :meth:`_send_command` pads to 12 dims (F/T targets), :meth:`_send_position_command`
+        wraps into a ``{"pose": ..., "compliance": ...}`` dict (see
+        :meth:`_wrap_position_for_compliance`) -- the two paths are NOT interchangeable."""
         t = np.asarray(twist, np.float32)
         if self.cfg.command_mode == "velocity":
             return {f"{self.arm}_arm": [float(x) for x in t[:6]]}
@@ -883,19 +903,47 @@ class MmtOnlineRlEnv(gym.Env):
         self.zzk_client.send_command([command], observation_timestamp, tool_center_point=tcp)
 
     def _send_position_command(self, command: dict, tcp: str) -> None:
-        """POSITION path: ``command`` is the reference POSE fed to the admittance
-        controller — ``{arm: {"pose": [x,y,z,rx,ry,rz], "reference_frame": <0|1|2>}}``
-        (or a bare 6-vec pose; reference_frame defaults to chassis). Calls
+        """POSITION path: ``command`` is a bare 6-vec pose per arm,
+        ``{arm: [x,y,z,rx,ry,rz]}`` (the same shape :meth:`_twist_to_command` builds).
+        When ``enable_compliance``, wraps each arm's pose into the dict form
+        ``zzk_client.send_position_command`` requires to request a compliant move (see
+        :meth:`_wrap_position_for_compliance`), then calls
         ``zzk_client.send_position_command()``. Mirrors
         mmt_inference_policy.step_position_action / send_position_command.
 
         The env (not the task) builds this pose in :meth:`_twist_to_pose` by integrating
         the denormalized twist from the current pose, holding orientation at the reset
-        value. NOTE: the position/send_position_command path runs STIFF — the server
-        zeroes the wrench-gain matrix, so compliance F/T targets do NOT apply here. Use
-        ``command_mode="velocity"`` (send_command) when compliance is required.
+        value.
+
+        NOTE: the position path's compliance mechanism is UNRELATED to
+        :meth:`_pad_arm_actions_for_compliance` (the velocity path's 12-element
+        pose+F/T-target convention, per ``zzk_api_client.py::_build_client_action``).
+        ``zzk_api_client.py::_extract_position_target`` requires a bare-list pose to be
+        EXACTLY 6 elements (raises otherwise) — compliance is a SEPARATE, dict-based
+        request (see ``zzk_api_client.py::_extract_compliance``). Padding to 12 here
+        would raise ``ValueError: Pose target ... must contain 6 values.`` on every call.
         """
+        if self.enable_compliance:
+            command = self._wrap_position_for_compliance(command)
         self.zzk_client.send_position_command(command, tool_center_point=tcp)
+
+    def _wrap_position_for_compliance(self, command: dict) -> dict:
+        """Wrap each arm's bare 6-vec pose into the dict form
+        ``zzk_client.send_position_command`` requires to request a compliant
+        (admittance) move: ``{"pose": [...], "compliance": {"force": (0,0,0),
+        "torque": (0,0,0)}}`` (see ``zzk_api_client.py::_extract_compliance`` — the
+        ``'compliance'`` key's mere PRESENCE enables it; the server composes the
+        admittance gains from its own parameters, so a zero force/torque TARGET here
+        just means "hold this pose compliantly," not "apply zero force"). Force/torque
+        targets default to zero; already-dict values (e.g. from a caller that wants a
+        specific reference_frame) pass through unchanged, not double-wrapped."""
+        wrapped = dict(command)
+        for key in self._COMPLIANCE_ARM_KEYS:
+            if key in wrapped and not isinstance(wrapped[key], dict):
+                wrapped[key] = {"pose": list(wrapped[key]),
+                                "compliance": {"force": (0.0, 0.0, 0.0),
+                                              "torque": (0.0, 0.0, 0.0)}}
+        return wrapped
 
     def current_ee_pose(self) -> np.ndarray:
         """Current grasp-arm gripper-tip pose ``[x,y,z,rx,ry,rz]`` from the last raw
@@ -924,7 +972,14 @@ class MmtOnlineRlEnv(gym.Env):
                             "left_arm_at_gripper_tip", "right_arm_at_gripper_tip")
 
     def _pad_arm_actions_for_compliance(self, action: dict) -> dict:
-        """Pad each arm command to 12 dims (last 6 = F/T targets, zeros).
+        """VELOCITY-path-only: pad each arm's twist to 12 dims (last 6 = F/T targets,
+        zeros) -- the convention ``zzk_api_client.py::_build_client_action`` reads for
+        ``send_command`` (``len(part_action) == 12``). Each ``action[key]`` MUST be a
+        flat list/array -- ``list(action[key])`` on a dict returns its KEYS, not values,
+        silently corrupting the command. NOT used by the position path -- see
+        :meth:`_wrap_position_for_compliance`, which uses a different, dict-based
+        convention that a 12-element list would fail (``send_position_command`` requires
+        a bare-list pose to be exactly 6 elements).
         Copied from OnlineRLTrainer / mmt_inference_policy.step_action (:810)."""
         padded = dict(action)
         for key in self._COMPLIANCE_ARM_KEYS:

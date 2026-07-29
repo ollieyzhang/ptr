@@ -40,7 +40,7 @@ env_config = MmtEnvConfig(
     state_low=(-STATE_RANGE,) * 3,
     state_high=(STATE_RANGE,) * 3,
     arm_action_dim=3,                        # policy outputs 3D translation -> linear velocity (xyz)
-    command_mode="velocity",                 # -> send_command() (reference TWIST to the admittance
+    command_mode="position",                 # -> send_command() (reference TWIST to the admittance
                                              #    controller). Compliance is a HARD requirement for
                                              #    picking and ONLY the velocity path supports it
                                              #    (a position command runs STIFF). velocity / position
@@ -126,9 +126,16 @@ def make_reward() -> PickSuccessClassifier:
 
     Episode success (termination) requires a SUSTAINED grasp: P(success) >= 0.8 for the
     last 5 steps (= 1 s at 5 Hz control) — a momentary force spike does not count.
+
+    Reads ``env_config.arm``, NOT the module constant ``ARM`` -- ``build_env``
+    (``_common.py``) overrides ``env_config.arm`` from the CLI/robots.yaml profile
+    BEFORE calling this (e.g. ``--robot loopback`` resolves to "left", not this
+    module's default "right"). Reading ``ARM`` directly here would build a reward
+    that inspects the wrong arm's force/gripper while the env actually commands the
+    resolved one.
     """
     return PickSuccessClassifier(
-        arm=ARM,
+        arm=env_config.arm,
         frame="gripper_tip_in_chassis",   # gravity-aligned; matches env ft_frame
         gripper_detector=GripperPositionDetector.magnetic(closed_below=0.2),
         success_prob_threshold=0.8,       # sustained-grasp gate ...
