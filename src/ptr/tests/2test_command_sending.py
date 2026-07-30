@@ -193,7 +193,13 @@ def confirm(args, prompt):
 # ---------------------------------------------------------------------------
 def send_leg(env, arm, tcp, axis_idx, axis_name, value, steps, rate, log):
     """Send `steps` twist commands with `value` on one axis; zero elsewhere.
-    After the last send, read back the echoed twist and compare."""
+    After the last send, read back the echoed twist and compare.
+
+    Also reads back the REAL executed chassis_V_tcp after EVERY send (not just
+    once at the end of the leg) and logs it as this row's `echoed` value --
+    mirrors send_position_leg's per-step `_current_full_pose` readback, and is
+    what plot_command_sending.py needs to draw a dense actual-twist curve
+    instead of a single end-of-leg point."""
     arm_key = f"{arm}_arm"
     period = 1.0 / rate
 
@@ -205,9 +211,21 @@ def send_leg(env, arm, tcp, axis_idx, axis_name, value, steps, rate, log):
         obs = env.get_observation()
         ts = obs["timestamp"]
         print(f"observed timestamp={ts:.3f}  sending {arm_key} twist {np.round(vec, 4).tolist()} ")
+        t_send = time.time()
         env._send_command({arm_key: vec}, ts, tcp)
-        log.row("twist", "send", part=arm_key, axis=axis_name, sent=vec)
-        time.sleep(period)
+
+        # Real-time readback: same ring/source filter as the end-of-leg check
+        # below, but polled every step with a budget capped well under the
+        # control period so it can't blow the loop's rate.
+        _, motion = latest_reference_motion(env, arm_key, timeout=min(0.5 * period, 0.1),
+                                            poll=0.02, source=SOURCE_POLICY)
+        echoed = (np.asarray(motion["chassis_V_tcp"], np.float32)
+                  if motion is not None and motion["chassis_V_tcp"] is not None else None)
+        log.row("twist", "send", part=arm_key, axis=axis_name, sent=vec, echoed=echoed)
+
+        elapsed = time.time() - t_send
+        if elapsed < period:
+            time.sleep(period - elapsed)
 
     sent = np.zeros(6, np.float32)
     sent[axis_idx] = value
