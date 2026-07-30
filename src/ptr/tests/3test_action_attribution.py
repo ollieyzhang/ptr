@@ -98,15 +98,24 @@ def main():
             # is the raw receive_status() dict this step() call just read.
             raw_source = env._status.get("active_command_source") if env._status else None
             src = SOURCE_NAMES.get(raw_source, "?")
-            # Surface the safety latch here too -- once it trips, EVERY twist is zeroed
-            # for the rest of the episode (see MmtOnlineRlEnv.step()/_enter_expert_control),
-            # so a "dummy policy isn't moving the arm" report could just be this latching
-            # silently on step 0 and holding for the rest of the run. The loud stderr
-            # banner also prints once when it trips, but this makes it visible every step.
-            latch = f" LATCHED({step_info.get('safety_reason', '?')})" if step_info.get("expert_control") else ""
+            # Direct check of the workspace-out-of-bounds hypothesis: the EE position
+            # itself vs. the configured box (reset()'s workspace_half_extent box, see
+            # MmtEnvConfig.workspace_lo/hi) -- independent of the (currently disabled)
+            # _is_safe latch, so this still shows up even while that enforcement is off.
+            ee_pos = env.current_ee_pose()[:3]
+            lo = env.cfg.workspace_lo
+            hi = env.cfg.workspace_hi
+            print(f"end-effector workspace box: lo={fmt(lo)} hi={fmt(hi)}")
+            
+            out_of_box = ""
+            if lo is not None and hi is not None:
+                lo_arr, hi_arr = np.asarray(lo, np.float32), np.asarray(hi, np.float32)
+                if np.any(ee_pos < lo_arr) or np.any(ee_pos > hi_arr):
+                    out_of_box = f" OUT_OF_WORKSPACE(lo={fmt(lo_arr)} hi={fmt(hi_arr)})"
+
             print(f"  t={t:4d} route={route:<6} src={src:<7} "
                   f"replay={len(replay):4d} demo={len(demo):3d} "
-                  f"a={fmt(action)}{latch}")
+                  f"a={fmt(action)} ee={fmt(ee_pos)}{out_of_box}")
 
         obs = next_obs
         if terminated or truncated:
