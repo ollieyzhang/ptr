@@ -60,14 +60,16 @@ Open TODOs (see inline for details):
      does linear [-1,1] -> metric scaling. Align the scale with the training
      normalizer so train/deploy match (mirrors mmt_inference_policy.generate_actions
      denormalize + MmtActionMapper.build_position_command).
-  4. Command path: both implemented — cfg.command_mode selects _send_command (reference
-     twist -> zzk send_command) or _send_position_command (reference pose ->
-     zzk send_position_command). Picking uses "velocity". Compliance DOES apply on the
-     position path, but via a DIFFERENT mechanism than velocity's 12-element F/T padding
-     -- see _wrap_position_for_compliance (dict + "compliance" key; zzk_api_client.py's
+  4. Command path: cfg.command_mode selects _send_command (reference twist -> zzk
+     send_command) or _send_position_command (reference pose -> zzk send_position_command,
+     as fast as possible). Picking uses "velocity". Compliance DOES apply on the position
+     path too, but via a DIFFERENT mechanism than velocity's 12-element F/T padding -- see
+     _wrap_position_for_compliance (dict + "compliance" key; zzk_api_client.py's
      send_position_command requires a bare-list pose to be exactly 6 elements).
-  5. TODO[mmt-zebase] ``reset()``: home the arm, open the gripper, re-tare the F/T,
-     settle, then capture the reward baseline. Today it only reads one observation.
+  5. TODO[mmt-zebase] ``reset()``: re-tare the F/T. Homing the base+arm (via
+     :meth:`reset_base_arm`), the gripper, settling, and capturing the reward
+     baseline are done; re-taring is not (see the note right after
+     :meth:`_reset_robot`'s call in :meth:`reset`).
   6. TODO[gym-env] Termination/safety: ``_compute_terminated`` (task success via the
      reward classifier), ``_is_safe`` (workspace + force limits).
   7. Interventions (server-side): the env emits info["intervene_action"] when
@@ -161,7 +163,10 @@ class MmtEnvConfig:
     #     denormalize_action(env, action), injected as the env's action_fn) --------
     arm_action_dim: int = 6              # arm action dims the policy outputs (3=translation, 6=full twist)
     command_mode: str = "velocity"       # "velocity" -> send_command (TCP twist);
-                                         # "position" -> send_position_command (pose)
+                                         # "position" -> send_position_command (pose, moves
+                                         #   there as fast as possible then holds -- see
+                                         #   docs/rl_env.md's compliance-gains section for why
+                                         #   that can feel non-smooth/stiff)
     # Velocity mode has NO absolute orientation setpoint, so a zero angular velocity lets
     # the tool orientation DRIFT. For a translation-only policy (arm_action_dim<=3), hold
     # orientation at the reset value with a proportional angular-velocity correction.
@@ -191,6 +196,15 @@ class MmtEnvConfig:
     reset_motion_timeout: float = 15.0       # max seconds to wait for a planned/navigation move
                                              # to finish (move_to_posture / move_by_offset /
                                              # move_mobile_base).
+
+    # --- automated base+arm homing via PtrTaskOnlineRl, see reset_base_arm() ---
+    reset_posture_name: str = "ptr_top_down"        # named posture (postures.json) for arms/lift
+    reset_base_pose_named_frame: str = "pick_init"  # named frame (site map annotations) for the base
+    reset_velocity_fraction: float = 0.5
+    reset_acceleration_fraction: float = 0.5
+    online_rl_reset_wait_seconds: float = 5.0      # fixed wait after sending the reset command --
+                                                     # there is no live completion signal today (see
+                                                     # reset_base_arm's docstring TODO[mmt-zebase]).
     arm_gripper_on_reset: bool = False       # at reset, RELEASE then re-energize the gripper (magnet)
                                              # so the episode starts empty + armed (picking=True).
                                              # Scripted, NOT a policy action.
@@ -228,7 +242,8 @@ class MmtEnvConfig:
             raise ValueError(
                 f"gripper_control must be fixed|scripted|learned, got {self.gripper_control!r}")
         if self.command_mode not in ("velocity", "position"):
-            raise ValueError(f"command_mode must be velocity|position, got {self.command_mode!r}")
+            raise ValueError(
+                f"command_mode must be velocity|position, got {self.command_mode!r}")
 
     @property
     def action_dim(self) -> int:
@@ -387,35 +402,38 @@ class MmtOnlineRlEnv(gym.Env):
             [round(v, 3) for v in self.cfg.workspace_hi])
 
     def _reset_robot(self) -> None:
-        """Hardware episode reset: (release + re-arm gripper) -> settle.
+        """Hardware episode reset: home (base+arm) -> randomize base -> gripper -> settle.
 
-        1. If ``cfg.arm_gripper_on_reset``, RELEASE the gripper (drop any held/failed
+        1. :meth:`reset_base_arm`: drive the mobile base to
+           ``cfg.reset_base_pose_named_frame`` and the arms/lift to
+           ``cfg.reset_posture_name`` via mmt_zebase's ``PtrTaskOnlineRl`` task (over
+           ZZK). Replaces the old operator-driven "move to Postures window, type go"
+           step -- homing is now automated.
+        2. :meth:`_randomize_base`: jitter the base by a random SE(2) delta ON TOP OF
+           that fixed pose (``cfg.random_base_reset``). The arm posture from step 1 is
+           fixed relative to the CHASSIS, so moving the chassis after homing is what
+           actually randomizes the end effector's start position/orientation in the
+           world -- this is how episode-to-episode EE start diversity is achieved
+           without randomizing the arm posture itself.
+        3. If ``cfg.arm_gripper_on_reset``, RELEASE the gripper (drop any held/failed
            object) then re-energize it (magnet ON) so the next contact grasp sticks.
            Cartesian homing does not touch the gripper, so the release is explicit.
            Scripted — the gripper is NOT a policy action.
-        2. Sleep ``cfg.reset_settle_seconds`` so F/T transients decay before the reward
+        4. Sleep ``cfg.reset_settle_seconds`` so F/T transients decay before the reward
            baseline is captured.
 
-        Homing to a repeatable start pose is NOT automated — the operator must move the
-        robot to its home configuration manually (mmt_zebase visualizer's Postures
-        window), then type "go" to release control back to this reset(). This BLOCKS
-        (repeats the prompt on anything else) rather than just printing a reminder and
-        continuing regardless, because everything below assumes homing is already
-        done: the gripper release/re-arm and settle happen next, and reset() captures
-        reset_ee_position/reset_ee_orientation and the workspace safety box right after
-        this returns -- all from wherever the arm happens to be AT THAT MOMENT. If the
-        operator were still mid-move, a reach task's goal (reset_ee_position + a fixed
-        offset, see config/reach_config.py) would anchor to the wrong pose for the
-        whole episode.
+        reset() captures reset_ee_position/reset_ee_orientation and the workspace
+        safety box right after this returns -- from wherever the arm ends up AT THAT
+        MOMENT -- so everything above must actually be done (not still in flight) by
+        the time this returns; see reset_base_arm's TODO[mmt-zebase] about its
+        fixed-wait (not polled) completion.
 
         Object re-presentation (placing the part back in the pick region) is out of scope
         for the fixed-object picking v1 — static / manual between episodes.
         """
         cfg = self.cfg
-        print("\033[91mReturn the robot to its home configuration (mmt_zebase visualizer -> "
-              "Postures window) before continuing.\033[0m")
-        while input("Type 'go' once homed and ready to start the episode: ").strip().lower() != "go":
-            pass
+        self.reset_base_arm()
+        self._randomize_base()
         if cfg.arm_gripper_on_reset:
             self._set_gripper(cfg.gripper_release_position)   # drop any held object
             print(f"Gripper released for {cfg.gripper_release_seconds:.1f}s to drop any held object...")
@@ -423,7 +441,47 @@ class MmtOnlineRlEnv(gym.Env):
             self._set_gripper(cfg.gripper_engage_position)    # re-arm for the next grasp
             print(f"Gripper re-armed (magnet ON) for the next grasp.")
         time.sleep(max(0.0, cfg.reset_settle_seconds))
-        self._randomize_base()
+
+    def reset_base_arm(self) -> None:
+        """Reset the robot to a fixed, known base pose + arm posture via mmt_zebase's
+        ``PtrTaskOnlineRl`` task, over the ZZK API
+        (``zzk_client.send_online_rl_reset_command``) -- the same one-shot command
+        ``src/ptr/tests/reset_robot.py`` used to send standalone; this supersedes that
+        script for use inside :meth:`_reset_robot` (the script itself is now a thin
+        wrapper around this method).
+
+        Drives the mobile base to ``cfg.reset_base_pose_named_frame`` (a kFrame
+        annotation in the site's ``locations_map.json`` -- its final heading, e.g.
+        facing away from the workcell, is baked into the annotation itself) and the
+        arms/lift to ``cfg.reset_posture_name`` (a named posture in the robot's
+        ``postures.json``). ``PtrTaskOnlineRl`` validates both names and aborts if
+        either is missing -- see the mmt_zebase terminal running the loopback/robot
+        launch for the error; nothing is raised on this side.
+
+        TODO[mmt-zebase]: ``send_online_rl_reset_command`` is fire-and-forget -- there
+        is no live "task started/running/finished" signal in the ZZK status today
+        (``ptr_task_online_rl.cc``'s own per-step checks only print to the mmt_zebase
+        terminal, e.g. "Reset: ... check passed/failed", not the ZZK status). So this
+        can only wait a FIXED duration (``cfg.online_rl_reset_wait_seconds``) rather
+        than poll for actual completion the way :meth:`_wait_until_idle` does for
+        ``move_to_posture``/``move_mobile_base``. If the reset is still running when
+        this returns, whatever runs next (``_randomize_base`` / gripper) races it --
+        bump the wait if you see that (watch the mmt_zebase terminal to check).
+        """
+        cfg = self.cfg
+        payload = {
+            "reset_posture_name": cfg.reset_posture_name,
+            "reset_base_pose_named_frame": cfg.reset_base_pose_named_frame,
+            "velocity_fraction": cfg.reset_velocity_fraction,
+            "acceleration_fraction": cfg.reset_acceleration_fraction,
+        }
+        print(f"Resetting base+arm via PtrTaskOnlineRl: {payload}")
+        self.zzk_client.send_online_rl_reset_command(**payload)
+        print(f"Reset command sent -- waiting {cfg.online_rl_reset_wait_seconds:.1f}s "
+              "for it to complete (no live completion signal; watch the mmt_zebase "
+              "terminal for \"Online RL reset task started\"/\"Reset: ... check "
+              "passed/failed\").")
+        time.sleep(max(0.0, cfg.online_rl_reset_wait_seconds))
 
     def _randomize_base(self) -> None:
         """Jitter the mobile base by a random SE(2) delta (uniform in
@@ -977,9 +1035,10 @@ class MmtOnlineRlEnv(gym.Env):
           * "velocity" -> the twist itself (reference to the admittance controller);
           * "position" -> an absolute pose (integrated twist, orientation held).
         Both bare 6-element lists per arm; compliance is applied later, differently per
-        path -- :meth:`_send_command` pads to 12 dims (F/T targets), :meth:`_send_position_command`
-        wraps into a ``{"pose": ..., "compliance": ...}`` dict (see
-        :meth:`_wrap_position_for_compliance`) -- the two paths are NOT interchangeable."""
+        path -- :meth:`_send_command` pads to 12 dims (F/T targets),
+        :meth:`_send_position_command` wraps into a ``{"pose": ..., "compliance": ...}``
+        dict (see :meth:`_wrap_position_for_compliance`) -- the paths are NOT
+        interchangeable."""
         t = np.asarray(twist, np.float32)
         if self.cfg.command_mode == "velocity":
             return {f"{self.arm}_arm": [float(x) for x in t[:6]]}
@@ -988,10 +1047,10 @@ class MmtOnlineRlEnv(gym.Env):
     def _send_action(self, command: dict, observation_timestamp: int, tcp: str) -> None:
         """Dispatch a task-prepared command to the matching ZZK send path, chosen by
         ``cfg.command_mode``: "velocity" -> :meth:`_send_command` (reference twist),
-        "position" -> :meth:`_send_position_command` (reference pose)."""
+        "position" -> :meth:`_send_position_command` (reference pose, as-fast-as-possible)."""
         if self.cfg.command_mode == "velocity":
             self._send_command(command, observation_timestamp, tcp)
-        elif self.cfg.command_mode == "position":  # "position"
+        elif self.cfg.command_mode == "position":
             self._send_position_command(command, tcp)
         else:
             raise ValueError(f"Unknown command_mode {self.cfg.command_mode!r}")
