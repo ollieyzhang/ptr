@@ -35,9 +35,15 @@ from src.ptr.rewards.base import SuccessReward
 class GoalRegionReward(SuccessReward):
     """Reach-success probability from the grasp arm's gripper-tip position.
 
+    The goal is a FIXED absolute point in the chassis frame. This is only meaningful
+    in the world if the base returns to the same home configuration every episode
+    (``MmtOnlineRlEnv.reset_base_arm``, undiluted by ``cfg.random_base_reset`` jitter)
+    -- otherwise the chassis frame itself moves episode to episode and this point
+    moves with it.
+
     Args:
         arm: Grasp arm, "left" or "right".
-        goal_position: Fixed 3D target ``[x, y, z]`` in the chassis frame.
+        goal_position: Fixed 3D target ``[x, y, z]`` (meters) in the chassis frame.
         goal_radius: Distance (m) at which the goal counts as reached.
         success_scale: Logistic width (m) for ``success_probability``; smaller =
             sharper transition around ``goal_radius``.
@@ -84,6 +90,5 @@ class GoalRegionReward(SuccessReward):
         return d is not None and d <= self.goal_radius
 
     def reward(self, obs: dict, action: dict | None = None) -> float:
-        """Dense shaping reward: negative distance to the goal (0 at the goal)."""
-        d = self._distance(obs)
-        return 0.0 if d is None else -d
+        """Sparse reward: 1.0 if the gripper tip is within goal_radius, else 0.0."""
+        return 1.0 if self.is_success(obs, action) else 0.0
