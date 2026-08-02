@@ -40,16 +40,27 @@ _ENV_KEYS = {
 }
 
 # --- SpaceMouse teleoperation arm velocity limits (from mmt_zebase) -----------
-# Maximal end-effector velocity the SpaceMouse teleop maps to for the ARM, read
-# from mmt_zebase config/{tzkm,tzkmc,tzkgc}/common/teleop.json
-# (``part_spacemouse_command_maps`` -> arm parts ``max_translation_velocity`` /
-# ``max_rotation_velocity``; isotropic x/y/z). Used as the default action-speed
-# limit for RL tasks so the policy's command authority matches teleop /
-# demonstration collection.
+# Raw per-axis arm velocity ceiling (fraction=1.0), read from mmt_zebase
+# config/{tzkm,tzkmc,tzkgc}/common/teleop.json (``part_spacemouse_command_maps``
+# -> arm parts ``max_translation_velocity`` / ``max_rotation_velocity``; isotropic
+# x/y/z).
 # NOTE: robot ``tzts`` differs (0.25 m/s on x,z only; 1.0 rad/s on y only) — if you
 # run on tzts, override the per-task MAX_SPEED accordingly.
-TELEOP_MAX_TRANSLATION_VELOCITY = 0.125   # m/s, per axis
-TELEOP_MAX_ROTATION_VELOCITY = 0.2        # rad/s, per axis
+_TELEOP_MAX_TRANSLATION_VELOCITY_RAW = 0.125   # m/s, per axis
+_TELEOP_MAX_ROTATION_VELOCITY_RAW = 0.2        # rad/s, per axis
+
+# Scales the raw ceiling above down to what the operator can actually command,
+# matching mmt_zebase's teleop_module.h max_velocity_fraction_ default (must be
+# kept in sync with that value -- see its comment pointing back here).
+TELEOP_MAX_VELOCITY_FRACTION = 0.5
+
+# Effective teleop/demo twist ceiling used as the default action-speed limit for
+# RL tasks, so the policy's command authority matches what teleop/demonstration
+# collection can actually produce.
+TELEOP_MAX_TRANSLATION_VELOCITY = (
+    _TELEOP_MAX_TRANSLATION_VELOCITY_RAW * TELEOP_MAX_VELOCITY_FRACTION)   # m/s, per axis
+TELEOP_MAX_ROTATION_VELOCITY = (
+    _TELEOP_MAX_ROTATION_VELOCITY_RAW * TELEOP_MAX_VELOCITY_FRACTION)      # rad/s, per axis
 
 
 def load_robots(config_path: str | Path | None = None) -> dict:
