@@ -4,8 +4,11 @@ Loaded by ``src/ptr/training/mmt_online_rl.py`` via ``--task pick`` (dynamic imp
 of this module — no registry). Exposes the task contract:
 ``env_config``, ``make_reward()``, ``hyperparams``, ``demo_paths``.
 
-State (per MmtEnvConfig): pose + gripper + F/T("mean"), no twist. Fixed
-(contact/magnetic) gripper -> arm-only 6-DoF action, plain SAC.
+State (per MmtEnvConfig): relative EE position only (pose − object), no
+twist/gripper/F-T — same shape as ``reach_config``. Fixed (contact/magnetic)
+gripper -> arm-only 6-DoF action space collapsed to 3D translation, plain SAC.
+F/T is not part of the policy state; it is read only by ``make_reward()`` for
+grasp-success gating — see ``assemble_state()``.
 """
 from __future__ import annotations
 
@@ -33,17 +36,15 @@ STATE_RANGE = 0.5
 
 # Maximal end-effector speed (m/s, per axis) the normalized [-1,1] action maps to.
 # Use the SpaceMouse teleop arm limit so the policy's authority matches teleop/demos.
-MAX_SPEED = TELEOP_MAX_TRANSLATION_VELOCITY   # 0.125 m/s
+MAX_SPEED = TELEOP_MAX_TRANSLATION_VELOCITY   # 0.125 * 0.5 = 0.0625 m/s
 
 env_config = MmtEnvConfig(
     state_dim=3,                             # relative EE position [x, y, z]
     state_low=(-STATE_RANGE,) * 3,
     state_high=(STATE_RANGE,) * 3,
     arm_action_dim=3,                        # policy outputs 3D translation -> linear velocity (xyz)
-    command_mode="position",                 # -> send_command() (reference TWIST to the admittance
-                                             #    controller). Compliance is a HARD requirement for
-                                             #    picking and ONLY the velocity path supports it
-                                             #    (a position command runs STIFF). velocity / position
+    command_mode="velocity",                 # -> send_command() (reference TWIST to the admittance
+                                             #    controller). 
     gripper_control="fixed",                 # contact/magnetic grasp; no gripper action
     arm=ARM,
     control_hz=5.0,
