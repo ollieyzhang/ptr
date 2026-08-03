@@ -81,8 +81,20 @@ flowchart LR
 * SAC, off-policy method, explores more state-action space for training? More exploration can be helpful for recovery when the robot go to out of distribution state. PPO, on-policy method, explores less but more stable. This will make the online training for specific task faster, however it may result in weeker robustness. How do we choose different RL method, RL and demonstration combination for the best?
 
 ## Locked-in decisions (reference)
-- **Object pose:** fixed for now → state-only picking is viable. (Vision / object-pose
-  feature added later.)
+- **Object pose:** live on-demand estimate, chassis frame. `_reset_robot()` calls
+  `_estimate_object_pose()` right after `_randomize_base()` (must be after, not before —
+  the object is fixed in the WORLD, but its position expressed in the chassis frame
+  changes with the base), which sends `zzk_client.send_object_pose_estimate_command()`
+  (a new, one-shot ZZK payload, `PayloadType::kObjectPoseEstimate` on the mmt_zebase
+  side) and polls `status["object_pose_estimate_count"]` for it to advance — a real
+  completion signal, unlike `reset_base_arm`'s fixed wait. On success this sets
+  `env.object_position` (chassis-frame xyz from `status["chassis_T_object"]`);
+  `pick_config.assemble_state` reads it, falling back to the fixed `OBJECT_POSITION`
+  constant when no estimate has landed yet (fake_env, loopback without
+  `estimate_object_pose_on_reset`, or a perception miss). Deliberately NOT part of
+  `PtrTaskOnlineRl`/any mmt_zebase task — a direct request/response with
+  `metal_parts_absolute_pose_estimator`, decoupled so ptr can trigger it independently
+  of the reset task (and, in principle, more than once per episode later).
 - **Gripper (picking):** `fixed` (contact/magnetic grasp; not actuated). Plain SAC,
   no `grasp_penalty`. Gripper is NOT in the policy state (v1). Env exposes
   `cfg.gripper_control ∈ {fixed, scripted, learned}` for future tasks.
@@ -152,8 +164,9 @@ online-RL task; **(pick)** = a picking-specific choice.
       `env.move_to_posture(pose)` from `_reset_robot` (the method already exists and works
       in loopback — it's just not wired into `reset()`). Until then, homing each episode
       is a manual step.
-- [ ] `OBJECT_POSITION` (or a vision estimate) so the object-relative state is meaningful,
-      + a `random_steps` warmup for the actor.
+- [x] Object position — now a live per-reset estimate (`estimate_object_pose_on_reset`
+      + `_estimate_object_pose()`), replacing the fixed `OBJECT_POSITION` stand-in; see
+      "Locked-in decisions" above. Still TODO: a `random_steps` warmup for the actor.
 
 ### Verify → run
 
@@ -286,6 +299,7 @@ transform+tare, tare in `reset`) → (2) `assembly_config` wiring (encoder load,
 
 ## Suggested next step
 Episode logic + safety is **complete** (`_is_safe` + expert takeover, `reset()`, tare,
-`_compute_terminated`). Next: **calibrate** `pick_config` safety (`workspace_lo/hi`,
-`max_force_n`) and the object pose, then run the **loopback integration** (Verify → run) to
+`_compute_terminated`). Object pose is now a live per-reset estimate rather than a manual
+calibration step (see "Locked-in decisions"). Next: **calibrate** `pick_config` safety
+(`workspace_lo/hi`, `max_force_n`), then run the **loopback integration** (Verify → run) to
 exercise the full stack — obs/action/reset/timing/agentlace + the workspace safety latch.
