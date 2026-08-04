@@ -36,51 +36,29 @@ Caveats:
 
 Usage:
     uv run python src/ptr/tests/test_onlinerl_loop.py --robot loopback --task reach --steps 200
-    uv run python src/ptr/tests/test_onlinerl_loop.py --robot loopback --task reach --steps 200 --sim_intervene_prob 0.2
 """
 import argparse
+import csv
+import json
 import signal
 import sys
 import time
 import traceback
+from collections import deque
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+from flax.training import checkpoints
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from src.ptr.config.robot_config import add_robot_args
-from src.ptr.tests._common import _c, build_env, fail, info, load_task, ok
+from src.ptr.tests._common import (SOURCE_NAMES, _c, build_env, fail, info, load_task, ok,
+                                    output_path, print_env_setup)
 from src.ptr.training.transition_routing import classify_transition
-
-
-def print_env_setup(env, task):
-    """Print the task's environment setup once, right after reset() -- so it's easy to
-    sanity-check before a (possibly long) training run: is the workspace box big enough
-    to contain the goal, what speed limit is the policy working under, and where the
-    goal actually landed this episode (it moves with the reset pose, see
-    config/reach_config.py -- not a fixed chassis-frame point)."""
-    info("=== environment setup ===")
-    half_extent = env.cfg.workspace_half_extent
-    if half_extent is not None:
-        info(f"  workspace: +/-{np.asarray(half_extent, np.float32).tolist()} m per axis "
-             f"(x,y,z), centered on the end-effector's position at reset")
-    if env.cfg.workspace_lo is not None and env.cfg.workspace_hi is not None:
-        info(f"  workspace box (chassis frame): "
-             f"lo={np.round(env.cfg.workspace_lo, 3).tolist()} "
-             f"hi={np.round(env.cfg.workspace_hi, 3).tolist()}")
-    max_speed = getattr(task, "MAX_SPEED", None)
-    if max_speed is not None:
-        info(f"  max action speed: {[max_speed] * 3} m/s along x, y, z "
-             f"(same limit each direction)")
-    goal_position = getattr(env.reward_fn, "goal_position", None)
-    if goal_position is not None:
-        goal_radius = getattr(env.reward_fn, "goal_radius", None)
-        radius_str = f", radius={goal_radius} m" if goal_radius is not None else ""
-        info(f"  goal region center (chassis frame): "
-             f"{np.round(goal_position, 3).tolist()}{radius_str}")
 
 
 def run_loopback(task, args):
@@ -99,9 +77,36 @@ def run_loopback(task, args):
 
     obs, _ = env.reset()
     print_env_setup(env, task)
+
+    # Per-step CSV log (training curve) + the trained agent's checkpoint, both under
+    # this tests/ folder's outputs/ subfolder -- same convention as
+    # 1test_success_reward.py. Saved by default; pass --no_save to skip both.
+    csv_file = writer = ckpt_dir = None
+    if not args.no_save:
+        run_id = f"{args.task}_{datetime.now():%Y%m%d_%H%M%S}"
+        csv_path = output_path(f"onlinerl_loop_{run_id}.csv")
+        csv_file = open(csv_path, "w", newline="")
+        writer = csv.writer(csv_file)
+        writer.writerow(["step", "wall_time", "reward", "r_step", "replay_size", "demo_size",
+                          "n_ep", "n_intvn", "intvn_per_100", "n_upd", "route",
+                          "safety_latch", "safety_reason", "cmd_source", "policy_interrupted",
+                          "terminated", "truncated"])
+        csv_file.flush()
+        meta_path = csv_path.with_suffix(".meta.json")
+        with open(meta_path, "w") as f:
+            json.dump({
+                "source_script": Path(__file__).name, "task": args.task, "steps": args.steps,
+                "seed": args.seed, "discount": args.discount, "batch_size": args.batch_size,
+                "training_starts": args.training_starts, "cta_ratio": args.cta_ratio,
+            }, f, indent=2)
+        ckpt_dir = output_path(f"onlinerl_loop_{run_id}_agent")   # a directory, not a file
+        info(f"step log -> {csv_path}")
+        info(f"metadata -> {meta_path}")
+        info(f"agent checkpoint (on completion) -> {ckpt_dir}/")
+
     key = jax.random.PRNGKey(args.seed)
-    irng = np.random.default_rng(args.seed + 7)   # simulated-intervention coin flips
     total_r, n_ep, n_intvn, n_upd, last_upd = 0.0, 0, 0, 0, None
+    intvn_window = deque(maxlen=100)   # trailing up-to-100-step window -> intervention rate
     t0 = time.time()
 
     for step in range(args.steps):
@@ -115,13 +120,9 @@ def run_loopback(task, args):
         next_obs, reward, terminated, truncated, step_info = env.step(action)
 
         # Real interventions arrive as info["intervene_action"] (server-side teleop).
-        # Optionally SIMULATE some to exercise the demo-buffer / RLPD-50/50 path.
         route = classify_transition(step_info)
         if route == "demo":
             action = step_info.pop("intervene_action")
-        elif route == "online" and args.sim_intervene_prob and irng.random() < args.sim_intervene_prob:
-            action = env.action_space.sample()    # synthetic teleop stand-in
-            route = "demo"
 
         if route != "skip":   # skip pure safety-holds — not a policy transition
             total_r += reward
@@ -131,6 +132,7 @@ def run_loopback(task, args):
             replay.insert(tr)
             if route == "demo":
                 demo.insert(tr); n_intvn += 1
+        intvn_window.append(1 if route == "demo" else 0)
         obs = next_obs
 
         if len(replay) >= args.training_starts:   # RLPD updates: cta_ratio-1 critic + 1 full
@@ -145,13 +147,47 @@ def run_loopback(task, args):
             n_ep += 1
             obs, _ = env.reset()
 
-        if step % args.print_every == 0:
+        # env-side safety/arbitration diagnostics, computed every step (logged every step,
+        # printed only on the cadence below): _expert_control/_safety_reason are the
+        # (currently dead -- see step()'s commented-out latch block) hard safety-latch
+        # state; active_command_source/policy_interrupted are the ZZK server's own live
+        # policy-vs-teleop arbitration signal (what actually drives "demo" routing today).
+        status = env._status or {}
+        cmd_source = SOURCE_NAMES.get(status.get("active_command_source"), "?")
+        policy_interrupted = bool(status.get("policy_interrupted"))
+        intvn_per_100 = sum(intvn_window)   # interventions in the trailing <=100-step window
+
+        if writer is not None:
+            writer.writerow([step, f"{time.time():.3f}", f"{reward:.4f}",
+                              f"{total_r/max(step+1,1):.4f}", len(replay), len(demo),
+                              n_ep, n_intvn, intvn_per_100, n_upd, route,
+                              env._expert_control, env._safety_reason or "", cmd_source,
+                              policy_interrupted, bool(terminated), bool(truncated)])
+            csv_file.flush()   # Ctrl+C kills abruptly (SIG_DFL, see main) -- flush every row
+
+        if reward >= 1.0 or step % args.print_every == 0:   # always print on task success
+            safety = f"latch={env._expert_control}"
+            if env._safety_reason:
+                safety += f" ({env._safety_reason})"
             info(f"step {step:4d} | replay {len(replay):4d} demo {len(demo):3d} | "
-                 f"ep {n_ep} intvn {n_intvn} | updates {n_upd} | r/step {total_r/max(step+1,1):+.3f}")
+                 f"ep {n_ep} intvn {n_intvn} (/100={intvn_per_100}) | updates {n_upd} | "
+                 f"reward {reward:+.3f} r/step {total_r/max(step+1,1):+.3f} | "
+                 f"{safety} | cmd_source={cmd_source} policy_interrupted={policy_interrupted}")
 
     dt = time.time() - t0
     ok(f"ran {args.steps} steps in {dt:.1f}s ({args.steps/dt:.2f} Hz); "
        f"{n_ep} episodes, {len(replay)} online / {len(demo)} demo transitions")
+
+    # Save the step log + trained agent BEFORE the pass/fail checks below, so both are
+    # still on disk even if the run doesn't meet the training_starts/n_upd bar.
+    if csv_file is not None:
+        csv_file.close()
+        ok(f"step log saved -> {csv_path}")
+    if ckpt_dir is not None:
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        checkpoints.save_checkpoint(str(ckpt_dir), agent.state, step=args.steps, overwrite=True)
+        ok(f"agent checkpoint saved -> {ckpt_dir}/")
+
     if len(replay) < args.training_starts:
         fail(f"never reached training_starts ({len(replay)}/{args.training_starts}) — "
              f"raise --steps or lower --training_starts.")
@@ -184,12 +220,12 @@ def parse_args():
     p.add_argument("--discount", type=float, default=0.97)
     p.add_argument("--batch_size", type=int, default=256)
     p.add_argument("--capacity", type=int, default=50_000)
-    p.add_argument("--random_steps", type=int, default=20)
+    p.add_argument("--random_steps", type=int, default=0)
     p.add_argument("--training_starts", type=int, default=100)
     p.add_argument("--cta_ratio", type=int, default=10)
-    p.add_argument("--sim_intervene_prob", type=float, default=0.0,
-                   help="Fraction of non-intervened steps to SIMULATE as interventions "
-                        "(exercises the demo buffer; 0 = only real teleop interventions).")
+    p.add_argument("--no_save", action="store_true",
+                   help="Disable the per-step CSV log + agent checkpoint under "
+                        "tests/outputs/ (saved by default).")
     return p.parse_args()
 
 def main():

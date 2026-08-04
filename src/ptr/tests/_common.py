@@ -107,6 +107,33 @@ def build_env(task, args, *, with_reward):
     return env
 
 
+def print_env_setup(env, task):
+    """Print the task's environment setup once, right after reset() -- so it's easy to
+    sanity-check before a (possibly long) training/eval run: is the workspace box big
+    enough to contain the goal, what speed limit is the policy working under, and where
+    the goal actually landed this episode (it moves with the reset pose, see
+    config/reach_config.py -- not a fixed chassis-frame point)."""
+    info("=== environment setup ===")
+    half_extent = env.cfg.workspace_half_extent
+    if half_extent is not None:
+        info(f"  workspace: +/-{np.asarray(half_extent, np.float32).tolist()} m per axis "
+             f"(x,y,z), centered on the end-effector's position at reset")
+    if env.cfg.workspace_lo is not None and env.cfg.workspace_hi is not None:
+        info(f"  workspace box (chassis frame): "
+             f"lo={np.round(env.cfg.workspace_lo, 3).tolist()} "
+             f"hi={np.round(env.cfg.workspace_hi, 3).tolist()}")
+    max_speed = getattr(task, "MAX_SPEED", None)
+    if max_speed is not None:
+        info(f"  max action speed: {[max_speed] * 3} m/s along x, y, z "
+             f"(same limit each direction)")
+    goal_position = getattr(env.reward_fn, "goal_position", None)
+    if goal_position is not None:
+        goal_radius = getattr(env.reward_fn, "goal_radius", None)
+        radius_str = f", radius={goal_radius} m" if goal_radius is not None else ""
+        info(f"  goal region center (chassis frame): "
+             f"{np.round(goal_position, 3).tolist()}{radius_str}")
+
+
 # --- executed-reference-motion echo polling ------------------------------------
 def latest_reference_motion(env, part_name, timeout=1.0, poll=0.05, settle=0.0, source=None):
     """Poll ``executed_parts_reference_motions`` for the newest ring sample that
