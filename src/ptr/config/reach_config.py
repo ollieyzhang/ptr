@@ -64,6 +64,7 @@ env_config = MmtEnvConfig(
     max_traj_length=100,
     arm_gripper_on_reset=False,               # nothing to grasp/release for a reach task
     reset_settle_seconds=1.0,
+    online_rl_reset_wait_seconds=5.0,          # wait for the base to home and the arm to reach its reset pose before starting the episode
     # Chassis-frame safety box, centered on the gripper tip at each episode start. Must
     # be large enough to contain GOAL_POSITION relative to the reset pose, or the safety
     # latch trips before the policy ever reaches the goal — verify this first.
@@ -141,9 +142,11 @@ def make_reward() -> GoalRegionReward:
 # explicit CLI flags still win. (hil-serl DefaultTrainingConfig values.)
 hyperparams = dict(
     batch_size=256,
-    cta_ratio=2,
-    training_starts=100,
+    cta_ratio=10,
+    training_starts=1500,
     steps_per_update=50,
+    max_steps=15_000,
+    critic_ensemble_size=10,
 )
 
 # Pickled demo transitions for the demo buffer (fill after teleop demo collection).

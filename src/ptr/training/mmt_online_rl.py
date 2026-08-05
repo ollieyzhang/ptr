@@ -6,13 +6,18 @@ This is the project's analogue of hil-serl ``examples/train_rlpd.py``, wired to
 our own ``MmtOnlineRlEnv`` + a state-only SAC agent + agentlace. Run it as either
 the **learner** (GPU/CPU box, no robot) or the **actor** (robot PC):
 
-    # learner (binds agentlace ports 5588/5589; builds env with fake_env=True):
+    # learner (binds agentlace ports 5588/5589; builds env with fake_env=True, so it
+    # never connects to a robot -- no --robot/--zzk_api_client_path needed):
     uv run python src/ptr/training/mmt_online_rl.py --learner \
         --demo_path demos.pkl --checkpoint_path ckpt/
 
-    # actor (real robot; connects to the learner's IP):
+    # actor (real robot; connects to the learner's IP). --robot selects a
+    # configs/mmt/robots.yaml profile (hostname/port/zzk_api_client_path/arm) --
+    # same mechanism as tests/4test_onlinerl_loop.py's --robot loopback/tzkm0004.
+    # NOTE: robots.yaml's default_robot is the REAL robot -- always pass --robot
+    # explicitly (loopback for sim, or the real robot's name).
     uv run python src/ptr/training/mmt_online_rl.py --actor --ip <learner_ip> \
-        --zzk_api_client_path /path/to/zzk_api_client_dir --arm right
+        --robot tzkm0004
 
 Single-box deployment (learner + actor on the SAME robot PC)
 ------------------------------------------------------------
@@ -24,9 +29,9 @@ the 5 Hz actor.
 
     # terminal A — learner (CPU)
     uv run python src/ptr/training/mmt_online_rl.py --learner --checkpoint_path ckpt/
-    # terminal B — actor (CPU)
-    uv run python src/ptr/training/mmt_online_rl.py --actor --ip localhost \
-        --zzk_api_client_path /path --arm right
+    # terminal B — actor (CPU) -- --robot loopback for the mmt_zebase loopback sim,
+    # or --robot tzkm0004 (etc.) for a real robot profile in configs/mmt/robots.yaml
+    uv run python src/ptr/training/mmt_online_rl.py --actor --ip localhost --robot loopback
 
 CPU core pinning with `taskset` (do this if the control loop jitters)
 ---------------------------------------------------------------------
@@ -34,7 +39,7 @@ Both processes' XLA CPU backends try to grab ALL cores, so the learner can starv
 the actor's timing. Pin them to disjoint core sets so the control loop always has
 dedicated CPUs (adjust the ranges to your core count, e.g. a 16-core box):
 
-    taskset -c 0-1  uv run python src/ptr/training/mmt_online_rl.py --actor   --ip localhost ...  # actor: 2 cores (tiny inference)
+    taskset -c 0-1  uv run python src/ptr/training/mmt_online_rl.py --actor   --ip localhost --robot loopback  # actor: 2 cores (tiny inference)
     taskset -c 2-15 uv run python src/ptr/training/mmt_online_rl.py --learner --checkpoint_path ckpt/  # learner: the rest
 
 Check core count with `nproc`. Skip pinning for a first run; only add it if you
@@ -57,7 +62,7 @@ or an image-based agent makes learner compute heavy enough to jitter the
 control loop.
 
     uv run python src/ptr/training/mmt_online_rl.py --single_process \
-        --task reach --checkpoint_path ckpt/ --zzk_api_client_path /path --arm right
+        --task reach --checkpoint_path ckpt/ --robot loopback
 
 Design (mirrors train_rlpd.py, simplified for our setup):
   * State-only observation (no images) -> plain ReplayBufferDataStore + a plain
@@ -101,6 +106,7 @@ from serl_launcher.data.data_store import ReplayBufferDataStore
 from serl_launcher.utils.launcher import make_trainer_config
 from serl_launcher.utils.train_utils import concat_batches
 
+from src.ptr.config.robot_config import resolve_robot_params
 from src.ptr.envs.mmt_online_rl_env import MmtOnlineRlEnv
 from src.ptr.training.transition_routing import classify_transition
 
@@ -118,10 +124,19 @@ flags.DEFINE_integer("seed", 42, "Random seed.")
 flags.DEFINE_multi_string("demo_path", None, "Pickled demo transitions for the demo buffer.")
 flags.DEFINE_string("checkpoint_path", None, "Directory to save/restore agent checkpoints.")
 flags.DEFINE_boolean("debug", False, "Disable wandb logging.")
-# robot (actor only)
-flags.DEFINE_string("zzk_api_client_path", None, "Dir with zzk_api_client.py + .so (actor).")
-flags.DEFINE_string("robot_hostname", "localhost", "Robot host/IP (actor).")
-flags.DEFINE_integer("robot_port", 8888, "ZZK API port (actor).")
+# robot (actor/single_process only; --learner never connects, see main()). Resolved via
+# resolve_robot_params -- same CLI > env > configs/mmt/robots.yaml profile > built-in
+# precedence as tests/4test_onlinerl_loop.py. NOTE: robots.yaml's default_robot is the
+# REAL robot "tzkm0004" -- if --robot is left unset, this resolves to the real robot,
+# not loopback; pass --robot loopback explicitly for loopback/sim runs.
+flags.DEFINE_string("robot", None, "Robot profile name in configs/mmt/robots.yaml "
+                                    "(default: file's default_robot).")
+flags.DEFINE_string("config", None, "Path to a robots YAML (default: configs/mmt/robots.yaml).")
+flags.DEFINE_string("zzk_api_client_path", None,
+                    "Override: dir with zzk_api_client.py + .so (actor).")
+flags.DEFINE_string("robot_hostname", None, "Override robot host/IP (actor).")
+flags.DEFINE_integer("robot_port", None, "Override ZZK API port (actor).")
+flags.DEFINE_enum("arm", None, ["left", "right"], "Override which arm.")
 flags.DEFINE_boolean("enable_compliance", True, "Use the compliant controller (actor).")
 # task selection: loads src/ptr/config/<task>_config.py (env_config + make_reward + hyperparams)
 flags.DEFINE_string("task", "pick", "Task name -> src/ptr/config/<task>_config.py.")
@@ -266,15 +281,16 @@ def make_sac_state_agent(seed, sample_obs, sample_action, discount,
     )
 
 
-def make_env(env_config, fake_env: bool, reward_fn, state_fn, action_fn, intervene_fn=None):
+def make_env(env_config, fake_env: bool, reward_fn, state_fn, action_fn, intervene_fn=None,
+             zzk_api_client_path=None, robot_hostname="localhost", robot_port=8888):
     """Build MmtOnlineRlEnv from a task's env_config + assemble_state + denormalize_action.
     Optional intervene_fn (task's normalize_action) surfaces server-side teleop as
-    info["intervene_action"]. Learner uses fake_env=True."""
+    info["intervene_action"]. Learner uses fake_env=True (connection params unused)."""
     return MmtOnlineRlEnv(
         env_config, fake_env=fake_env, reward_fn=reward_fn,
         state_fn=state_fn, action_fn=action_fn, intervene_fn=intervene_fn,
-        zzk_api_client_path=FLAGS.zzk_api_client_path,
-        robot_hostname=FLAGS.robot_hostname, robot_port=FLAGS.robot_port,
+        zzk_api_client_path=zzk_api_client_path,
+        robot_hostname=robot_hostname, robot_port=robot_port,
         enable_compliance=FLAGS.enable_compliance,
     )
 
@@ -577,13 +593,26 @@ def main(_):
         if k in FLAGS and FLAGS[k].using_default_value:
             setattr(FLAGS, k, v)
 
+    # learner (fake_env) never connects to a robot at all -- skip resolving robot
+    # params entirely so it doesn't require --zzk_api_client_path/a robots.yaml entry.
+    zzk_api_client_path, robot_hostname, robot_port = None, "localhost", 8888
+    if not FLAGS.learner:
+        p = resolve_robot_params(FLAGS)
+        task.env_config.arm = p["arm"]   # robots.yaml/CLI arm wins over the task default
+        zzk_api_client_path = p["zzk_api_client_path"]
+        robot_hostname, robot_port = p["robot_hostname"], p["robot_port"]
+        print_green(f"robot='{p['robot']}'  {robot_hostname}:{robot_port}  "
+                    f"arm={task.env_config.arm}")
+
     # learner (fake_env) never steps, so it needs no reward; actor and single_process
     # both step the real env and need the real reward.
     reward_fn = task.make_reward() if not FLAGS.learner else None
 
     env = make_env(task.env_config, fake_env=FLAGS.learner, reward_fn=reward_fn,
                    state_fn=task.assemble_state, action_fn=task.denormalize_action,
-                   intervene_fn=getattr(task, "normalize_action", None))
+                   intervene_fn=getattr(task, "normalize_action", None),
+                   zzk_api_client_path=zzk_api_client_path,
+                   robot_hostname=robot_hostname, robot_port=robot_port)
     if not FLAGS.learner:
         env = RecordEpisodeStatistics(env)   # provides info["episode"] on done
 
