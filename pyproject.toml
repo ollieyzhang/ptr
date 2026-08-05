@@ -4,8 +4,9 @@ version = "0.1.0"
 description = "PTR online RL on mmt_zebase (HIL-SERL / JAX)."
 requires-python = "==3.10.*"
 dependencies = [
-    # --- online RL: HIL-SERL / JAX (GPU) ---
-    "jax[cpu]==0.4.35",              # pinned by HIL-SERL; CUDA 12
+    # --- online RL: HIL-SERL / JAX --- jax itself comes from the "cpu" or "gpu"
+    # extra below (mutually exclusive, see [tool.uv] conflicts) -- pick one per
+    # machine: `uv sync --extra cpu` (actor/robot) or `uv sync --extra gpu` (learner).
     "serl_launcher",                    # from git (see [tool.uv.sources]); pulls agentlace
     "agentlace",
     # --- HIL-SERL serl_launcher/requirements.txt (its setup.py omits these) ---
@@ -35,10 +36,26 @@ dependencies = [
     "opencv-python>=4.9",               # keep <=4.10 to stay within the exclude-newer cutoff
 ]
 
+[project.optional-dependencies]
+# Mutually exclusive JAX backends -- see [tool.uv] conflicts below. Robot/actor
+# machines (avoid clashing with the perception stack's own CUDA/TensorRT
+# install) use `cpu`; the learner machine (real training compute) uses `gpu`.
+cpu = ["jax[cpu]==0.4.35"]
+gpu = ["jax[cuda12]==0.4.35"]
+
 [tool.uv]
 # ptr is run as scripts (repo-root on sys.path), not installed as a package yet,
 # so uv manages dependencies only. Flip this when you package ptr for import.
 package = false
+# cpu/gpu both provide jaxlib and can never both be installed at once -- this lets
+# `uv lock` resolve both as valid alternatives (one shared lockfile) instead of
+# erroring, and `uv sync --extra cpu`/`--extra gpu` picks which one lands in .venv.
+conflicts = [
+    [
+        { extra = "cpu" },
+        { extra = "gpu" },
+    ],
+]
 # Pin the whole stack to the JAX 0.4.35 era (~Oct 2024) so flax/optax/distrax/
 # tfp/TF/torch resolve to versions contemporary with HIL-SERL, not future ones
 # that break it at runtime. Also acts as a supply-chain guard.
@@ -46,7 +63,17 @@ exclude-newer = "2024-11-01T00:00:00Z"
 
 # Drop the obsolete `typing` backport that serl_launcher pulls in: on py3.10 it
 # shadows stdlib typing. Override its marker to something never satisfied.
-override-dependencies = ["typing ; sys_platform == 'no-such-platform'"]
+# Also bump ptxas past the exclude-newer cutoff (see [tool.uv.exclude-newer-package]
+# below): 12.6.77 (jax 0.4.35's pin) can't target Blackwell (sm_120, e.g. RTX 5090)
+# -- "ptxas too old" at runtime. 12.8+ adds sm_120 support; nvcc/ptxas is a
+# standalone compiler binary, safe to bump independently of jaxlib itself.
+override-dependencies = [
+    "typing ; sys_platform == 'no-such-platform'",
+    "nvidia-cuda-nvcc-cu12==12.8.93",
+]
+
+[tool.uv.exclude-newer-package]
+nvidia-cuda-nvcc-cu12 = "2025-04-01T00:00:00Z"
 
 # torch CPU-only wheels -> no CUDA libs to clash with JAX's CUDA runtime.
 [[tool.uv.index]]
