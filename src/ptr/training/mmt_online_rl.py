@@ -130,7 +130,6 @@ from serl_launcher.data.data_store import ReplayBufferDataStore
 from serl_launcher.utils.train_utils import concat_batches
 
 from src.ptr.config.robot_config import resolve_robot_params
-from src.ptr.envs.mmt_online_rl_env import MmtOnlineRlEnv
 from src.ptr.training.transition_routing import classify_transition
 
 FLAGS = flags.FLAGS
@@ -356,14 +355,13 @@ def make_sac_state_agent(seed, sample_obs, sample_action, discount,
     )
 
 
-def make_env(env_config, fake_env: bool, reward_fn, state_fn, action_fn, intervene_fn=None,
+def make_env(task_cls, *, fake_env: bool, arm: str = "right",
              zzk_api_client_path=None, robot_hostname="localhost", robot_port=8888):
-    """Build MmtOnlineRlEnv from a task's env_config + assemble_state + denormalize_action.
-    Optional intervene_fn (task's normalize_action) surfaces server-side teleop as
-    info["intervene_action"]. Learner uses fake_env=True (connection params unused)."""
-    return MmtOnlineRlEnv(
-        env_config, fake_env=fake_env, reward_fn=reward_fn,
-        state_fn=state_fn, action_fn=action_fn, intervene_fn=intervene_fn,
+    """Build a task's self-contained env (e.g. ReachEnv, from main()'s dynamic
+    import) -- see MmtOnlineRlEnv's class docstring ("task extension interface").
+    Learner uses fake_env=True (connection params unused)."""
+    return task_cls(
+        arm=arm, fake_env=fake_env,
         zzk_api_client_path=zzk_api_client_path,
         robot_hostname=robot_hostname, robot_port=robot_port,
         enable_compliance=FLAGS.enable_compliance,
@@ -791,12 +789,15 @@ def main(_):
     rng = jax.random.PRNGKey(FLAGS.seed)
     rng, sampling_rng = jax.random.split(rng)
 
-    # Load the task config module: src/ptr/config/<task>_config.py (no registry).
+    # Load the task's self-contained env class: src/ptr/envs/mmt_online_rl_<task>_env.py's
+    # <Task>Env (e.g. "reach" -> ReachEnv). See MmtOnlineRlEnv's class docstring
+    # ("task extension interface").
     import importlib
-    task = importlib.import_module(f"src.ptr.config.{FLAGS.task}_config")
-    for attr in ("env_config", "make_reward", "assemble_state", "denormalize_action"):
-        if not hasattr(task, attr):
-            raise AttributeError(f"config/{FLAGS.task}_config.py must define `{attr}`")
+    module = importlib.import_module(f"src.ptr.envs.mmt_online_rl_{FLAGS.task}_env")
+    cls_name = f"{FLAGS.task.capitalize()}Env"
+    if not hasattr(module, cls_name):
+        raise AttributeError(f"envs/mmt_online_rl_{FLAGS.task}_env.py must define `{cls_name}`")
+    task = getattr(module, cls_name)
     # Task hyperparams override built-in flag defaults; explicit CLI flags still win.
     for k, v in getattr(task, "hyperparams", {}).items():
         if k in FLAGS and FLAGS[k].using_default_value:
@@ -815,22 +816,15 @@ def main(_):
 
     # learner (fake_env) never connects to a robot at all -- skip resolving robot
     # params entirely so it doesn't require --zzk_api_client_path/a robots.yaml entry.
-    zzk_api_client_path, robot_hostname, robot_port = None, "localhost", 8888
+    zzk_api_client_path, robot_hostname, robot_port, arm = None, "localhost", 8888, "right"
     if not FLAGS.learner:
         p = resolve_robot_params(FLAGS)
-        task.env_config.arm = p["arm"]   # robots.yaml/CLI arm wins over the task default
+        arm = p["arm"]   # robots.yaml/CLI arm wins over the task default
         zzk_api_client_path = p["zzk_api_client_path"]
         robot_hostname, robot_port = p["robot_hostname"], p["robot_port"]
-        print_green(f"robot='{p['robot']}'  {robot_hostname}:{robot_port}  "
-                    f"arm={task.env_config.arm}")
+        print_green(f"robot='{p['robot']}'  {robot_hostname}:{robot_port}  arm={arm}")
 
-    # learner (fake_env) never steps, so it needs no reward; actor and single_process
-    # both step the real env and need the real reward.
-    reward_fn = task.make_reward() if not FLAGS.learner else None
-
-    env = make_env(task.env_config, fake_env=FLAGS.learner, reward_fn=reward_fn,
-                   state_fn=task.assemble_state, action_fn=task.denormalize_action,
-                   intervene_fn=getattr(task, "normalize_action", None),
+    env = make_env(task, fake_env=FLAGS.learner, arm=arm,
                    zzk_api_client_path=zzk_api_client_path,
                    robot_hostname=robot_hostname, robot_port=robot_port)
     if not FLAGS.learner:
