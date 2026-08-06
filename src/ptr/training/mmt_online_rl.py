@@ -32,7 +32,7 @@ never comparable even though they used to share one flag.
         --demo_path demos.pkl --checkpoint_path ckpt/
 
     # actor (real robot; connects to the learner's IP). --robot selects a
-    # configs/mmt/robots.yaml profile (hostname/port/zzk_api_client_path/arm) --
+    # src/ptr/config/robots.yaml profile (hostname/port/zzk_api_client_path/arm) --
     # same mechanism as tests/4test_onlinerl_loop.py's --robot loopback/tzkm0004.
     # NOTE: robots.yaml's default_robot is the REAL robot -- always pass --robot
     # explicitly (loopback for sim, or the real robot's name).
@@ -50,7 +50,7 @@ the 5 Hz actor.
     # terminal A — learner (CPU)
     uv run python src/ptr/training/mmt_online_rl.py --learner --checkpoint_path ckpt/
     # terminal B — actor (CPU) -- --robot loopback for the mmt_zebase loopback sim,
-    # or --robot tzkm0004 (etc.) for a real robot profile in configs/mmt/robots.yaml
+    # or --robot tzkm0004 (etc.) for a real robot profile in src/ptr/config/robots.yaml
     uv run python src/ptr/training/mmt_online_rl.py --actor --ip localhost --robot loopback
 
 CPU core pinning with `taskset` (do this if the control loop jitters)
@@ -147,13 +147,13 @@ flags.DEFINE_multi_string("demo_path", None, "Pickled demo transitions for the d
 flags.DEFINE_string("checkpoint_path", None, "Directory to save/restore agent checkpoints.")
 flags.DEFINE_boolean("debug", False, "Disable wandb logging.")
 # robot (actor/single_process only; --learner never connects, see main()). Resolved via
-# resolve_robot_params -- same CLI > env > configs/mmt/robots.yaml profile > built-in
+# resolve_robot_params -- same CLI > env > src/ptr/config/robots.yaml profile > built-in
 # precedence as tests/4test_onlinerl_loop.py. NOTE: robots.yaml's default_robot is the
 # REAL robot "tzkm0004" -- if --robot is left unset, this resolves to the real robot,
 # not loopback; pass --robot loopback explicitly for loopback/sim runs.
-flags.DEFINE_string("robot", None, "Robot profile name in configs/mmt/robots.yaml "
+flags.DEFINE_string("robot", None, "Robot profile name in src/ptr/config/robots.yaml "
                                     "(default: file's default_robot).")
-flags.DEFINE_string("config", None, "Path to a robots YAML (default: configs/mmt/robots.yaml).")
+flags.DEFINE_string("config", None, "Path to a robots YAML (default: src/ptr/config/robots.yaml).")
 flags.DEFINE_string("zzk_api_client_path", None,
                     "Override: dir with zzk_api_client.py + .so (actor).")
 flags.DEFINE_string("robot_hostname", None, "Override robot host/IP (actor).")

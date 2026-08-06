@@ -149,7 +149,7 @@ def latest_reference_motion(env, part_name, timeout=1.0, poll=0.05, settle=0.0, 
 
     The ``source`` filter matters on any robot/loopback with an active teleop
     channel on this part (e.g. loopback's SpaceMouse teleops the left arm, per
-    ``configs/mmt/robots.yaml``): a teleop-sourced sample for the SAME part can land
+    ``src/ptr/config/robots.yaml``): a teleop-sourced sample for the SAME part can land
     in the ring AFTER the one echoing your own command, and taking the literal
     newest entry (ignoring who sent it) would silently return the teleop's sample
     instead of yours -- a real bug this function used to have. Pass

@@ -82,7 +82,7 @@ bazel build //mmt/zebase/clients:zzk_api_client_example
 <mmt_zebase>/bazel-bin/mmt/zebase/clients/zzk_api_client_example.runfiles/_main/mmt/zebase/clients
 ```
 
-This is the path pre-filled in `configs/mmt/robots.yaml` for `tzkm0004` (adjust
+This is the path pre-filled in `src/ptr/config/robots.yaml` for `tzkm0004` (adjust
 the `<mmt_zebase>` prefix). The config-aware test scripts
 (`src/ptr/tests/test_*.py`) read it from that profile via `--robot tzkm0004`, so
 you don't pass `--zzk_api_client_path` each run — override only for a one-off.

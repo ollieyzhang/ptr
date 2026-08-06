@@ -543,7 +543,7 @@ def main():
         if p not in ALL_PHASES:
             raise SystemExit(f"Unknown phase {p!r}; choose from {ALL_PHASES}.")
 
-    cfg = resolve_robot_params(args)  # CLI > env > configs/mmt/robots.yaml > default
+    cfg = resolve_robot_params(args)  # CLI > env > src/ptr/config/robots.yaml > default
     args.arm = cfg["arm"]
     print(f"[robot] {cfg['robot']} @ {cfg['robot_hostname']}:{cfg['robot_port']} arm={cfg['arm']}")
     env = MmtOnlineRlEnv(
