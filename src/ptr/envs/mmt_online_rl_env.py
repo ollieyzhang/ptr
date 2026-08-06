@@ -202,7 +202,7 @@ class MmtEnvConfig:
     reset_base_pose_named_frame: str = "pick_init"  # named frame (site map annotations) for the base
     reset_velocity_fraction: float = 0.5
     reset_acceleration_fraction: float = 0.5
-    online_rl_reset_wait_seconds: float = 5.0      # fixed wait after sending the reset command --
+    online_rl_reset_wait_seconds: float = 20.0      # fixed wait after sending the reset command --
                                                      # there is no live completion signal today (see
                                                      # reset_base_arm's docstring TODO[mmt-zebase]).
     arm_gripper_on_reset: bool = False       # at reset, RELEASE then re-energize the gripper (magnet)
@@ -311,7 +311,7 @@ class MmtOnlineRlEnv(gym.Env):
         self._reset_ee_orientation = np.zeros(self.cfg.pose_dim - 3, np.float32)
         # Gripper-tip position [x,y,z] captured at reset(); a task whose goal is defined
         # relative to the episode-start pose (e.g. a fixed reach offset) reads this via
-        # reset_ee_position (see config/reach_config.py::assemble_state).
+        # reset_ee_position (see envs/mmt_online_rl_reach_env.py::assemble_state).
         self._reset_ee_position = np.zeros(3, np.float32)
         # Chassis-frame object position from the last successful on-demand pose
         # estimate (see _estimate_object_pose()); None until one succeeds. A
@@ -354,53 +354,33 @@ class MmtOnlineRlEnv(gym.Env):
     # ======================================================================
     # gymnasium API
     # ======================================================================
+    def _gym_reset_seed(self, seed: int | None) -> None:
+        """Seed self.np_random via gymnasium's real Env.reset() -- call this as the
+        first line of a task's own reset(), INSTEAD OF super().reset(seed=seed): once
+        subclassed, super() inside a subclass's reset() resolves to THIS class's
+        reset() (NotImplementedError, below), not gym.Env's -- this sidesteps that by
+        calling gym.Env.reset directly."""
+        gym.Env.reset(self, seed=seed)
+
     def reset(self, *, seed: int | None = None, options: dict | None = None):
-        """Return (obs, info) for a new episode.
+        """Not implemented on the base class -- see the class docstring's "task
+        extension interface". Every task env (e.g. ReachEnv, PickEnv) defines its own
+        reset(), even when it ends up identical to another task's, so a new task env
+        that forgets to define one fails loudly here instead of silently inheriting
+        behavior nobody consciously chose for it.
 
-        On hardware (``not fake_env``) this homes the arm to a repeatable posture,
-        (optionally) re-arms the gripper, and settles BEFORE the first read, so a
-        force-based reward's baseline starts near zero. See :meth:`_reset_robot`.
-
-        F/T is already tared server-side (the ZZK status exposes the *tared* wrench),
-        and PickSuccessClassifier additionally subtracts this per-episode baseline —
-        so a dedicated re-tare command is not required for picking.
+        A task's reset() typically: calls self._gym_reset_seed(seed) first (NOT
+        super().reset()); resets _t/_prev_pose/_expert_control; if not fake_env, calls
+        self._reset_robot() (or overrides it -- see that method's docstring); polls
+        status via self._poll_status(); freezes reset_ee_orientation/reset_ee_position
+        and the workspace box via self._set_relative_workspace(); resets reward_fn;
+        and returns the assembled observation via self._assemble_state(structured)
+        (or a task-specific equivalent). See ReachEnv.reset() for a worked example.
         """
-        super().reset(seed=seed)
-        self._t = 0
-        self._prev_pose = None   # first step's twist is 0, then diffs against this
-        if self._expert_control:
-            logging.info("Safety latch cleared on reset — policy resumes next episode.")
-        self._expert_control = False   # clear the safety latch for the new episode
-        if not self.fake_env:
-            #TODO reset the robot based on the task specification (in {task}_config.py)
-            self._reset_robot()
-
-            #TODO maybe automate F/T sensor tare here by sending a tare command to the ZZK API.
-
-        # Poll the status FIRST (sets self._status, the raw reward input), but do NOT
-        # build the flat state yet -- reset_ee_orientation/reset_ee_position and
-        # reward_fn.reset() must update from this fresh status BEFORE state assembly,
-        # since a task's assemble_state may read them (e.g. a reach goal defined
-        # relative to the episode-start pose, see config/reach_config.py).
-        structured = self._poll_status()
-
-        if not self.fake_env:
-            # Freeze the reset-time gripper-tip pose so a task can define things
-            # relative to the episode start: orientation (a position-mode task holds it
-            # fixed while commanding only translation, see reset_ee_orientation) and
-            # position (a reach-style goal offset from the start pose, see
-            # reset_ee_position).
-            self._reset_ee_orientation = (
-                self.current_ee_pose()[3:self.cfg.pose_dim].astype(np.float32))
-            self._reset_ee_position = self.current_ee_pose()[:3].astype(np.float32)
-            if self.cfg.workspace_half_extent is not None:
-                self._set_relative_workspace()   # box = current EE xyz ± half_extent
-        if self.reward_fn is not None and self._status is not None:
-            self.reward_fn.reset(self._status)   # captures the F/T baseline post-settle
-
-        flat = self.observation_space.sample() if self.fake_env else {
-            "state": self._assemble_state(structured)}
-        return flat, {}
+        raise NotImplementedError(
+            "reset() must be implemented by a task-specific env (e.g. ReachEnv, "
+            "PickEnv) -- see this method's docstring for the primitives to compose "
+            "it from.")
 
     def _set_relative_workspace(self) -> None:
         """Center the safety workspace box on the current gripper-tip position:
@@ -419,6 +399,19 @@ class MmtOnlineRlEnv(gym.Env):
     def _reset_robot(self) -> None:
         """Hardware episode reset: home (base+arm) -> randomize base -> gripper -> settle.
 
+        TASK HOOK / override point: this default sequence fits reach (no gripper
+        cycle, no object-pose estimate) and pick (both, back-to-back, right here)
+        by combining reusable primitives -- reset_base_arm(), _randomize_base(),
+        _reset_object_pose_hook(), _set_gripper(), move_to_posture()/move_by_offset()/
+        move_mobile_base() -- with two things that vary per task: whether the object-
+        pose estimate runs at all (see _reset_object_pose_hook(), a genuine single-slot
+        toggle) and the gripper cycle below (NOT extracted into a hook: a task whose
+        gripper actions need to be interleaved with OTHER reset steps -- e.g. open ->
+        move the arm/base -> close, rather than back-to-back -- doesn't fit a fixed
+        call-site, so it should override THIS METHOD entirely instead, composing the
+        same primitives in whatever order it needs. Don't invent a more elaborate hook
+        for a sequencing shape we don't have a second concrete example of yet.
+
         1. :meth:`reset_base_arm`: drive the mobile base to
            ``cfg.reset_base_pose_named_frame`` and the arms/lift to
            ``cfg.reset_posture_name`` via mmt_zebase's ``PtrTaskOnlineRl`` task (over
@@ -430,15 +423,10 @@ class MmtOnlineRlEnv(gym.Env):
            actually randomizes the end effector's start position/orientation in the
            world -- this is how episode-to-episode EE start diversity is achieved
            without randomizing the arm posture itself.
-        3. If ``cfg.estimate_object_pose_on_reset``, :meth:`_estimate_object_pose`:
+        3. :meth:`_reset_object_pose_hook`: if ``cfg.estimate_object_pose_on_reset``,
            trigger one on-demand metal-parts pose estimate and cache the result in
-           ``self.object_position`` (chassis frame). Run AFTER step 2, not before --
-           the object's position in the WORLD is fixed, but expressed in the chassis
-           frame it changes with the base, so estimating before randomization would
-           be stale by the time the episode starts. Deliberately not part of
-           PtrTaskOnlineRl itself -- a direct request/response with the pose
-           estimator module, independent of the reset task (a task reads
-           ``env.object_position``, e.g. ``config/pick_config.py::assemble_state``).
+           ``self.object_position`` (chassis frame) -- see that method's docstring for
+           why this runs AFTER step 2, not before.
         4. If ``cfg.arm_gripper_on_reset``, RELEASE the gripper (drop any held/failed
            object) then re-energize it (magnet ON) so the next contact grasp sticks.
            Cartesian homing does not touch the gripper, so the release is explicit.
@@ -458,8 +446,7 @@ class MmtOnlineRlEnv(gym.Env):
         cfg = self.cfg
         self.reset_base_arm()
         self._randomize_base()
-        if cfg.estimate_object_pose_on_reset:
-            self._estimate_object_pose()
+        self._reset_object_pose_hook()
         if cfg.arm_gripper_on_reset:
             self._set_gripper(cfg.gripper_release_position)   # drop any held object
             print(f"Gripper released for {cfg.gripper_release_seconds:.1f}s to drop any held object...")
@@ -467,6 +454,18 @@ class MmtOnlineRlEnv(gym.Env):
             self._set_gripper(cfg.gripper_engage_position)    # re-arm for the next grasp
             print(f"Gripper re-armed (magnet ON) for the next grasp.")
         time.sleep(max(0.0, cfg.reset_settle_seconds))
+
+    def _reset_object_pose_hook(self) -> None:
+        """TASK HOOK: called from _reset_robot(), right after base randomization.
+        Default: trigger the on-demand object-pose estimate iff
+        ``cfg.estimate_object_pose_on_reset`` (see :meth:`_estimate_object_pose`) --
+        run here (not before _randomize_base()) because the object's position in the
+        WORLD is fixed, but expressed in the chassis frame it changes with the base,
+        so estimating before randomization would be stale by the time the episode
+        starts. Override only if a task needs a genuinely different object-pose
+        trigger; the on/off toggle alone is exactly what ``cfg`` already expresses."""
+        if self.cfg.estimate_object_pose_on_reset:
+            self._estimate_object_pose()
 
     def reset_base_arm(self) -> None:
         """Reset the robot to a fixed, known base pose + arm posture via mmt_zebase's
@@ -508,6 +507,9 @@ class MmtOnlineRlEnv(gym.Env):
               "terminal for \"Online RL reset task started\"/\"Reset: ... check "
               "passed/failed\").")
         time.sleep(max(0.0, cfg.online_rl_reset_wait_seconds))
+        self._poll_status()
+        print(f"Post base+arm reset: {self.arm} gripper-tip TCP position (chassis frame) = "
+              f"{self.current_ee_pose()[:3].tolist()} m")
 
     def _randomize_base(self) -> None:
         """Jitter the mobile base by a random SE(2) delta (uniform in
@@ -726,77 +728,25 @@ class MmtOnlineRlEnv(gym.Env):
         logging.warning("Homing motion did not report idle within %.1fs", timeout)
 
     def step(self, action: np.ndarray):
-        """Apply one normalized action; return (obs, reward, terminated, truncated, info)."""
-        step_start = time.time()
-        action = np.asarray(action, dtype=np.float32)
+        """Not implemented on the base class -- see the class docstring's "task
+        extension interface" and reset()'s docstring for why. A task's step()
+        typically: denormalizes the action to a twist, augments it via
+        self._augment_twist(), builds the command via self._twist_to_command(),
+        sends it via self._send_action() (unless fake_env), sleeps to the control
+        rate via self._sleep_to_control_rate(), reads the next observation via
+        self._read_observation(), computes reward/termination via self.reward()/
+        self._compute_terminated(), and surfaces a server-side intervention as
+        info["intervene_action"] when self._status["policy_interrupted"]. See
+        ReachEnv.step() for a worked example.
 
-        # Task action_fn -> normalized action mapped to a physical TWIST (controlled
-        # dims), then augmented to a full 6-DoF twist (zero angular velocity for a
-        # translation-only policy, so the tool does not spin). The env owns the
-        # mode-dependent command build (velocity -> twist; position -> integrated pose)
-        # and the compliance F/T padding (see _send_command).
-        if self._action_fn is None:
-            raise RuntimeError(
-                "No action_fn provided. Pass the task's denormalize_action via "
-                "MmtOnlineRlEnv(action_fn=...) (see config/<task>_config.py).")
-        twist = self._augment_twist(self._action_fn(self, action))
-        # print(f"action {action} -> twist {twist} (m/s, rad/s) after _augment_twist")
-
-        # # Safety latch (hil-serl soft-clips the workspace; we do a HARD expert takeover).
-        # # On an unsafe state the policy is STOPPED for the rest of the episode and the
-        # # expert takes over via server-side teleop. While latched, the policy action is
-        # # ignored and the arm HOLDS (zero twist -> velocity mode holds in place; position
-        # # mode re-commands the current pose) so only the expert drives. The latch clears
-        # # on reset() (or an explicit mid-episode resume; see _maybe_resume).
-        # if not self._expert_control:
-        #     if not self._is_safe(twist, self._status):
-        #         self._enter_expert_control()
-        # elif self.cfg.resume_signal_path:
-        #     self._maybe_resume_from_expert()
-        # if self._expert_control:
-        #     twist = np.zeros(6, np.float32)   # stop the policy; the expert teleops instead
-
-        command = self._twist_to_command(twist)
-        if not self.fake_env:
-            self._send_action(command, self._obs_timestamp, self.tcp)
-        self._sleep_to_control_rate(step_start)
-
-        # 3. Read the resulting observation (updates self._status).
-        flat = self._read_observation()
-
-        # 4. Reward + termination (raw receive_status() dict as input).
-        reward = self.reward(self._status, command)
-        terminated = self._compute_terminated(self._status)
-        self._t += 1
-        truncated = self._t >= self.cfg.max_traj_length
-
-        info: dict = {}
-        # # Safety-latch state: tells the actor the policy is stopped (expert owns the
-        # # episode). A pure hold (latched, no expert action) is NOT a policy transition,
-        # # so the actor skips storing it; the expert's teleop is stored via intervene_action.
-        # if self._expert_control:
-        #     info["expert_control"] = True
-        #     if self._safety_reason is not None:
-        #         info["safety_reason"] = self._safety_reason
-        # Server-side intervention: teleop is arbitrated by the ZZK server. When the
-        # status flags policy_interrupted, recover the human's action from the status's
-        # executed_parts_reference_motions teleop-sourced samples (via the task's
-        # intervene_fn, normalized to the policy's [-1,1]) and surface it as
-        # info["intervene_action"], so the actor overrides the stored action and routes
-        # this transition to the demo buffer.
-        
-        print(f"step {self._t}: policy_interrupted={self._status.get('policy_interrupted')}",
-              f"intervene_fn={self._intervene_fn is not None}",
-              f"active_command_source={self._status.get('active_command_source')}")
-        
-        if (self._intervene_fn is not None and self._status is not None
-                and self._status.get("policy_interrupted")):
-            a = self._intervene_fn(self, self._status)
-            if a is not None:
-                info["intervene_action"] = np.asarray(a, dtype=np.float32)
-        # TODO[rl-agent]: if learned gripper, set info["grasp_penalty"] here and
-        #   use the hybrid SAC agent (include_grasp_penalty=True) in training.
-        return flat, reward, terminated, truncated, info
+        TODO[rl-agent]: a learned-gripper task's step() should also set
+        info["grasp_penalty"] and use the hybrid SAC agent
+        (include_grasp_penalty=True) in training.
+        """
+        raise NotImplementedError(
+            "step() must be implemented by a task-specific env (e.g. ReachEnv, "
+            "PickEnv) -- see this method's docstring for the primitives to compose "
+            "it from.")
 
     def close(self):
         """Send a stop command and release the ZZK client.
@@ -833,7 +783,7 @@ class MmtOnlineRlEnv(gym.Env):
         anchors (``_reset_ee_orientation``/``_reset_ee_position``, ``reward_fn.reset()``)
         from the fresh status BEFORE assembling the state that may reference them (e.g.
         a reach task's goal-relative-to-reset-pose state, see
-        ``config/reach_config.py::assemble_state``) -- otherwise the very first
+        ``envs/mmt_online_rl_reach_env.py::assemble_state``) -- otherwise the very first
         observation of each episode would assemble against the PREVIOUS episode's
         anchors.
         """
@@ -1193,7 +1143,7 @@ class MmtOnlineRlEnv(gym.Env):
     @property
     def reset_ee_position(self) -> np.ndarray:
         """Gripper-tip position ``[x,y,z]`` captured at the last reset(). A task whose
-        goal is defined relative to the episode-start pose (e.g. reach_config's fixed
+        goal is defined relative to the episode-start pose (e.g. ReachEnv's fixed
         offset from wherever the arm happens to be at reset) reads this instead of a
         fixed absolute chassis-frame point."""
         return self._reset_ee_position

@@ -5,7 +5,8 @@ of this module — no registry). Exposes the task contract:
 ``env_config``, ``make_reward()``, ``hyperparams``, ``demo_paths``.
 
 State (per MmtEnvConfig): relative EE position only (pose − object), no
-twist/gripper/F-T — same shape as ``reach_config``. Fixed (contact/magnetic)
+twist/gripper/F-T — same shape as ``ReachEnv`` (envs/mmt_online_rl_reach_env.py).
+Fixed (contact/magnetic)
 gripper -> arm-only 6-DoF action space collapsed to 3D translation, plain SAC.
 F/T is not part of the policy state; it is read only by ``make_reward()`` for
 grasp-success gating — see ``assemble_state()``.

@@ -22,7 +22,6 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from src.ptr.config.robot_config import resolve_robot_params
-from src.ptr.envs.mmt_online_rl_env import MmtOnlineRlEnv
 
 # ZzkApiStatus v5 active_command_source / executed_parts_reference_motions[i]["source"].
 SOURCE_NAMES = {0: "unknown", 1: "policy", 2: "teleop"}
@@ -69,35 +68,41 @@ def output_path(filename: str) -> Path:
 
 # --- task / env construction ---------------------------------------------------
 def load_task(name):
-    """Dynamic import of ``src/ptr/config/<name>_config.py`` + contract check."""
-    task = importlib.import_module(f"src.ptr.config.{name}_config")
-    for attr in ("env_config", "make_reward", "assemble_state", "denormalize_action"):
-        if not hasattr(task, attr):
-            raise AttributeError(f"config/{name}_config.py must define `{attr}`")
-    return task
+    """Dynamic import of ``src/ptr/envs/mmt_online_rl_<name>_env.py``'s ``<Name>Env``
+    class (e.g. "reach" -> ``ReachEnv``). Each task env is self-contained (env
+    config + reward + state/action assembly all built internally by its
+    ``__init__``) -- see ``MmtOnlineRlEnv``'s class docstring ("task extension
+    interface")."""
+    module = importlib.import_module(f"src.ptr.envs.mmt_online_rl_{name}_env")
+    cls_name = f"{name.capitalize()}Env"
+    if not hasattr(module, cls_name):
+        raise AttributeError(f"envs/mmt_online_rl_{name}_env.py must define `{cls_name}`")
+    return getattr(module, cls_name)
 
 
 def build_env(task, args, *, with_reward):
-    """Connect ``MmtOnlineRlEnv`` to the (loopback or real) robot over ZZK.
+    """Connect a task's env class (e.g. ``ReachEnv``, from :func:`load_task`) to the
+    (loopback or real) robot over ZZK.
 
-    ``with_reward`` builds the task reward so the live reward signal / termination
-    can be exercised; pass ``False`` for scripts that only send raw commands.
+    ``with_reward`` must be True -- kept only for call-site compatibility; every
+    task env now always builds its own reward internally, so there is no "no
+    reward" mode to opt out of anymore.
     """
+    if not with_reward:
+        raise ValueError("build_env(with_reward=False) is no longer supported -- "
+                         "every task env now always builds its own reward.")
     p = resolve_robot_params(args)
-    task.env_config.arm = p["arm"]   # robots.yaml/CLI arm wins over the task default
-    info(f"robot='{p['robot']}'  {p['robot_hostname']}:{p['robot_port']}  arm={task.env_config.arm}")
+    info(f"robot='{p['robot']}'  {p['robot_hostname']}:{p['robot_port']}  arm={p['arm']}")
     info(f"zzk_api_client_path={p['zzk_api_client_path']}")
+    kwargs = dict(
+        arm=p["arm"], fake_env=False,
+        zzk_api_client_path=p["zzk_api_client_path"],
+        robot_hostname=p["robot_hostname"], robot_port=p["robot_port"],
+        enable_compliance=getattr(args, "enable_compliance", True))
     if getattr(args, "resume_signal", None):   # let the operator clear the safety latch
-        task.env_config.resume_signal_path = args.resume_signal
+        kwargs["resume_signal_path"] = args.resume_signal
     try:
-        env = MmtOnlineRlEnv(
-            task.env_config, fake_env=False,
-            reward_fn=task.make_reward() if with_reward else None,
-            state_fn=task.assemble_state, action_fn=task.denormalize_action,
-            intervene_fn=getattr(task, "normalize_action", None),
-            zzk_api_client_path=p["zzk_api_client_path"],
-            robot_hostname=p["robot_hostname"], robot_port=p["robot_port"],
-            enable_compliance=getattr(args, "enable_compliance", True))
+        env = task(**kwargs)
     except Exception as e:
         fail(f"could not connect to the robot/loopback ({e}). Is the loopback running and "
              f"`zzk_api_server` started (Processes panel)? See the module docstring.")
@@ -112,7 +117,7 @@ def print_env_setup(env, task):
     sanity-check before a (possibly long) training/eval run: is the workspace box big
     enough to contain the goal, what speed limit is the policy working under, and where
     the goal actually landed this episode (it moves with the reset pose, see
-    config/reach_config.py -- not a fixed chassis-frame point)."""
+    envs/mmt_online_rl_reach_env.py -- not a fixed chassis-frame point)."""
     info("=== environment setup ===")
     half_extent = env.cfg.workspace_half_extent
     if half_extent is not None:
