@@ -96,7 +96,7 @@ def parse_args():
 
 def main():
     args = parse_args()
-    cfg = resolve_robot_params(args)  # CLI > env > configs/mmt/robots.yaml > default
+    cfg = resolve_robot_params(args)  # CLI > env > src/ptr/config/robots.yaml > default
     if cfg["robot"] == "loopback":
         raise SystemExit(
             "test_success_reward.py is real-robot only: the loopback sim is kinematic "

@@ -1,7 +1,8 @@
 """Per-robot ZZK connection config with layered overrides.
 
-Robot profiles live in ``configs/mmt/robots.yaml``. A caller selects a robot by
-name and may override any field; resolution precedence is:
+Robot profiles live in ``src/ptr/config/robots.yaml`` (same folder as this
+module). A caller selects a robot by name and may override any field;
+resolution precedence is:
 
     CLI flag  >  env var  >  config profile  >  built-in default
 
@@ -21,8 +22,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_CONFIG = _REPO_ROOT / "configs" / "mmt" / "robots.yaml"
+DEFAULT_CONFIG = Path(__file__).resolve().parent / "robots.yaml"
 
 # Built-in fallbacks, used only when a field is set nowhere else.
 _DEFAULTS = {
@@ -80,10 +80,10 @@ def add_robot_args(parser) -> None:
     (a set flag wins over the config profile).
     """
     parser.add_argument("--robot", default=None,
-                        help="Robot profile name in configs/mmt/robots.yaml "
+                        help="Robot profile name in src/ptr/config/robots.yaml "
                              "(default: file's default_robot).")
     parser.add_argument("--config", default=None,
-                        help="Path to a robots YAML (default: configs/mmt/robots.yaml).")
+                        help="Path to a robots YAML (default: src/ptr/config/robots.yaml).")
     parser.add_argument("--zzk_api_client_path", default=None,
                         help="Override: dir with zzk_api_client.py + .so.")
     parser.add_argument("--robot_hostname", default=None, help="Override robot host/IP.")
@@ -120,7 +120,7 @@ def resolve_robot_params(args=None, config_path: str | Path | None = None) -> di
         resolved["robot_port"] = int(resolved["robot_port"])
     if not resolved["zzk_api_client_path"]:
         raise ValueError(
-            "zzk_api_client_path is unset. Set it in configs/mmt/robots.yaml for "
+            "zzk_api_client_path is unset. Set it in src/ptr/config/robots.yaml for "
             f"robot '{robot}', or pass --zzk_api_client_path / ZZK_API_CLIENT_PATH."
         )
     return resolved
