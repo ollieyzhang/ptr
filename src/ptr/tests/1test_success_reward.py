@@ -78,7 +78,7 @@ def parse_args():
                    help="Wrench frame (gravity-aligned recommended).")
     p.add_argument("--force-threshold", type=float, default=1.0,
                    help="|fz| (N) at logistic midpoint = payload weight for p=0.5.")
-    p.add_argument("--force-scale", type=float, default=1.0)
+    p.add_argument("--force-scale", type=float, default=0.33)
     p.add_argument("--gripper-closed-below", type=float, default=0.2,
                    help="magnetic: closed when gripper_position <= this (rad).")
     p.add_argument("--gripper-closed-lo", type=float, default=0.01,
