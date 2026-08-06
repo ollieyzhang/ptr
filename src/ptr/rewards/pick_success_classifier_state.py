@@ -78,7 +78,7 @@ class PickSuccessClassifier(SuccessReward):
         self,
         arm: str = "right",
         frame: str = "gripper_tip_in_chassis",
-        force_threshold: float = 3.0,
+        force_threshold: float = 2.0,
         force_scale: float = 1.0,
         gripper_detector: GripperCloseDetector | None = None,
         subtract_baseline: bool = True,

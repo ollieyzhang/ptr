@@ -44,11 +44,20 @@ OBJECT_POSITION = np.array([0.0, 0.0, 0.0], dtype=np.float32)
 # start within this range of the object, and the state is clipped to it by the env.
 # Matches ReachEnv's STATE_RANGE (mmt_online_rl_reach_env.py) for consistency
 # between the two tasks.
-STATE_RANGE = 0.2
+STATE_RANGE = 0.3
 
 # Maximal end-effector speed (m/s, per axis) the normalized [-1,1] action maps to.
 # Use the SpaceMouse teleop arm limit so the policy's authority matches teleop/demos.
 MAX_SPEED = TELEOP_MAX_TRANSLATION_VELOCITY   # 0.125 * 0.5 = 0.0625 m/s
+
+# Per-axis contact force/torque safety limit (N / N*m) -- PLACEHOLDER values, not yet
+# derived from the ATI transducer's actual rated range; refine before hardware use.
+# Componentwise (|Fx|,|Fy|,|Fz| and |Tx|,|Ty|,|Tz| each independently), NOT a combined
+# norm: trips on a large reading on a single axis even if the others are small. See
+# PickEnv._exceeds_force_torque_limits(). Tried here first (task-specific); promote
+# into MmtEnvConfig/_is_safe() once validated against the real robot.
+MAX_FORCE_N = 30.0
+MAX_TORQUE_NM = 15.0
 
 
 def denormalize_action(env, action) -> np.ndarray:
@@ -193,13 +202,19 @@ class PickEnv(MmtOnlineRlEnv):
             config, fake_env=fake_env,
             # Grasp-success reward: vertical F/T (payload weight) gated on
             # gripper-closed. Episode success (termination) requires a SUSTAINED
-            # grasp: P(success) >= 0.8 for the last 5 steps (= 1s at 5 Hz) -- a
+            # grasp: P(success) >= 0.6 for the last 5 steps (= 1s at 5 Hz) -- a
             # momentary force spike does not count.
             reward_fn=PickSuccessClassifier(
                 arm=arm,
                 frame="gripper_tip_in_chassis",   # gravity-aligned; matches env ft_frame
                 gripper_detector=GripperPositionDetector.magnetic(closed_below=0.2),
-                success_prob_threshold=0.8,
+                # Matches 1test_success_reward.py's --force-threshold/--force-scale
+                # defaults, so a real-robot reading with that script lines up with what
+                # PickEnv will actually use in training -- see success_probability's
+                # sigmoid((load - force_threshold) / force_scale).
+                force_threshold=1.0,
+                force_scale=0.33,
+                success_prob_threshold=0.6,
                 success_window=5,
             ),
             state_fn=assemble_state, action_fn=denormalize_action, intervene_fn=normalize_action,
@@ -288,6 +303,41 @@ class PickEnv(MmtOnlineRlEnv):
         pos = self.current_ee_pose()[:3] + v * self.control_period
         return bool(np.all(np.abs(pos - self._reset_ee_position) <= STATE_RANGE))
 
+    def _exceeds_force_torque_limits(self, status: dict) -> bool:
+        """True iff any per-axis |force|/|torque| component exceeds MAX_FORCE_N /
+        MAX_TORQUE_NM: the MAX absolute value over the 200 Hz wrench_buffer samples
+        since the last read (catches a brief spike a single end-of-step sample would
+        miss), falling back to the single latest sample when no buffer is exposed for
+        this arm. Sets self._safety_reason (shared with _is_safe()) on trip.
+
+        Raw SENSOR frame throughout (the buffer is only ever exposed in that frame --
+        see ft_feature's docstring), deliberately using the "wrench" key (not
+        "wrench_at_gripper_tip_in_chassis") for the single-sample fallback too, so both
+        paths check the same physical axes. Unlike a combined ||F||/||T|| norm, a
+        per-axis check is NOT frame-invariant -- mixing frames between the two paths
+        would silently change what each axis limit means.
+        """
+        buf = status.get(f"{self.arm}_arm_wrench_buffer")
+        if buf is not None:
+            b = np.asarray(buf, np.float32).reshape(-1, 6)
+            if b.shape[0] == 0:
+                return False
+            extremes = np.abs(b).max(axis=0)
+        else:
+            arr = status.get("wrench")   # raw sensor-frame single sample, (2,6)
+            if arr is None:
+                return False
+            w = np.asarray(arr, np.float32).reshape(-1, 6)
+            row = w[0 if self.arm == "left" else 1] if w.shape[0] == 2 else w[-1]
+            extremes = np.abs(row)
+
+        if np.any(extremes[:3] > MAX_FORCE_N) or np.any(extremes[3:] > MAX_TORQUE_NM):
+            self._safety_reason = (
+                f"force/torque: [Fx,Fy,Fz,Tx,Ty,Tz]={np.round(extremes, 2).tolist()} "
+                f"exceeds {MAX_FORCE_N}N / {MAX_TORQUE_NM}N*m per-axis limit")
+            return True
+        return False
+
     def step(self, action: np.ndarray):
         """Apply one normalized action; return (obs, reward, terminated, truncated, info)."""
         step_start = time.time()
@@ -295,15 +345,18 @@ class PickEnv(MmtOnlineRlEnv):
 
         twist = self._augment_twist(self._action_fn(self, action))
 
-        # Safety latch (harder check): workspace (cfg.workspace_lo/hi, 0.3 m box) or a
-        # force spike (cfg.max_force_n, MAX over the wrench_buffer since the last read
-        # -- see MmtOnlineRlEnv._current_force_magnitude) STOPS the policy for the rest
-        # of the episode; only the expert can move the arm from here. Distinct from
-        # _within_state_range() below: this does not clear until reset() (or an
-        # explicit cfg.resume_signal_path touch).
+        # Safety latch (harder check): workspace (cfg.workspace_lo/hi, 0.3 m box, via
+        # MmtOnlineRlEnv._is_safe()) or a per-axis force/torque spike (MAX_FORCE_N /
+        # MAX_TORQUE_NM, MAX over the wrench_buffer since the last read -- see
+        # _exceeds_force_torque_limits(), tried here in PickEnv first) STOPS the
+        # policy for the rest of the episode; only the expert can move the arm from
+        # here. Distinct from _within_state_range() below: this does not clear until
+        # reset() (or an explicit cfg.resume_signal_path touch).
         if not self.fake_env:
             if not self._expert_control:
-                if not self._is_safe(twist, self._status):
+                if not self._is_safe(twist, self._status) or (
+                        self._status is not None
+                        and self._exceeds_force_torque_limits(self._status)):
                     self._enter_expert_control()
             elif self.cfg.resume_signal_path:
                 self._maybe_resume_from_expert()
