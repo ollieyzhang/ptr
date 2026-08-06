@@ -54,7 +54,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from src.ptr.config.robot_config import add_robot_args, resolve_robot_params
 from src.ptr.rewards.gripper import GripperPositionDetector
-from src.ptr.rewards.pick_success_classifier_state import PickSuccessClassifier
+from src.ptr.rewards.pick.pick_success_classifier_state import PickSuccessClassifier
 from src.ptr.envs.mmt_online_rl_env import MmtEnvConfig, MmtOnlineRlEnv
 from src.ptr.tests._common import SOURCE_NAMES, output_path
 

@@ -29,7 +29,7 @@ import numpy as np
 
 from src.ptr.config.robot_config import TELEOP_MAX_TRANSLATION_VELOCITY
 from src.ptr.envs.mmt_online_rl_env import MmtEnvConfig, MmtOnlineRlEnv
-from src.ptr.rewards.goal_region_reward import GoalRegionReward
+from src.ptr.rewards.reach.goal_region_reward import GoalRegionReward
 
 # active_command_source / executed_parts_reference_motions[i]["source"] enum, per
 # zzk_api_client.py::_extract_executed_parts_reference_motions (0=unknown, 1=policy).
