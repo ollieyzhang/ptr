@@ -13,7 +13,7 @@ together end to end. (The two-process agentlace path is the separate
 ``mmt_online_rl.py --learner/--actor`` launch — same ``--robot`` connection.)
 
 Default task is ``reach`` (``envs/mmt_online_rl_reach_env.py``, ``GoalRegionReward``): unlike
-``pick_config``'s force/gripper reward (reads ~0 in the kinematic loopback sim — no
+``PickEnv``'s force/gripper reward (reads ~0 in the kinematic loopback sim — no
 contact physics), goal-region distance is exactly as meaningful in loopback as on real
 hardware, so this is what actually proves RLPD learns through the full real-env stack.
 Pass ``--task pick`` to run the real pick task instead (meaningful reward requires a
