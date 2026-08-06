@@ -76,7 +76,7 @@ Open TODOs (see inline for details):
      status["policy_interrupted"], recovering the human action via the task's
      ``normalize_action(env, status)`` (inverse of denormalize_action), which reads
      the teleop-sourced samples in status["executed_parts_reference_motions"]
-     (see pick_config.normalize_action).
+     (see envs/mmt_online_rl_pick_env.py::normalize_action).
   8. TODO[rl-agent] Learned gripper: if the action includes a gripper dim, emit
      ``info["grasp_penalty"]`` and switch the training factory to the hybrid agent.
   9. TODO[gym-env] obs_horizon > 1 stacking (today horizon is 1; hil-serl's
@@ -228,7 +228,7 @@ class MmtEnvConfig:
     estimate_object_pose_on_reset: bool = False  # trigger one estimate after
                                                   # _randomize_base(); only tasks
                                                   # that use env.object_position
-                                                  # (e.g. pick_config) need this.
+                                                  # (e.g. PickEnv) need this.
     object_pose_estimate_poll_attempts: int = 20  # bounded retries waiting for
                                                    # object_pose_estimate_count
                                                    # to advance.
@@ -316,7 +316,7 @@ class MmtOnlineRlEnv(gym.Env):
         # Chassis-frame object position from the last successful on-demand pose
         # estimate (see _estimate_object_pose()); None until one succeeds. A
         # task reads this (falling back to its own default) in assemble_state,
-        # e.g. config/pick_config.py.
+        # e.g. envs/mmt_online_rl_pick_env.py.
         self.object_position: np.ndarray | None = None
 
         # Spaces (buildable without a robot).
@@ -530,7 +530,7 @@ class MmtOnlineRlEnv(gym.Env):
         """Trigger one on-demand metal-parts absolute pose estimate
         (``zzk_client.send_object_pose_estimate_command``) and, on success,
         cache the chassis-frame position into ``self.object_position`` for a
-        task's ``assemble_state`` to read (see ``config/pick_config.py``).
+        task's ``assemble_state`` to read (see ``envs/mmt_online_rl_pick_env.py``).
 
         Unlike :meth:`reset_base_arm`, this has a real completion signal:
         ``status["object_pose_estimate_count"]`` increments on every response
@@ -539,7 +539,7 @@ class MmtOnlineRlEnv(gym.Env):
         Bounded by ``cfg.object_pose_estimate_poll_attempts`` -- a perception
         miss is not fatal to the episode, it just leaves ``object_position``
         at whatever it was before (a task should have its own fallback for
-        the very first call, see ``pick_config.OBJECT_POSITION``).
+        the very first call, see ``mmt_online_rl_pick_env.OBJECT_POSITION``).
 
         Chassis frame is safe to cache as-is (no reprojection needed) only
         because this is always re-triggered fresh after any base motion --
@@ -1266,8 +1266,21 @@ class MmtOnlineRlEnv(gym.Env):
         return True
 
     def _current_force_magnitude(self, status: dict) -> float | None:
-        """Grasp-arm force magnitude ``||[fx,fy,fz]||`` (N) from the tared wrench, or None.
-        Magnitude is rotation-invariant, so any exposed frame works."""
+        """Grasp-arm force magnitude (N) for _is_safe()'s force check: the MAX of
+        ``||[fx,fy,fz]||`` over the 200 Hz wrench_buffer samples since the last read
+        (catches a brief force spike a single end-of-step sample would miss), or None
+        if unavailable. Falls back to the single latest tared-wrench sample when no
+        buffer is exposed for this arm.
+
+        Magnitude is rotation-invariant, so any exposed frame works -- including the
+        buffer, which is raw SENSOR frame (see ft_feature's docstring), unlike the
+        gravity-aligned single-sample fallback below."""
+        buf = status.get(f"{self.arm}_arm_wrench_buffer")
+        if buf is not None:
+            b = np.asarray(buf, np.float32).reshape(-1, 6)
+            if b.shape[0] > 0:
+                return float(np.linalg.norm(b[:, :3], axis=1).max())
+
         arr = None
         for key in ("wrench_at_gripper_tip_in_chassis", "wrench_at_gripper_tip", "wrench"):
             if status.get(key) is not None:
