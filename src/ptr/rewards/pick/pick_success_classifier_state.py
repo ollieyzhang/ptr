@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 
 # Make ``src.ptr...`` importable when this file is run/loaded outside the trainer.
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
