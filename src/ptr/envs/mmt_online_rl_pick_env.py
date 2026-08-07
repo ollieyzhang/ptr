@@ -24,9 +24,9 @@ import time
 
 import numpy as np
 
+from src.ptr.config import pick_config
 from src.ptr.config.robot_config import TELEOP_MAX_TRANSLATION_VELOCITY
 from src.ptr.envs.mmt_online_rl_env import MmtEnvConfig, MmtOnlineRlEnv
-from src.ptr.rewards.gripper import GripperPositionDetector
 from src.ptr.rewards.pick.pick_success_classifier_state import PickSuccessClassifier
 
 # active_command_source / executed_parts_reference_motions[i]["source"] enum, per
@@ -202,20 +202,19 @@ class PickEnv(MmtOnlineRlEnv):
             config, fake_env=fake_env,
             # Grasp-success reward: vertical F/T (payload weight) gated on
             # gripper-closed. Episode success (termination) requires a SUSTAINED
-            # grasp: P(success) >= 0.6 for the last 5 steps (= 1s at 5 Hz) -- a
-            # momentary force spike does not count.
+            # grasp (see pick_config.PickRewardConfig.success_prob_threshold/
+            # success_window) -- a momentary force spike does not count. All
+            # tuning lives in src/ptr/config/pick_config.py -- the SAME dataclass
+            # tests/1test_success_reward.py builds its reward from, so a
+            # real-robot reading there lines up with what PickEnv actually uses.
             reward_fn=PickSuccessClassifier(
                 arm=arm,
-                frame="gripper_tip_in_chassis",   # gravity-aligned; matches env ft_frame
-                gripper_detector=GripperPositionDetector.magnetic(closed_below=0.2),
-                # Matches 1test_success_reward.py's --force-threshold/--force-scale
-                # defaults, so a real-robot reading with that script lines up with what
-                # PickEnv will actually use in training -- see success_probability's
-                # sigmoid((load - force_threshold) / force_scale).
-                force_threshold=1.0,
-                force_scale=0.33,
-                success_prob_threshold=0.6,
-                success_window=5,
+                frame=pick_config.DEFAULT.frame,
+                gripper_detector=pick_config.build_gripper_detector(pick_config.DEFAULT),
+                force_threshold=pick_config.DEFAULT.force_threshold,
+                force_scale=pick_config.DEFAULT.force_scale,
+                success_prob_threshold=pick_config.DEFAULT.success_prob_threshold,
+                success_window=pick_config.DEFAULT.success_window,
             ),
             state_fn=assemble_state, action_fn=denormalize_action, intervene_fn=normalize_action,
             zzk_api_client_path=zzk_api_client_path,
