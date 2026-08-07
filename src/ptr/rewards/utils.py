@@ -1,5 +1,13 @@
+import sys
 from pathlib import Path
-from path_config import PROJECT_ROOT, DATA_DIR, absjoin
+
+# Make ``src.ptr...`` importable when this file is run/loaded outside the trainer
+# (mirrors the _REPO_ROOT bootstrap in envs/*_env.py and rewards/*/*.py).
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from src.ptr.rewards.path_config import PROJECT_ROOT, DATA_DIR, absjoin
 
 import numpy as np
 
@@ -38,6 +46,99 @@ def wrench_tool_to_chassis(wrench: np.ndarray, chassis_T_tool: np.ndarray) -> np
     out[:, :3] = w[:, :3] @ rot.T   # rotate force  (v_chassis = R @ v_tool)
     out[:, 3:] = w[:, 3:] @ rot.T   # rotate torque
     return out[0] if single else out
+
+
+def wrench_sensor_to_gripper_tip(wrench: np.ndarray,
+                                 gripper_tip_T_sensor: np.ndarray) -> np.ndarray:
+    """Transform a wrench from the F/T SENSOR frame into the GRIPPER TIP (TCP)
+    frame, given the sensor's pose expressed in the gripper-tip frame.
+
+    Unlike ``wrench_tool_to_chassis`` (same physical point, orientation-only),
+    the sensor and gripper tip are DIFFERENT points (the sensor sits between
+    the gripper and the last arm link), so this includes the moment-arm cross
+    term for torque -- matches
+    ``insertion_detection_behavior_npz_ripper.cc::SaveWrenchBuffer``'s
+    ``wrench_at_tcp`` exactly: ``F_tip = R @ F_sensor``,
+    ``T_tip = R @ T_sensor + t x F_tip``, where ``(R, t) = gripper_tip_T_sensor``.
+
+    Since the sensor mount is rigid (fixed relative pose, independent of arm
+    pose), the SAME ``gripper_tip_T_sensor`` from a single status tick applies
+    to every sample in that tick's higher-rate wrench buffer -- so this is
+    exactly how to turn ``{arm}_arm_wrench_buffer`` (sensor frame, 200 Hz) into
+    a genuine gripper-tip-frame window, matching the training data's
+    ``wrench_at_TCP`` (see docs/reward_classifier_state_based.md).
+
+    Args:
+        wrench: (6,) or (N, 6) ``[fx, fy, fz, tx, ty, tz]`` in the sensor frame
+            (e.g. a single ``"wrench"`` sample or the full
+            ``"{arm}_arm_wrench_buffer"``).
+        gripper_tip_T_sensor: (6,) ``[x, y, z, rx, ry, rz]`` pose of the F/T
+            sensor frame expressed in the gripper-tip frame (see ZzkApiClient's
+            ``gripper_tip_T_{arm}_arm_force_sensor``) -- fixed/rigid, so the
+            same value applies across an entire wrench-buffer window.
+
+    Returns:
+        Wrench in the gripper-tip frame, same shape as ``wrench``.
+    """
+    from scipy.spatial.transform import Rotation
+
+    w = np.asarray(wrench, dtype=np.float32)
+    single = w.ndim == 1
+    w = w.reshape(1, 6) if single else w
+
+    pose = np.asarray(gripper_tip_T_sensor, np.float32)
+    rot = Rotation.from_euler("xyz", pose[3:6]).as_matrix()
+    t = pose[:3]
+
+    out = np.empty_like(w)
+    out[:, :3] = w[:, :3] @ rot.T                            # F_tip = R @ F_sensor
+    out[:, 3:] = w[:, 3:] @ rot.T + np.cross(t, out[:, :3])  # T_tip = R@T_sensor + t x F_tip
+    return out[0] if single else out
+
+
+def finite_diff_twist(past_pose6: np.ndarray, current_pose6: np.ndarray,
+                      dt: float) -> np.ndarray:
+    """Proper SO(3) finite-difference twist between two poses of the SAME
+    frame, expressed in the PAST pose's own frame axes (e.g. gripper-tip/TCP
+    frame, if both poses are ``chassis_T_<arm>_gripper_tip`` samples).
+
+    Matches ``insertion_detection_behavior_npz_ripper.cc``'s
+    ``ComputeFiniteDifference`` exactly (angle-axis of the relative rotation),
+    NOT a naive per-component diff of ``[x, y, z, roll, pitch, yaw]`` -- that
+    approximation is only valid for small per-step rotations and is what
+    ``MmtOnlineRlEnv._finite_diff_twist`` used before this helper existed (see
+    its own TODO).
+
+    Args:
+        past_pose6: (6,) ``[x, y, z, roll, pitch, yaw]`` pose at ``t - dt``.
+        current_pose6: (6,) ``[x, y, z, roll, pitch, yaw]`` pose at ``t``, same
+            frame as ``past_pose6``.
+        dt: time between the two samples (s). ``insertion_detection`` used a
+            2-output-step lookback (0.4 s at 5 Hz), not a single-step diff --
+            match that spacing if twist magnitudes need to line up with a
+            model trained on that data.
+
+    Returns:
+        (6,) twist ``[vx, vy, vz, wx, wy, wz]`` in the PAST pose's own frame
+        axes. Rotate by the past pose's rotation matrix to re-express in the
+        parent (e.g. chassis) frame instead, if ever needed.
+    """
+    from scipy.spatial.transform import Rotation
+
+    past_pose6 = np.asarray(past_pose6, np.float64)
+    current_pose6 = np.asarray(current_pose6, np.float64)
+
+    r_past = Rotation.from_euler("xyz", past_pose6[3:6])
+    r_curr = Rotation.from_euler("xyz", current_pose6[3:6])
+
+    r_rel = r_past.inv() * r_curr                                    # past_T_current rotation
+    t_rel = r_past.inv().apply(current_pose6[:3] - past_pose6[:3])   # past_T_current translation
+    rotvec = r_rel.as_rotvec()                                       # axis * angle
+
+    twist = np.empty(6, np.float32)
+    twist[:3] = t_rel / dt
+    twist[3:] = rotvec / dt
+    return twist
 
 
 # --- Suffix convention: clean_wrench.py -> _clean, trim_episode.py -> _contact -

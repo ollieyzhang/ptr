@@ -888,17 +888,23 @@ class MmtOnlineRlEnv(gym.Env):
         """EE twist via finite-difference of the gripper-tip pose (twist is NOT in
         the ZZK status). dt = control period. Updates the stored previous pose.
 
-        TODO[rl-agent]: diffs [x,y,z,rx,ry,rz] componentwise, valid only for small
-        per-step rotations. For correct angular velocity use the SO(3) delta (rotvec
-        of R_prev^T @ R_cur / dt), like behavior_action_control's
-        tcp_prev_T_tcp_current. Adequate at 5 Hz small steps.
+        Proper SO(3) finite difference (see rewards/utils.py::finite_diff_twist),
+        matching insertion_detection_behavior_npz_ripper.cc's
+        ComputeFiniteDifference -- NOT a naive per-component diff of
+        [x,y,z,rx,ry,rz], which is only valid for small per-step rotations (this
+        method's own prior implementation). Returned in the PREVIOUS pose's own
+        frame (e.g. gripper-tip frame, since ``pose`` is
+        chassis_T_<arm>_gripper_tip) -- rotate by the previous pose's rotation
+        to re-express in chassis frame instead, if ever needed.
         """
+        from src.ptr.rewards.utils import finite_diff_twist
+
         n = self.cfg.twist_dim
         if self._prev_pose is None:
             twist = np.zeros(n, np.float32)
         else:
             dt = max(self.control_period, 1e-3)
-            twist = ((pose[:n] - self._prev_pose[:n]) / dt).astype(np.float32)
+            twist = finite_diff_twist(self._prev_pose[:6], pose[:6], dt)[:n]
         self._prev_pose = pose.copy()
         return twist
 
