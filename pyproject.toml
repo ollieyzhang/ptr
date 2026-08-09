@@ -42,6 +42,17 @@ dependencies = [
 # install) use `cpu`; the learner machine (real training compute) uses `gpu`.
 cpu = ["jax[cpu]==0.4.35"]
 gpu = ["jax[cuda12]==0.4.35"]
+# Only needed to import libs/insertion_detection/ at all -- its data/dataset.py
+# unconditionally imports sklearn for LOEO cross-validation splitting. The
+# online runtime doesn't need this: rewards/place/place_success_classifier_state.py
+# runs the trained StatefulGRU checkpoint through rewards/place/insertion_gru.py,
+# a self-contained port with no libs/insertion_detection dependency. The one
+# remaining caller is rewards/utils.py::clip_demo (offline dataset-prep tooling,
+# lazy import). Off by default: `uv sync --extra insertion-detection` (or
+# `uv run --extra insertion-detection ...`) to pull it in.
+insertion-detection = [
+    "scikit-learn>=1.0.0",
+]
 
 [tool.uv]
 # ptr is run as scripts (repo-root on sys.path), not installed as a package yet,
