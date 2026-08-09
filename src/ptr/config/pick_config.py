@@ -29,6 +29,11 @@ class PickRewardConfig:
     gripper_closed_below: float = 0.2       # magnetic: closed when position <= this (rad)
     gripper_closed_lo: float = 0.01         # robotiq: closed band low
     gripper_closed_hi: float = 0.05         # robotiq: closed band high
+    # Visualization only (tests/live_success_reward.py's force/torque bars) --
+    # matches PickEnv's own MAX_FORCE_N/MAX_TORQUE_NM safety-latch thresholds, so
+    # "bar full" reads as "at the edge of the safety limit".
+    force_max: float = 30.0                 # |F| (N) that fills the force bar
+    torque_max: float = 15.0                # |T| (N*m) that fills the torque bar
 
 
 DEFAULT = PickRewardConfig()

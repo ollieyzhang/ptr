@@ -150,9 +150,10 @@ Re-run with `--dry-run` after editing to confirm the change does what you expect
 Only exclude a `libs/` entry the **online runtime does not import**. Today
 `src/` imports nothing from `libs/` at runtime (the sole reference is a *lazy*
 offline-prep import in `src/ptr/rewards/utils.py`), so both current libs are
-excluded. If you later make the learned reward load a StatefulGRU model
-(`mode="learned"`), unpickling it needs `libs/insertion_detection` importable —
-remove it from the exclude list in that case.
+excluded. The place-task learned reward (`PlaceSuccessClassifier`) does load a
+trained StatefulGRU checkpoint, but via `src/ptr/rewards/place/insertion_gru.py`
+-- a self-contained port of the model/scaler/inference code that does not
+import `libs/insertion_detection` at all, so it stays excludable.
 
 ---
 
