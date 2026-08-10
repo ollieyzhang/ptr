@@ -4,8 +4,11 @@ Loaded by ``src/ptr/training/mmt_online_rl.py`` via ``--task pick`` (dynamic imp
 of this module — no registry). Exposes the task contract:
 ``env_config``, ``make_reward()``, ``hyperparams``, ``demo_paths``.
 
-State (per MmtEnvConfig): pose + gripper + F/T("mean"), no twist. Fixed
-(contact/magnetic) gripper -> arm-only 6-DoF action, plain SAC.
+State (per MmtEnvConfig): relative EE position only (pose − object), no
+twist/gripper/F-T — same shape as ``reach_config``. Fixed (contact/magnetic)
+gripper -> arm-only 6-DoF action space collapsed to 3D translation, plain SAC.
+F/T is not part of the policy state; it is read only by ``make_reward()`` for
+grasp-success gating — see ``assemble_state()``.
 """
 from __future__ import annotations
 
@@ -22,9 +25,11 @@ ARM = "right"
 # zzk_api_client.py::_extract_executed_parts_reference_motions (0=unknown, 1=policy).
 TELEOP_SOURCE = 2
 
-# Fixed object position in the chassis frame. The state is the tool position
-# RELATIVE to this. TODO: set to the real object location (replace with a
-# vision / object-pose estimate later — see the object-pose feature follow-up).
+# Fallback object position in the chassis frame, used only until the first
+# on-demand pose estimate lands (env.object_position is None) or if an
+# estimate ever fails to find the part -- see env_config.estimate_object_pose_on_reset
+# and MmtOnlineRlEnv._estimate_object_pose(). The state is the tool position
+# RELATIVE to whichever of the two is in effect.
 OBJECT_POSITION = np.array([0.0, 0.0, 0.0], dtype=np.float32)
 
 # Reachable pick box around the object (meters, per axis): the policy is assumed to
@@ -33,17 +38,15 @@ STATE_RANGE = 0.5
 
 # Maximal end-effector speed (m/s, per axis) the normalized [-1,1] action maps to.
 # Use the SpaceMouse teleop arm limit so the policy's authority matches teleop/demos.
-MAX_SPEED = TELEOP_MAX_TRANSLATION_VELOCITY   # 0.125 m/s
+MAX_SPEED = TELEOP_MAX_TRANSLATION_VELOCITY   # 0.125 * 0.5 = 0.0625 m/s
 
 env_config = MmtEnvConfig(
     state_dim=3,                             # relative EE position [x, y, z]
     state_low=(-STATE_RANGE,) * 3,
     state_high=(STATE_RANGE,) * 3,
     arm_action_dim=3,                        # policy outputs 3D translation -> linear velocity (xyz)
-    command_mode="position",                 # -> send_command() (reference TWIST to the admittance
-                                             #    controller). Compliance is a HARD requirement for
-                                             #    picking and ONLY the velocity path supports it
-                                             #    (a position command runs STIFF). velocity / position
+    command_mode="velocity",                 # -> send_command() (reference TWIST to the admittance
+                                             #    controller). 
     gripper_control="fixed",                 # contact/magnetic grasp; no gripper action
     arm=ARM,
     control_hz=5.0,
@@ -53,6 +56,9 @@ env_config = MmtEnvConfig(
     arm_gripper_on_reset=True,               # magnetic gripper: release then re-energize (ON) at reset
     gripper_engage_position=0.0,             # magnet ON ~= 0 (virtual-joint min)
     reset_settle_seconds=1.0,
+    estimate_object_pose_on_reset=True,      # replaces the fixed OBJECT_POSITION stand-in
+                                             # with a live estimate once reset settles
+                                             # into its randomized base pose.
     # Chassis-frame safety box, centered on the gripper tip at each episode start:
     # reset() sets workspace_lo/hi = current_ee_xyz ± workspace_half_extent. A 0.3 m
     # half-extent per axis keeps the arm within reach of its start pose.
@@ -110,15 +116,22 @@ def normalize_action(env, status):
 
 
 def assemble_state(env, structured) -> np.ndarray:
-    """Picking state (v1) = tool POSITION relative to the fixed object, in the object
+    """Picking state (v1) = tool POSITION relative to the object, in the object
     frame (chassis-aligned). The env clips it to [-STATE_RANGE, STATE_RANGE] per axis.
+
+    The object position is env.object_position (the live estimate from the last
+    reset's _estimate_object_pose(), chassis frame) when available, falling back to
+    the fixed OBJECT_POSITION otherwise (fake_env, loopback without estimation
+    enabled, or before the first successful estimate).
 
     F/T is NOT in the policy state here — it is used only by the reward for grasp
     success. (Add pose orientation / gripper / F/T back into the state later if the
     reaching policy needs them.)
     """
+    object_position = (env.object_position if env.object_position is not None
+                       else OBJECT_POSITION)
     ee_pos = env.pose_feature(structured)[:3]          # chassis_T_gripper_tip position (m)
-    return (ee_pos - OBJECT_POSITION).astype(np.float32)  # (3,) -> env clips to state bounds
+    return (ee_pos - object_position).astype(np.float32)  # (3,) -> env clips to state bounds
 
 
 def make_reward() -> PickSuccessClassifier:

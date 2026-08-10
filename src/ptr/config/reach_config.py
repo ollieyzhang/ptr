@@ -29,26 +29,33 @@ ARM = "right"
 # zzk_api_client.py::_extract_executed_parts_reference_motions (0=unknown, 1=policy).
 TELEOP_SOURCE = 2
 
-# Fixed goal position in the chassis frame. The state is the tool position RELATIVE
-# to this. TODO: set to a pose actually reachable from the loopback's/robot's reset
-# pose (drive there once and read chassis_T_<arm>_gripper_tip off the status).
-GOAL_POSITION = np.array([0.1, 0.0, 0.0], dtype=np.float32)
-GOAL_RADIUS = 0.03   # meters — distance at which the goal counts as reached
+# Fixed goal position in the chassis frame (world-fixed too, since reset_base_arm
+# homes the base to the same site frame every episode and random_base_reset is OFF
+# below -- see GoalRegionReward's docstring for the frame-fixedness assumption).
+# TODO: verify this is actually reachable from cfg.reset_posture_name's arm pose
+# (drive there once and read chassis_T_<arm>_gripper_tip off the status).
+# At max_speed=0.125 m/s and 5 Hz (max_traj_length=50 -> 10s/episode), the straight-line
+# distance here (~0.17m) takes ~1.4s at full speed -- ~7x margin within the episode.
+GOAL_POSITION = np.array([0.65, 0.2, 0.9], dtype=np.float32)
+GOAL_RADIUS = 0.025   # meters — distance at which the goal counts as reached
+
+print(f"[reach_config] GOAL_POSITION (chassis frame, fixed) = {GOAL_POSITION.tolist()} m, "
+      f"GOAL_RADIUS = {GOAL_RADIUS} m")
 
 # Reachable box around the goal (meters, per axis): the policy is assumed to start
 # within this range of the goal, and the state is clipped to it by the env.
-STATE_RANGE = 0.5
+STATE_RANGE = 0.2
 
 # Maximal end-effector speed (m/s, per axis) the normalized [-1,1] action maps to.
 # Use the SpaceMouse teleop arm limit so the policy's authority matches teleop/demos.
-MAX_SPEED = TELEOP_MAX_TRANSLATION_VELOCITY   # 0.125 m/s
+MAX_SPEED = TELEOP_MAX_TRANSLATION_VELOCITY   # 0.125 * 0.5 = 0.0625 m/s
 
 env_config = MmtEnvConfig(
     state_dim=3,                             # relative EE position [x, y, z]
     state_low=(-STATE_RANGE,) * 3,
     state_high=(STATE_RANGE,) * 3,
     arm_action_dim=3,                        # policy outputs 3D translation -> linear velocity (xyz)
-    command_mode="position",                 # no contact expected for a pure reach -> the
+    command_mode="velocity",                 # no contact expected for a pure reach -> the
                                              # simpler/stiffer position path is fine (switch to
                                              # "velocity" for compliance parity with pick).
     gripper_control="fixed",                 # nothing to grasp; no gripper action
@@ -61,11 +68,10 @@ env_config = MmtEnvConfig(
     # be large enough to contain GOAL_POSITION relative to the reset pose, or the safety
     # latch trips before the policy ever reaches the goal — verify this first.
     workspace_half_extent=(0.3, 0.3, 0.3),
-    # Episode-start base jitter (hil-serl Franka RANDOM_RESET pattern) so the policy
-    # doesn't just memorize one fixed start pose relative to the goal.
-    random_base_reset=True,
-    random_base_xy_range=0.05,
-    random_base_yaw_range=0.1,
+    # random_base_reset stays OFF (default False): GOAL_POSITION is a fixed point in the
+    # chassis frame, which is only fixed in the WORLD if the base returns to the exact
+    # same home pose every episode (no post-homing jitter). See GoalRegionReward's
+    # docstring.
 )
 
 
@@ -119,8 +125,16 @@ def assemble_state(env, structured) -> np.ndarray:
 
 
 def make_reward() -> GoalRegionReward:
-    """Reach-success reward: distance from the grasp arm's gripper tip to GOAL_POSITION."""
-    return GoalRegionReward(arm=ARM, goal_position=GOAL_POSITION, goal_radius=GOAL_RADIUS)
+    """Reach-success reward: distance from the grasp arm's gripper tip to GOAL_POSITION.
+
+    Reads ``env_config.arm``, NOT the module constant ``ARM`` -- ``build_env``
+    (``_common.py``) overrides ``env_config.arm`` from the CLI/robots.yaml profile
+    BEFORE calling this (e.g. ``--robot loopback`` resolves to "left", not this
+    module's default "right"). Reading ``ARM`` directly here would build a reward
+    that measures the wrong arm's position while the env actually moves the
+    resolved one (same bug fixed in ``pick_config.py::make_reward``).
+    """
+    return GoalRegionReward(arm=env_config.arm, goal_position=GOAL_POSITION, goal_radius=GOAL_RADIUS)
 
 
 # RL hyperparameters — override the training script's built-in flag defaults;

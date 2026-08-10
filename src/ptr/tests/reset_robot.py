@@ -31,15 +31,24 @@ started"/"failed to start") and PtrTaskOnlineRl's own per-step checks
 ("Reset: ... check passed/failed"), or the visualizer's Task window, for the
 actual outcome.
 
+Pass --estimate_object_pose to also trigger one on-demand object pose estimate
+right after the base+arm reset (MmtOnlineRlEnv._estimate_object_pose() -- the
+same call config/pick_config.py's estimate_object_pose_on_reset makes inside a
+real episode reset()), and print the result plus how long it took. Useful for
+checking the pose-estimator module responds/finds the part BEFORE pointing a
+full training run at it.
+
 Usage:
     uv run python src/ptr/tests/reset_robot.py --robot loopback
     uv run python src/ptr/tests/reset_robot.py --robot tzkm0004 --yes
+    uv run python src/ptr/tests/reset_robot.py --robot loopback --estimate_object_pose
 
 SAFETY: this drives the mobile base and moves both arms. Confirm the workspace
 is clear before confirming the prompt (skippable via --yes).
 """
 import argparse
 import sys
+import time
 from pathlib import Path
 
 # Make ``src.ptr...`` importable when this script is run directly.
@@ -75,6 +84,9 @@ def parse_args():
     p.add_argument("--wait_seconds", type=float, default=20.0,
                    help="Fixed wait after sending the command (no live completion "
                         "signal today; see MmtOnlineRlEnv.reset_base_arm).")
+    p.add_argument("--estimate_object_pose", action="store_true",
+                   help="Also trigger one on-demand object pose estimate after the "
+                        "base+arm reset, print the result, and time how long it took.")
     p.add_argument("--yes", "-y", action="store_true",
                    help="Skip the free-space confirmation prompt.")
     return p.parse_args()
@@ -95,14 +107,28 @@ def main():
         reset_velocity_fraction=args.velocity_fraction,
         reset_acceleration_fraction=args.acceleration_fraction,
         online_rl_reset_wait_seconds=args.wait_seconds,
+        # object_pose_estimate_poll_attempts/_interval_seconds left at MmtEnvConfig's
+        # own defaults (20 attempts, 0.05s) -- no CLI override for these here.
     )
-    # No reward_fn/state_fn/action_fn: this script only calls reset_base_arm(),
-    # which needs nothing but zzk_client + cfg.
+    # No reward_fn/state_fn/action_fn: this script only calls reset_base_arm()
+    # (+ _estimate_object_pose(), if asked), which need nothing but zzk_client + cfg.
     env = MmtOnlineRlEnv(
         env_config, fake_env=False,
         zzk_api_client_path=cfg["zzk_api_client_path"],
         robot_hostname=cfg["robot_hostname"], robot_port=cfg["robot_port"])
     env.reset_base_arm()
+
+    if args.estimate_object_pose:
+        print("[reset_robot] triggering on-demand object pose estimate...")
+        t0 = time.time()
+        env._estimate_object_pose()
+        dt = time.time() - t0
+        if env.object_position is not None:
+            print(f"[reset_robot] object pose estimate took {dt:.3f}s -> "
+                  f"position (chassis frame) = {env.object_position.tolist()} m")
+        else:
+            print(f"[reset_robot] object pose estimate took {dt:.3f}s -> "
+                  "FAILED (no valid estimate; see messages above).")
 
 
 if __name__ == "__main__":

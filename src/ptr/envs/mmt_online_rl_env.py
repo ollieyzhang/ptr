@@ -224,6 +224,16 @@ class MmtEnvConfig:
     reset_settle_seconds: float = 1.0        # settle after homing/arming so F/T transients decay
                                              # before the reward baseline is captured.
 
+    # --- on-demand object pose estimate (see _estimate_object_pose()) ---
+    estimate_object_pose_on_reset: bool = False  # trigger one estimate after
+                                                  # _randomize_base(); only tasks
+                                                  # that use env.object_position
+                                                  # (e.g. pick_config) need this.
+    object_pose_estimate_poll_attempts: int = 20  # bounded retries waiting for
+                                                   # object_pose_estimate_count
+                                                   # to advance.
+    object_pose_estimate_poll_interval_seconds: float = 0.05
+
     # --- mobile-base reset randomization (hil-serl Franka RANDOM_RESET pattern,
     #     ported to the base) ---------------------------------------------------
     random_base_reset: bool = False          # jitter the mobile base each reset()
@@ -303,6 +313,11 @@ class MmtOnlineRlEnv(gym.Env):
         # relative to the episode-start pose (e.g. a fixed reach offset) reads this via
         # reset_ee_position (see config/reach_config.py::assemble_state).
         self._reset_ee_position = np.zeros(3, np.float32)
+        # Chassis-frame object position from the last successful on-demand pose
+        # estimate (see _estimate_object_pose()); None until one succeeds. A
+        # task reads this (falling back to its own default) in assemble_state,
+        # e.g. config/pick_config.py.
+        self.object_position: np.ndarray | None = None
 
         # Spaces (buildable without a robot).
         self.observation_space = self._build_observation_space()
@@ -415,11 +430,20 @@ class MmtOnlineRlEnv(gym.Env):
            actually randomizes the end effector's start position/orientation in the
            world -- this is how episode-to-episode EE start diversity is achieved
            without randomizing the arm posture itself.
-        3. If ``cfg.arm_gripper_on_reset``, RELEASE the gripper (drop any held/failed
+        3. If ``cfg.estimate_object_pose_on_reset``, :meth:`_estimate_object_pose`:
+           trigger one on-demand metal-parts pose estimate and cache the result in
+           ``self.object_position`` (chassis frame). Run AFTER step 2, not before --
+           the object's position in the WORLD is fixed, but expressed in the chassis
+           frame it changes with the base, so estimating before randomization would
+           be stale by the time the episode starts. Deliberately not part of
+           PtrTaskOnlineRl itself -- a direct request/response with the pose
+           estimator module, independent of the reset task (a task reads
+           ``env.object_position``, e.g. ``config/pick_config.py::assemble_state``).
+        4. If ``cfg.arm_gripper_on_reset``, RELEASE the gripper (drop any held/failed
            object) then re-energize it (magnet ON) so the next contact grasp sticks.
            Cartesian homing does not touch the gripper, so the release is explicit.
            Scripted — the gripper is NOT a policy action.
-        4. Sleep ``cfg.reset_settle_seconds`` so F/T transients decay before the reward
+        5. Sleep ``cfg.reset_settle_seconds`` so F/T transients decay before the reward
            baseline is captured.
 
         reset() captures reset_ee_position/reset_ee_orientation and the workspace
@@ -434,6 +458,8 @@ class MmtOnlineRlEnv(gym.Env):
         cfg = self.cfg
         self.reset_base_arm()
         self._randomize_base()
+        if cfg.estimate_object_pose_on_reset:
+            self._estimate_object_pose()
         if cfg.arm_gripper_on_reset:
             self._set_gripper(cfg.gripper_release_position)   # drop any held object
             print(f"Gripper released for {cfg.gripper_release_seconds:.1f}s to drop any held object...")
@@ -497,6 +523,46 @@ class MmtOnlineRlEnv(gym.Env):
         dyaw = self.np_random.uniform(-cfg.random_base_yaw_range, cfg.random_base_yaw_range)
         print(f"Randomizing base reset pose: dx={dx:.3f} dy={dy:.3f} dyaw={np.degrees(dyaw):.1f}deg")
         self.move_mobile_base([float(dx), float(dy), float(dyaw)])
+
+    def _estimate_object_pose(self) -> None:
+        """Trigger one on-demand metal-parts absolute pose estimate
+        (``zzk_client.send_object_pose_estimate_command``) and, on success,
+        cache the chassis-frame position into ``self.object_position`` for a
+        task's ``assemble_state`` to read (see ``config/pick_config.py``).
+
+        Unlike :meth:`reset_base_arm`, this has a real completion signal:
+        ``status["object_pose_estimate_count"]`` increments on every response
+        the server receives from the estimator (success or failure), so this
+        polls tightly for it to advance instead of guessing a fixed wait.
+        Bounded by ``cfg.object_pose_estimate_poll_attempts`` -- a perception
+        miss is not fatal to the episode, it just leaves ``object_position``
+        at whatever it was before (a task should have its own fallback for
+        the very first call, see ``pick_config.OBJECT_POSITION``).
+
+        Chassis frame is safe to cache as-is (no reprojection needed) only
+        because this is always re-triggered fresh after any base motion --
+        never reused across a move.
+        """
+        cfg = self.cfg
+        previous_count = (self._status or {}).get("object_pose_estimate_count", -1)
+        self.zzk_client.send_object_pose_estimate_command()
+        for _ in range(cfg.object_pose_estimate_poll_attempts):
+            self._poll_status()
+            count = self._status.get("object_pose_estimate_count", previous_count)
+            if count != previous_count:
+                if self._status.get("object_pose_valid"):
+                    self.object_position = np.asarray(
+                        self._status["chassis_T_object"][:3], np.float32)
+                    print("Object pose estimate: position (chassis frame) = "
+                          f"{self.object_position.tolist()} m")
+                else:
+                    print("Object pose estimate failed (no part found); keeping "
+                          "previous object_position.")
+                return
+            time.sleep(cfg.object_pose_estimate_poll_interval_seconds)
+        print(f"Object pose estimate: no response within "
+              f"{cfg.object_pose_estimate_poll_attempts} polls; keeping previous "
+              "object_position.")
 
     def move_to_posture(self, pose) -> None:
         """Move the grasp arm to ``pose`` in chassis frame via the motion planner (IK + collision-aware).

@@ -41,6 +41,24 @@ Check core count with `nproc`. Skip pinning for a first run; only add it if you
 observe 5 Hz control-loop jitter. When the GPU/jaxlib is fixed, move the learner
 to GPU instead (then pinning is unnecessary).
 
+Single-process deployment (ONE process, no agentlace)
+------------------------------------------------------
+``--single_process`` runs env + agent + learner updates inline in one loop, the
+same wiring validated in ``tests/test_onlinerl_loop.py``'s ``run_loopback``, plus
+wandb logging. Crash-resume checkpointing (what ``--learner``/``--actor`` already
+have) is NOT yet wired for this mode -- pending it being tested standalone -- so a
+crash currently loses the whole run's buffers, not just the in-progress episode.
+Simpler than the two-process split (no agentlace server/client, no weight
+broadcast — the agent is updated in place) at
+the cost of actor and learner compute sharing one GIL; fine as long as SAC
+updates stay comfortably faster than the 5 Hz control loop needs (state-only
+CPU updates do — see above). Prefer the two-process split once/if a GPU learner
+or an image-based agent makes learner compute heavy enough to jitter the
+control loop.
+
+    uv run python src/ptr/training/mmt_online_rl.py --single_process \
+        --task reach --checkpoint_path ckpt/ --zzk_api_client_path /path --arm right
+
 Design (mirrors train_rlpd.py, simplified for our setup):
   * State-only observation (no images) -> plain ReplayBufferDataStore + a plain
     SACAgent over a flat state vector (see make_sac_state_agent). This is the
@@ -89,6 +107,12 @@ from src.ptr.training.transition_routing import classify_transition
 FLAGS = flags.FLAGS
 flags.DEFINE_boolean("learner", False, "Run as the learner (GPU box, no robot).")
 flags.DEFINE_boolean("actor", False, "Run as the actor (robot PC).")
+flags.DEFINE_boolean(
+    "single_process", False,
+    "Run env + agent + learner updates in ONE process, no agentlace (mirrors "
+    "tests/test_onlinerl_loop.py's run_loopback, validated there against the real "
+    "MmtOnlineRlEnv). Use for a single-machine deployment; --learner/--actor is for "
+    "the two-box (robot PC + GPU box) split instead.")
 flags.DEFINE_string("ip", "localhost", "IP address of the learner (actor uses this).")
 flags.DEFINE_integer("seed", 42, "Random seed.")
 flags.DEFINE_multi_string("demo_path", None, "Pickled demo transitions for the demo buffer.")
@@ -108,6 +132,11 @@ flags.DEFINE_float("discount", 0.97, "Discount factor.")
 flags.DEFINE_integer("replay_buffer_capacity", 200_000, "Learner buffer capacity.")
 flags.DEFINE_integer("random_steps", 0, "Actor random-action warmup steps.")
 flags.DEFINE_integer("training_starts", 100, "Transitions before the learner trains.")
+flags.DEFINE_float(
+    "sim_intervene_prob", 0.0,
+    "single_process debug knob: fraction of non-intervened steps to SIMULATE as "
+    "interventions, exercising the demo buffer without a live teleoperator "
+    "(0 = only route real teleop interventions to the demo buffer).")
 flags.DEFINE_integer("steps_per_update", 50, "Learner steps between weight broadcasts.")
 flags.DEFINE_integer("max_steps", 1_000_000, "Total learner/actor steps.")
 flags.DEFINE_integer("log_period", 10, "Learner logging period.")
@@ -324,6 +353,55 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng):
 ##############################################################################
 
 
+def _resume_step(ckpt_path):
+    """Learner/loop step to resume from: latest saved checkpoint's step + 1, else 0."""
+    if ckpt_path and os.path.exists(ckpt_path) and checkpoints.latest_checkpoint(ckpt_path):
+        return int(os.path.basename(checkpoints.latest_checkpoint(ckpt_path))[11:]) + 1
+    return 0
+
+
+def _make_online_buffers(env):
+    """Construct the online/demo RLPD buffers and preload FLAGS.demo_path. No
+    crash-resume restore -- see _build_online_buffers for that."""
+    replay_buffer = ReplayBufferDataStore(
+        env.observation_space, env.action_space, capacity=FLAGS.replay_buffer_capacity)
+    demo_buffer = ReplayBufferDataStore(
+        env.observation_space, env.action_space, capacity=FLAGS.replay_buffer_capacity)
+
+    for path in (FLAGS.demo_path or []):
+        with open(path, "rb") as f:
+            for transition in pkl.load(f):
+                demo_buffer.insert(transition)
+    return replay_buffer, demo_buffer
+
+
+def _build_online_buffers(env):
+    """_make_online_buffers, then restore any crash-resume snapshot from
+    FLAGS.checkpoint_path (supersedes the demo_path preload, since a saved
+    demo-buffer snapshot already contains it -- see save_all in learner())."""
+    replay_buffer, demo_buffer = _make_online_buffers(env)
+    if FLAGS.checkpoint_path:
+        rb_path, db_path = _buffer_paths(os.path.abspath(FLAGS.checkpoint_path))
+        if os.path.exists(rb_path):
+            print_green(f"restored online buffer: {restore_buffer(replay_buffer, rb_path)}")
+        if os.path.exists(db_path):
+            print_green(f"restored demo buffer: {restore_buffer(demo_buffer, db_path)}")
+    print_green(f"demo buffer: {len(demo_buffer)}  |  online buffer: {len(replay_buffer)}")
+    return replay_buffer, demo_buffer
+
+
+def _build_wandb_logger(description):
+    """make_wandb_logger, or None if --debug or wandb isn't set up."""
+    if FLAGS.debug:
+        return None
+    try:
+        from serl_launcher.utils.launcher import make_wandb_logger
+        return make_wandb_logger(project="mmt-online-rl", description=description, debug=False)
+    except Exception as e:   # wandb optional
+        print_green(f"wandb disabled ({e})")
+        return None
+
+
 def learner(agent, replay_buffer, demo_buffer, wandb_logger=None):
     """Learner loop: fill -> RLPD updates -> periodic weight broadcast.
 
@@ -335,12 +413,7 @@ def learner(agent, replay_buffer, demo_buffer, wandb_logger=None):
     ckpt_path = os.path.abspath(FLAGS.checkpoint_path) if FLAGS.checkpoint_path else None
     rb_path, db_path = _buffer_paths(ckpt_path) if ckpt_path else (None, None)
 
-    start_step = (
-        int(os.path.basename(checkpoints.latest_checkpoint(ckpt_path))[11:]) + 1
-        if ckpt_path and os.path.exists(ckpt_path)
-        and checkpoints.latest_checkpoint(ckpt_path)
-        else 0
-    )
+    start_step = _resume_step(ckpt_path)
     step = start_step
     # Shared with the save path: newest agent + grad-step, and the episode counter
     # the stats callback bumps (dict writes are atomic under the GIL).
@@ -415,8 +488,81 @@ def learner(agent, replay_buffer, demo_buffer, wandb_logger=None):
 ##############################################################################
 
 
+def train_single_process(agent, env, replay_buffer, demo_buffer, wandb_logger=None):
+    """Env-step + SAC update in ONE loop, no agentlace client/server.
+
+    Production analogue of tests/test_onlinerl_loop.py's run_loopback: same
+    env<->agent<->RLPD-buffers wiring, validated there against the real
+    MmtOnlineRlEnv (loopback + real robot). Because actor and learner are the same
+    process here, there is no network to publish weights over -- `agent` is updated
+    in place and the very next `sample_actions` call already sees the new params.
+
+    No crash-resume yet: unlike learner(), this does not snapshot buffers/agent to
+    FLAGS.checkpoint_path -- add it here once that path has been tested standalone.
+    """
+    crit_set = frozenset({"critic"})
+    full_set = frozenset({"critic", "actor", "temperature"})
+    sampling_rng = jax.random.PRNGKey(FLAGS.seed + 1)     # separate from agent-init rng
+    irng = np.random.default_rng(FLAGS.seed + 7)          # simulated-intervention coin flips
+
+    obs, _ = env.reset()
+    running_return, n_upd = 0.0, 0
+    pbar = tqdm.tqdm(range(FLAGS.max_steps), dynamic_ncols=True, desc="single_process")
+    for step in pbar:
+        if step < FLAGS.random_steps:
+            action = env.action_space.sample()
+        else:
+            sampling_rng, key = jax.random.split(sampling_rng)
+            action = np.asarray(jax.device_get(agent.sample_actions(
+                observations=jax.device_put(obs), seed=key, argmax=False)))
+
+        next_obs, reward, terminated, truncated, info = env.step(action)
+
+        # Real interventions arrive as info["intervene_action"] (server-side teleop).
+        # Optionally SIMULATE some to exercise the demo-buffer / RLPD-50/50 path when
+        # no live teleoperator is available (off by default; see --sim_intervene_prob).
+        route = classify_transition(info)
+        if route == "demo":
+            action = info.pop("intervene_action")
+        elif route == "online" and FLAGS.sim_intervene_prob and irng.random() < FLAGS.sim_intervene_prob:
+            action = env.action_space.sample()    # synthetic teleop stand-in
+            route = "demo"
+
+        if route != "skip":   # skip pure safety-holds -- not a policy transition
+            running_return += reward
+            transition = dict(
+                observations=obs, actions=np.asarray(action, np.float32),
+                next_observations=next_obs, rewards=float(reward),
+                masks=1.0 - float(terminated), dones=bool(terminated))
+            replay_buffer.insert(transition)
+            if route == "demo":
+                demo_buffer.insert(transition)
+        obs = next_obs
+
+        if len(replay_buffer) >= FLAGS.training_starts:   # RLPD: cta_ratio-1 critic + 1 full
+            for _ in range(FLAGS.cta_ratio - 1):
+                agent, _ = agent.update(sample_rlpd(replay_buffer, demo_buffer, FLAGS.batch_size),
+                                        networks_to_update=crit_set)
+            agent, update_info = agent.update(sample_rlpd(replay_buffer, demo_buffer, FLAGS.batch_size),
+                                              networks_to_update=full_set)
+            n_upd += 1
+            if wandb_logger is not None and step % FLAGS.log_period == 0:
+                wandb_logger.log(update_info, step=step)
+
+        if terminated or truncated:
+            if wandb_logger is not None and "episode" in info:
+                wandb_logger.log({"environment": info}, step=step)
+            pbar.set_description(f"return: {running_return:.2f} | updates: {n_upd}")
+            running_return = 0.0
+            obs, _ = env.reset()
+
+
+##############################################################################
+
+
 def main(_):
-    assert FLAGS.actor ^ FLAGS.learner, "Set exactly one of --actor / --learner."
+    modes = (FLAGS.actor, FLAGS.learner, FLAGS.single_process)
+    assert sum(modes) == 1, "Set exactly one of --actor / --learner / --single_process."
     rng = jax.random.PRNGKey(FLAGS.seed)
     rng, sampling_rng = jax.random.split(rng)
 
@@ -431,13 +577,14 @@ def main(_):
         if k in FLAGS and FLAGS[k].using_default_value:
             setattr(FLAGS, k, v)
 
-    # Actor needs the task reward; learner (fake_env) never steps, so no reward.
-    reward_fn = task.make_reward() if FLAGS.actor else None
+    # learner (fake_env) never steps, so it needs no reward; actor and single_process
+    # both step the real env and need the real reward.
+    reward_fn = task.make_reward() if not FLAGS.learner else None
 
     env = make_env(task.env_config, fake_env=FLAGS.learner, reward_fn=reward_fn,
                    state_fn=task.assemble_state, action_fn=task.denormalize_action,
                    intervene_fn=getattr(task, "normalize_action", None))
-    if FLAGS.actor:
+    if not FLAGS.learner:
         env = RecordEpisodeStatistics(env)   # provides info["episode"] on done
 
     agent = make_sac_state_agent(
@@ -452,38 +599,16 @@ def main(_):
         print_green("restored agent from checkpoint")
 
     if FLAGS.learner:
-        replay_buffer = ReplayBufferDataStore(
-            env.observation_space, env.action_space, capacity=FLAGS.replay_buffer_capacity)
-        demo_buffer = ReplayBufferDataStore(
-            env.observation_space, env.action_space, capacity=FLAGS.replay_buffer_capacity)
-
-        for path in (FLAGS.demo_path or []):     # pre-load offline demos
-            with open(path, "rb") as f:
-                for transition in pkl.load(f):
-                    demo_buffer.insert(transition)
-
-        # Crash-resume: reload the latest per-episode buffer snapshots, if any. The
-        # demo snapshot already contains the offline demos above (plus any collected
-        # interventions), so restoring it supersedes the fresh preload -- no double count.
-        if FLAGS.checkpoint_path:
-            rb_path, db_path = _buffer_paths(os.path.abspath(FLAGS.checkpoint_path))
-            if os.path.exists(rb_path):
-                print_green(f"restored online buffer: {restore_buffer(replay_buffer, rb_path)}")
-            if os.path.exists(db_path):
-                print_green(f"restored demo buffer: {restore_buffer(demo_buffer, db_path)}")
-        print_green(f"demo buffer: {len(demo_buffer)}  |  online buffer: {len(replay_buffer)}")
-
-        wandb_logger = None
-        if not FLAGS.debug:
-            try:
-                from serl_launcher.utils.launcher import make_wandb_logger
-                wandb_logger = make_wandb_logger(
-                    project="mmt-online-rl", description="mmt_rlpd_state", debug=False)
-            except Exception as e:  # wandb optional
-                print_green(f"wandb disabled ({e})")
-
+        replay_buffer, demo_buffer = _build_online_buffers(env)
+        wandb_logger = _build_wandb_logger("mmt_rlpd_state")
         print_green("starting learner loop")
         learner(agent, replay_buffer, demo_buffer, wandb_logger=wandb_logger)
+
+    elif FLAGS.single_process:
+        replay_buffer, demo_buffer = _make_online_buffers(env)   # no crash-resume yet
+        wandb_logger = _build_wandb_logger("mmt_rlpd_state_single_process")
+        print_green("starting single-process loop")
+        train_single_process(agent, env, replay_buffer, demo_buffer, wandb_logger=wandb_logger)
 
     else:  # actor
         data_store = QueuedDataStore(50_000)

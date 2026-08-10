@@ -62,6 +62,4 @@ serl_launcher = { path = "libs/hil-serl/serl_launcher", editable = true }
 agentlace = { path = "libs/hil-serl/agentlace", editable = true }
 
 [dependency-groups]
-dev = [
-    "debugpy>=1.8.7",
-]
+dev = []
