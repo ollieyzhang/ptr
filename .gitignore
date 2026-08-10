@@ -38,6 +38,12 @@ htmlcov/
 # ---- saved datasets from src/ptr/tests/ scripts (see _common.output_path) ----
 src/ptr/tests/outputs/
 
+# ---- Vendored third-party checkouts (not submodules) ----
+# librealsense is cloned+built locally (~2.7 GB of sources and build output) and is
+# tracked by its own upstream git repo, not by us. Anchored so it only matches the
+# top-level libs/librealsense/.
+/libs/librealsense/
+
 # ---- IDE / editor ----
 .idea/
 *.swp
