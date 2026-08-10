@@ -25,6 +25,7 @@ import logging
 import math
 import pickle
 import sys
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -83,6 +84,8 @@ class PickSuccessClassifier(SuccessReward):
         subtract_baseline: bool = True,
         mode: str = "heuristic",
         model_path: str | None = None,
+        success_prob_threshold: float = 0.8,
+        success_window: int = 5,
     ):
         if mode not in ("heuristic", "learned"):
             raise ValueError(f"mode must be 'heuristic' or 'learned', got {mode!r}")
@@ -94,6 +97,11 @@ class PickSuccessClassifier(SuccessReward):
         self.subtract_baseline = subtract_baseline
         self.mode = mode
         self.model_path = model_path
+        # Sustained-grasp success: P(success) must stay above success_prob_threshold for
+        # success_window consecutive steps (default 0.8 for 5 steps = 1 s at 5 Hz control).
+        self.success_prob_threshold = success_prob_threshold
+        self.success_window = success_window
+        self._prob_history: deque[float] = deque(maxlen=success_window)
 
         self._baseline: float | None = None
         self._model = None
@@ -102,10 +110,24 @@ class PickSuccessClassifier(SuccessReward):
 
     # -- SuccessReward interface ----------------------------------------------
     def reset(self, obs: dict | None = None) -> None:
-        """Capture the post-tare baseline vertical force ``fz`` for this episode."""
+        """Capture the post-tare baseline vertical force ``fz`` and clear the success
+        window for this episode."""
         self._baseline = self._force_z(obs) if obs is not None else None
+        self._prob_history.clear()
         if self.gripper_detector is not None:
             self.gripper_detector.reset(obs, self.arm)
+
+    def is_success(self, obs: dict, action: dict | None = None) -> bool:
+        """Sustained-grasp success: True once ``P(success)`` has stayed above
+        ``success_prob_threshold`` for the last ``success_window`` steps (default 0.8 for
+        5 steps = 1 s at 5 Hz). A momentary spike does not count — the grasp must hold.
+
+        Stateful: call once per step (``MmtOnlineRlEnv._compute_terminated`` does), and
+        reset the window each episode via :meth:`reset`.
+        """
+        self._prob_history.append(self.success_probability(obs, action))
+        return (len(self._prob_history) == self.success_window
+                and all(p >= self.success_prob_threshold for p in self._prob_history))
 
     def success_probability(self, obs: dict, action: dict | None = None) -> float:
         # This state-based estimator reads only the observation (force-torque +

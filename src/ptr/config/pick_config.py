@@ -18,6 +18,10 @@ from src.ptr.rewards.pick_success_classifier_state import PickSuccessClassifier
 
 ARM = "right"
 
+# active_command_source / executed_parts_reference_motions[i]["source"] enum, per
+# zzk_api_client.py::_extract_executed_parts_reference_motions (0=unknown, 1=policy).
+TELEOP_SOURCE = 2
+
 # Fixed object position in the chassis frame. The state is the tool position
 # RELATIVE to this. TODO: set to the real object location (replace with a
 # vision / object-pose estimate later — see the object-pose feature follow-up).
@@ -35,41 +39,74 @@ env_config = MmtEnvConfig(
     state_dim=3,                             # relative EE position [x, y, z]
     state_low=(-STATE_RANGE,) * 3,
     state_high=(STATE_RANGE,) * 3,
-    arm_action_dim=3,                        # policy outputs delta-position (xyz) only
-    command_mode="velocity",                 # -> zzk_client.send_command() (TCP twist)
+    arm_action_dim=3,                        # policy outputs 3D translation -> linear velocity (xyz)
+    command_mode="position",                 # -> send_command() (reference TWIST to the admittance
+                                             #    controller). Compliance is a HARD requirement for
+                                             #    picking and ONLY the velocity path supports it
+                                             #    (a position command runs STIFF). velocity / position
     gripper_control="fixed",                 # contact/magnetic grasp; no gripper action
     arm=ARM,
     control_hz=5.0,
     max_traj_length=100,
-    # TODO[mmt-zebase]: set workspace_lo/hi + max_force_n before hardware (safety).
+    # reset(): print a reminder for the operator to home the arm manually (mmt_zebase
+    # visualizer's Postures window), then release + re-arm the magnet, settle.
+    arm_gripper_on_reset=True,               # magnetic gripper: release then re-energize (ON) at reset
+    gripper_engage_position=0.0,             # magnet ON ~= 0 (virtual-joint min)
+    reset_settle_seconds=1.0,
+    # Chassis-frame safety box, centered on the gripper tip at each episode start:
+    # reset() sets workspace_lo/hi = current_ee_xyz ± workspace_half_extent. A 0.3 m
+    # half-extent per axis keeps the arm within reach of its start pose.
+    # TODO[mmt-zebase]: set max_force_n before hardware (safety).
+    workspace_half_extent=(0.3, 0.3, 0.3),
 )
 
 
-def denormalize_action(env, action) -> dict:
-    """Map the normalized [-1,1] delta-position action to a full TCP twist in the
-    chassis frame: scale by MAX_SPEED (m/s) and pad the 3 orientation velocities
-    with 0. The env (command_mode="velocity") pads compliance + sends it via
-    zzk_client.send_command()."""
-    v = np.clip(np.asarray(action, np.float32), -1.0, 1.0) * MAX_SPEED   # (3,) m/s
-    twist = [float(v[0]), float(v[1]), float(v[2]), 0.0, 0.0, 0.0]       # [vx,vy,vz, 0,0,0]
-    return {f"{env.arm}_arm": twist}
+def denormalize_action(env, action) -> np.ndarray:
+    """Map the normalized policy action [-1,1] to a physical end-effector TWIST
+    (linear velocity, m/s) over the dims the policy controls — here the 3 translation
+    axes. This is MODE-AGNOSTIC: the env augments it to a full 6-DoF twist (zero
+    angular velocity, so the tool does not spin), then either sends it straight as a
+    twist (velocity mode -> admittance/compliant control) or integrates it to an
+    absolute pose (position mode). Compliance F/T targets are appended by the env when
+    ``enable_compliance`` is set.
+
+    Returns the (arm_action_dim,) linear-velocity vector; the tool moves at
+    ``action * MAX_SPEED`` m/s (i.e. ``action * MAX_SPEED / control_hz`` per tick).
+
+    NOTE: returning a POSE here while command_mode="velocity" would ship the absolute
+    orientation as an ANGULAR VELOCITY through send_command -> a fast EE spin. Keep this
+    a twist; the env owns the twist->pose mapping for position mode."""
+    return (np.clip(np.asarray(action, np.float32), -1.0, 1.0) * MAX_SPEED).astype(np.float32)
 
 
 def normalize_action(env, status):
     """Inverse of denormalize_action for SERVER-SIDE interventions: recover the human's
-    delta-position action from the actual command the ZZK server applied (the reference
-    fed to the admittance controller), mapped back to the policy's [-1,1].
+    linear-velocity action from the ZZK server's executed-action feedback, mapped back
+    to the policy's [-1,1].
 
-    Reads status["parts_action"][<arm>_arm]["translation"] (the applied linear velocity)
-    and divides by MAX_SPEED. Returns None until parts_action is exposed in
-    receive_status() (then interventions start recording automatically).
+    Reads status["executed_parts_reference_motions"] — a ring buffer, oldest first, of
+    samples each tagged with a "source" (TELEOP_SOURCE for teleop) and, per part, an
+    applied "chassis_V_tcp" twist when velocity_command_valid (see
+    zzk_api_client.py::_extract_executed_parts_reference_motions). Averages the linear
+    part of chassis_V_tcp over the teleop-sourced samples for this arm since the last
+    observation — mirrors the F/T buffer-mean pattern in ft_feature(mode="mean").
+    Returns None if no teleop-sourced sample with a valid velocity command is present
+    (no intervention this step).
     """
-    pa = status.get("parts_action")
-    arm_cmd = pa.get(f"{env.arm}_arm") if pa else None
-    if not arm_cmd or "translation" not in arm_cmd:
+    part = f"{env.arm}_arm"
+    motions = status.get("executed_parts_reference_motions") or []
+    velocities = []
+    for sample in motions:
+        if sample.get("source") != TELEOP_SOURCE:
+            continue
+        arm_motion = sample.get("part_motions", {}).get(part)
+        v = None if arm_motion is None else arm_motion.get("chassis_V_tcp")
+        if v is not None:
+            velocities.append(np.asarray(v, np.float32)[:3])   # linear part only
+    if not velocities:
         return None
-    v = np.asarray(arm_cmd["translation"], np.float32)[:3]   # applied linear velocity (m/s)
-    return np.clip(v / MAX_SPEED, -1.0, 1.0).astype(np.float32)   # (3,) normalized delta-position
+    v_mean = np.mean(velocities, axis=0)
+    return np.clip(v_mean / MAX_SPEED, -1.0, 1.0).astype(np.float32)   # (3,) normalized
 
 
 def assemble_state(env, structured) -> np.ndarray:
@@ -85,11 +122,24 @@ def assemble_state(env, structured) -> np.ndarray:
 
 
 def make_reward() -> PickSuccessClassifier:
-    """Grasp-success reward: vertical F/T (payload weight) gated on gripper-closed."""
+    """Grasp-success reward: vertical F/T (payload weight) gated on gripper-closed.
+
+    Episode success (termination) requires a SUSTAINED grasp: P(success) >= 0.8 for the
+    last 5 steps (= 1 s at 5 Hz control) — a momentary force spike does not count.
+
+    Reads ``env_config.arm``, NOT the module constant ``ARM`` -- ``build_env``
+    (``_common.py``) overrides ``env_config.arm`` from the CLI/robots.yaml profile
+    BEFORE calling this (e.g. ``--robot loopback`` resolves to "left", not this
+    module's default "right"). Reading ``ARM`` directly here would build a reward
+    that inspects the wrong arm's force/gripper while the env actually commands the
+    resolved one.
+    """
     return PickSuccessClassifier(
-        arm=ARM,
+        arm=env_config.arm,
         frame="gripper_tip_in_chassis",   # gravity-aligned; matches env ft_frame
         gripper_detector=GripperPositionDetector.magnetic(closed_below=0.2),
+        success_prob_threshold=0.8,       # sustained-grasp gate ...
+        success_window=5,                 # ... over 5 steps = 1 s at control_hz=5
     )
 
 

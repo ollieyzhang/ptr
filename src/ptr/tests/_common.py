@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Shared helpers for the ``src/ptr/tests/`` robot-facing scripts.
+
+Extracted from code that was duplicated (near-identically) across
+``test_command_sending.py``, ``test_success_reward.py``, and the former
+``test_onlinerl_training_loopback.py`` (now split into ``test_onlinerl_loop.py`` /
+``test_command_sending.py`` / ``test_crash_resume.py`` / ``test_action_attribution.py``).
+Not a test itself — imported by the scripts above.
+"""
+from __future__ import annotations
+
+import importlib
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+# Make ``src.ptr...`` importable when a sibling script is run directly.
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from src.ptr.config.robot_config import resolve_robot_params
+from src.ptr.envs.mmt_online_rl_env import MmtOnlineRlEnv
+
+# ZzkApiStatus v5 active_command_source / executed_parts_reference_motions[i]["source"].
+SOURCE_NAMES = {0: "unknown", 1: "policy", 2: "teleop"}
+SOURCE_POLICY = 1
+SOURCE_TELEOP = 2
+
+
+# --- console helpers ---------------------------------------------------------
+def _c(msg, color="92"):  # 92=green 91=red 93=yellow 96=cyan
+    return f"\033[{color}m{msg}\033[00m"
+
+
+def ok(msg):
+    print(_c("  [PASS] " + msg, "92"))
+
+
+def fail(msg):
+    print(_c("  [FAIL] " + msg, "91"))
+
+
+def info(msg):
+    print(_c("  " + msg, "96"))
+
+
+def fmt(a):
+    return np.round(np.asarray(a, np.float32).reshape(-1), 3).tolist()
+
+
+# --- saved-dataset output location ---------------------------------------------
+OUTPUT_SUBDIR = "outputs"
+
+
+def output_path(filename: str) -> Path:
+    """Path for a saved-dataset file (CSV/.meta.json), inside THIS SAME tests/
+    folder's ``outputs/`` subfolder (created on demand, no path to configure).
+    Shared so every test script's saved files land in one place regardless of
+    which script produced them -- keeps ``src/ptr/tests/`` itself free of
+    generated data, with only the ``outputs/`` subfolder needing a .gitignore
+    entry."""
+    out_dir = Path(__file__).resolve().parent / OUTPUT_SUBDIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir / filename
+
+
+# --- task / env construction ---------------------------------------------------
+def load_task(name):
+    """Dynamic import of ``src/ptr/config/<name>_config.py`` + contract check."""
+    task = importlib.import_module(f"src.ptr.config.{name}_config")
+    for attr in ("env_config", "make_reward", "assemble_state", "denormalize_action"):
+        if not hasattr(task, attr):
+            raise AttributeError(f"config/{name}_config.py must define `{attr}`")
+    return task
+
+
+def build_env(task, args, *, with_reward):
+    """Connect ``MmtOnlineRlEnv`` to the (loopback or real) robot over ZZK.
+
+    ``with_reward`` builds the task reward so the live reward signal / termination
+    can be exercised; pass ``False`` for scripts that only send raw commands.
+    """
+    p = resolve_robot_params(args)
+    task.env_config.arm = p["arm"]   # robots.yaml/CLI arm wins over the task default
+    info(f"robot='{p['robot']}'  {p['robot_hostname']}:{p['robot_port']}  arm={task.env_config.arm}")
+    info(f"zzk_api_client_path={p['zzk_api_client_path']}")
+    if getattr(args, "resume_signal", None):   # let the operator clear the safety latch
+        task.env_config.resume_signal_path = args.resume_signal
+    try:
+        env = MmtOnlineRlEnv(
+            task.env_config, fake_env=False,
+            reward_fn=task.make_reward() if with_reward else None,
+            state_fn=task.assemble_state, action_fn=task.denormalize_action,
+            intervene_fn=getattr(task, "normalize_action", None),
+            zzk_api_client_path=p["zzk_api_client_path"],
+            robot_hostname=p["robot_hostname"], robot_port=p["robot_port"],
+            enable_compliance=getattr(args, "enable_compliance", True))
+    except Exception as e:
+        fail(f"could not connect to the robot/loopback ({e}). Is the loopback running and "
+             f"`zzk_api_server` started (Processes panel)? See the module docstring.")
+        raise
+    ok(f"connected: obs['state']={env.observation_space['state'].shape}  "
+       f"action={env.action_space.shape}")
+    return env
+
+
+# --- executed-reference-motion echo polling ------------------------------------
+def latest_reference_motion(env, part_name, timeout=1.0, poll=0.05, settle=0.0, source=None):
+    """Poll ``executed_parts_reference_motions`` for the newest ring sample that
+    includes ``part_name`` and, if ``source`` is given (e.g. ``SOURCE_POLICY``),
+    matches that command source; return ``(sample, part_motion)``, or
+    ``(None, None)`` on timeout. ``settle`` is slept first so the per-tick ring has
+    time to pick up a command just sent.
+
+    The ``source`` filter matters on any robot/loopback with an active teleop
+    channel on this part (e.g. loopback's SpaceMouse teleops the left arm, per
+    ``configs/mmt/robots.yaml``): a teleop-sourced sample for the SAME part can land
+    in the ring AFTER the one echoing your own command, and taking the literal
+    newest entry (ignoring who sent it) would silently return the teleop's sample
+    instead of yours -- a real bug this function used to have. Pass
+    ``source=SOURCE_POLICY`` when checking the echo of a command YOU sent over the
+    API (never attributed as teleop)."""
+    time.sleep(settle)
+    start = time.time()
+    while time.time() - start < timeout:
+        status = env.zzk_client.receive_status()
+        motions = status.get("executed_parts_reference_motions") or []
+        for sample in reversed(motions):          # ring is oldest-first -> scan newest-first
+            if source is not None and sample.get("source") != source:
+                continue
+            motion = sample["part_motions"].get(part_name)
+            if motion is not None:
+                return sample, motion
+        time.sleep(poll)
+    return None, None
+
+
+def wait_position_idle(env, timeout, poll=0.05):
+    """Poll ZZK status until ``parts_position_command_running`` clears, or timeout.
+    Returns True if it went idle in time, False (and prints a FAIL) otherwise."""
+    start = time.time()
+    while time.time() - start < timeout:
+        if not env.zzk_client.receive_status().get("parts_position_command_running"):
+            return True
+        time.sleep(poll)
+    fail(f"position command did not report idle within {timeout:.1f}s.")
+    return False

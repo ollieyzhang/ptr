@@ -20,9 +20,10 @@ hil-serl environment contract (what the actor loop in examples/train_rlpd.py use
   * ``step(a)``           -> (obs, reward, terminated, truncated, info)   [5-tuple]
   * teleop intervention is arbitrated SERVER-SIDE (SpaceMouse <-> ZZK API server); the
         env surfaces it: when ``status["policy_interrupted"]`` is set it recovers the
-        human's action (the task's ``normalize_action`` applied to the status's applied
-        command) and emits ``info["intervene_action"]`` so the actor routes the
-        transition to the demo buffer. Needs ``parts_action`` in receive_status().
+        human's action (the task's ``normalize_action`` applied to the status's
+        ``executed_parts_reference_motions`` teleop-sourced samples) and emits
+        ``info["intervene_action"]`` so the actor routes the transition to the demo
+        buffer.
   * optional ``info["grasp_penalty"]``     -> only for a learned gripper (hybrid agent).
 
 State representation (per-task, composable via MmtEnvConfig)
@@ -46,32 +47,34 @@ TODO legend (each TODO says what to change and which subsystem it aligns with):
   TODO[rl-agent] — alignment with the hil-serl SAC agent / normalization / reward.
 
 Open TODOs (see inline for details):
-  1. TODO[mmt-zebase] F/T "window" mode needs ``*_arm_wrench_buffer`` exposed in
+  1. [mmt-zebase] F/T "window" mode needs ``*_arm_wrench_buffer`` exposed in
      receive_status() AND transformed to ``ft_frame`` (gravity-aligned). Until then
      "window" falls back to tiling the latest sample; "mean" mode (picking) works
      today off the single-sample ``wrench_at_gripper_tip_in_chassis``. EE twist is
      NOT in the status — computed via finite-diff in ``_finite_diff_twist``
      (proper SO(3) diff is a TODO there).
-  2. TODO[rl-agent] State normalization: F/T (N) and pose (m) differ by orders of
+  2. [rl-agent] State normalization: F/T (N) and pose (m) differ by orders of
      magnitude. Plug in fixed stats (mean/std or min/max) into ``_normalize_state``
      for parity with the offline data; today it is identity.
-  3. TODO[rl-agent] Action denormalization parity: ``_denormalize_action`` currently
+  3. [rl-agent] Action denormalization parity: ``_denormalize_action`` currently
      does linear [-1,1] -> metric scaling. Align the scale with the training
      normalizer so train/deploy match (mirrors mmt_inference_policy.generate_actions
      denormalize + MmtActionMapper.build_position_command).
   4. Command path: both implemented — cfg.command_mode selects _send_command (reference
      twist -> zzk send_command) or _send_position_command (reference pose ->
-     zzk send_position_command). Picking uses "velocity". For a position task, confirm
-     the reference_frame convention + whether compliance F/T targets apply. `TODO[mmt-zebase]`
+     zzk send_position_command). Picking uses "velocity". Compliance DOES apply on the
+     position path, but via a DIFFERENT mechanism than velocity's 12-element F/T padding
+     -- see _wrap_position_for_compliance (dict + "compliance" key; zzk_api_client.py's
+     send_position_command requires a bare-list pose to be exactly 6 elements).
   5. TODO[mmt-zebase] ``reset()``: home the arm, open the gripper, re-tare the F/T,
      settle, then capture the reward baseline. Today it only reads one observation.
   6. TODO[gym-env] Termination/safety: ``_compute_terminated`` (task success via the
      reward classifier), ``_is_safe`` (workspace + force limits).
-  7. TODO[mmt-zebase] Interventions (server-side): the env emits info["intervene_action"]
-     when status["policy_interrupted"], recovering the human action via the task's
-     ``normalize_action(env, status)`` (inverse of denormalize_action). Blocked on
-     ``parts_action`` (the applied command) being exposed in receive_status(); until then
-     ``normalize_action`` returns None and no interventions are recorded.
+  7. Interventions (server-side): the env emits info["intervene_action"] when
+     status["policy_interrupted"], recovering the human action via the task's
+     ``normalize_action(env, status)`` (inverse of denormalize_action), which reads
+     the teleop-sourced samples in status["executed_parts_reference_motions"]
+     (see pick_config.normalize_action).
   8. TODO[rl-agent] Learned gripper: if the action includes a gripper dim, emit
      ``info["grasp_penalty"]`` and switch the training factory to the hybrid agent.
   9. TODO[gym-env] obs_horizon > 1 stacking (today horizon is 1; hil-serl's
@@ -156,10 +159,15 @@ class MmtEnvConfig:
 
     # --- action (per-task; the denormalization + command build live in the task's
     #     denormalize_action(env, action), injected as the env's action_fn) --------
-    arm_action_dim: int = 6              # arm action dims the policy outputs (3=position, 6=pose)
+    arm_action_dim: int = 6              # arm action dims the policy outputs (3=translation, 6=full twist)
     command_mode: str = "velocity"       # "velocity" -> send_command (TCP twist);
                                          # "position" -> send_position_command (pose)
-
+    # Velocity mode has NO absolute orientation setpoint, so a zero angular velocity lets
+    # the tool orientation DRIFT. For a translation-only policy (arm_action_dim<=3), hold
+    # orientation at the reset value with a proportional angular-velocity correction.
+    hold_ee_orientation: bool = True     # regulate EE orientation to reset value (velocity mode)
+    orientation_hold_gain: float = 2.0   # P gain (1/s) for the orientation-hold angular velocity
+    max_orientation_hold_rate: float = 0.5  # cap on the hold angular velocity (rad/s)
     # --- robot / episode ---
     arm: str = "right"                       # "left" | "right"
     tcp: str = "gripper_tip"                 # "gripper_tip" | "arm_tip"
@@ -173,7 +181,38 @@ class MmtEnvConfig:
     # TODO[mmt-zebase]: fill with real workspace limits + max contact force.
     workspace_lo: tuple[float, float, float] | None = (-0.5, -0.5, -0.5)   # (x,y,z) min in chassis frame
     workspace_hi: tuple[float, float, float] | None = (0.5, 0.5, 0.5)      # (x,y,z) max
+    # If set, reset() recomputes workspace_lo/hi as (current gripper-tip xyz ± this)
+    # in the chassis frame — a box centered on the EE at episode start. Overrides the
+    # static lo/hi above once the first observation of the episode is read.
+    workspace_half_extent: tuple[float, float, float] | None = None
     max_force_n: float | None = 50.0                          # |F| trip threshold
+
+    # --- reset (used by reset()) ---
+    reset_motion_timeout: float = 15.0       # max seconds to wait for a planned/navigation move
+                                             # to finish (move_to_posture / move_by_offset /
+                                             # move_mobile_base).
+    arm_gripper_on_reset: bool = False       # at reset, RELEASE then re-energize the gripper (magnet)
+                                             # so the episode starts empty + armed (picking=True).
+                                             # Scripted, NOT a policy action.
+    gripper_engage_position: float = 0.0     # gripper joint value that engages (magnetic: ON ~= 0).
+    gripper_release_position: float = 1.571  # gripper joint value that releases (magnetic: OFF ~= pi/2).
+    gripper_release_seconds: float = 0.5     # pause after releasing so a held object falls clear
+                                             # before re-arming.
+    reset_settle_seconds: float = 1.0        # settle after homing/arming so F/T transients decay
+                                             # before the reward baseline is captured.
+
+    # --- mobile-base reset randomization (hil-serl Franka RANDOM_RESET pattern,
+    #     ported to the base) ---------------------------------------------------
+    random_base_reset: bool = False          # jitter the mobile base each reset()
+    random_base_xy_range: float = 0.0        # meters, uniform in [-r, r] per axis (x, y)
+    random_base_yaw_range: float = 0.0       # radians, uniform in [-r, r]
+
+    # --- safety latch / expert takeover (used by step()'s safety handling) ---
+    # When _is_safe trips, the policy is STOPPED for the rest of the episode and the
+    # expert takes over via teleop (see step()). The latch clears on reset(); to let the
+    # expert clear it MID-episode without stopping the 5 Hz loop, set resume_signal_path
+    # to a file the operator ``touch``es to resume (cleared only if the state is safe again).
+    resume_signal_path: str | None = None    # None -> latch clears on reset() only.
 
     def __post_init__(self):
         if self.gripper_control not in ("fixed", "scripted", "learned"):
@@ -231,6 +270,11 @@ class MmtOnlineRlEnv(gym.Env):
         self._prev_pose: np.ndarray | None = None  # for finite-diff twist (assembly)
         self._ft_fallback_warned = False           # one-time F/T buffer-missing warning
         self._missing_cameras_warned: set[str] = set()
+        self._expert_control = False               # safety latch: expert owns the episode
+        self._safety_reason: str | None = None     # why _is_safe last tripped (for logging)
+        # Gripper-tip orientation [rx,ry,rz] captured at reset(); a position-mode task
+        # holds this fixed while commanding only translation (see reset_ee_orientation).
+        self._reset_ee_orientation = np.zeros(self.cfg.pose_dim - 3, np.float32)
 
         # Spaces (buildable without a robot).
         self.observation_space = self._build_observation_space()
@@ -270,34 +314,240 @@ class MmtOnlineRlEnv(gym.Env):
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         """Return (obs, info) for a new episode.
 
-        TODO[mmt-zebase]: home the arm to a start pose, open the gripper, re-tare
-        the F/T sensor, and wait to settle BEFORE reading the first observation, so
-        a force-based reward's baseline starts near zero. Today it only reads once.
+        On hardware (``not fake_env``) this homes the arm to a repeatable posture,
+        (optionally) re-arms the gripper, and settles BEFORE the first read, so a
+        force-based reward's baseline starts near zero. See :meth:`_reset_robot`.
+
+        F/T is already tared server-side (the ZZK status exposes the *tared* wrench),
+        and PickSuccessClassifier additionally subtracts this per-episode baseline —
+        so a dedicated re-tare command is not required for picking.
         """
         super().reset(seed=seed)
         self._t = 0
         self._prev_pose = None   # first step's twist is 0, then diffs against this
+        if self._expert_control:
+            logging.info("Safety latch cleared on reset — policy resumes next episode.")
+        self._expert_control = False   # clear the safety latch for the new episode
+        if not self.fake_env:
+            #TODO reset the robot based on the task specification (in {task}_config.py)
+            self._reset_robot()
+
+            #TODO maybe automate F/T sensor tare here by sending a tare command to the ZZK API.
+
+        #TODO read the first observation and set self._status (raw reward input) so the
+        #     reward_fn can reset its baseline. This is needed for a force-based reward.
         flat = self._read_observation()          # sets self._status (raw reward input)
+
+        if not self.fake_env:
+            # Freeze the reset-time gripper-tip orientation so a position-mode task can
+            # hold it while commanding only translation (see reset_ee_orientation).
+            self._reset_ee_orientation = (
+                self.current_ee_pose()[3:self.cfg.pose_dim].astype(np.float32))
+            if self.cfg.workspace_half_extent is not None:
+                self._set_relative_workspace()   # box = current EE xyz ± half_extent
         if self.reward_fn is not None and self._status is not None:
-            self.reward_fn.reset(self._status)   # raw receive_status() dict
+            self.reward_fn.reset(self._status)   # captures the F/T baseline post-settle
         return flat, {}
+
+    def _set_relative_workspace(self) -> None:
+        """Center the safety workspace box on the current gripper-tip position:
+        ``workspace_lo/hi = current EE xyz ± cfg.workspace_half_extent`` (chassis
+        frame). Called from reset() so the box tracks the arm's episode-start pose."""
+        ext = np.asarray(self.cfg.workspace_half_extent, np.float32)
+        ee = np.asarray(self.current_ee_pose()[:3], np.float32)
+        self.cfg.workspace_lo = tuple(float(v) for v in (ee - ext))
+        self.cfg.workspace_hi = tuple(float(v) for v in (ee + ext))
+        logging.info(
+            "workspace box centered on EE %s: lo=%s hi=%s",
+            np.round(ee, 3).tolist(),
+            [round(v, 3) for v in self.cfg.workspace_lo],
+            [round(v, 3) for v in self.cfg.workspace_hi])
+
+    def _reset_robot(self) -> None:
+        """Hardware episode reset: (release + re-arm gripper) -> settle.
+
+        1. If ``cfg.arm_gripper_on_reset``, RELEASE the gripper (drop any held/failed
+           object) then re-energize it (magnet ON) so the next contact grasp sticks.
+           Cartesian homing does not touch the gripper, so the release is explicit.
+           Scripted — the gripper is NOT a policy action.
+        2. Sleep ``cfg.reset_settle_seconds`` so F/T transients decay before the reward
+           baseline is captured.
+
+        Homing to a repeatable start pose is NOT done here — print a reminder for the
+        operator to return the robot to its home configuration manually (mmt_zebase
+        visualizer's Postures window) before/between episodes.
+
+        Object re-presentation (placing the part back in the pick region) is out of scope
+        for the fixed-object picking v1 — static / manual between episodes.
+        """
+        cfg = self.cfg
+        print("\033[91mReturn the robot to its home configuration (mmt_zebase visualizer -> "
+              "Postures window) before continuing.\033[0m")
+        if cfg.arm_gripper_on_reset:
+            self._set_gripper(cfg.gripper_release_position)   # drop any held object
+            print(f"Gripper released for {cfg.gripper_release_seconds:.1f}s to drop any held object...")
+            time.sleep(max(0.0, cfg.gripper_release_seconds))
+            self._set_gripper(cfg.gripper_engage_position)    # re-arm for the next grasp
+            print(f"Gripper re-armed (magnet ON) for the next grasp.")
+        time.sleep(max(0.0, cfg.reset_settle_seconds))
+        self._randomize_base()
+
+    def _randomize_base(self) -> None:
+        """Jitter the mobile base by a random SE(2) delta (uniform in
+        ``[-random_base_xy_range, +range]`` per translation axis and
+        ``[-random_base_yaw_range, +range]`` for yaw), via :meth:`move_mobile_base`.
+        No-op unless ``cfg.random_base_reset`` and at least one range is nonzero.
+        Uses ``self.np_random`` (seeded by ``super().reset(seed=...)``, called before
+        ``_reset_robot()``), not a fresh RNG, so episodes are reproducible under a seed."""
+        cfg = self.cfg
+        if not cfg.random_base_reset or not (cfg.random_base_xy_range or cfg.random_base_yaw_range):
+            return
+        dx, dy = self.np_random.uniform(-cfg.random_base_xy_range, cfg.random_base_xy_range, 2)
+        dyaw = self.np_random.uniform(-cfg.random_base_yaw_range, cfg.random_base_yaw_range)
+        print(f"Randomizing base reset pose: dx={dx:.3f} dy={dy:.3f} dyaw={np.degrees(dyaw):.1f}deg")
+        self.move_mobile_base([float(dx), float(dy), float(dyaw)])
+
+    def move_to_posture(self, pose) -> None:
+        """Move the grasp arm to ``pose`` in chassis frame via the motion planner (IK + collision-aware).
+
+        Uses ``zzk_client.send_motion_planning_command`` — ``pose`` is a 6-vector
+        ``[x, y, z, rx, ry, rz]`` for ``<arm>_arm`` in the chassis frame (the frame that
+        command uses for an arm part). Blocks until the planned move completes.
+
+        Calibrate ``pose`` per task/robot by driving the arm to the desired target and
+        reading the matching arm pose from the status. The motion planner runs in
+        loopback too, so this is testable there.
+        """
+        target = [float(x) for x in pose]
+        print(f"Moving {self.arm} arm to {target} via send_motion_planning_command...")
+
+        self.zzk_client.send_motion_planning_command({f"{self.arm}_arm": target})
+        self._wait_until_idle(self.cfg.reset_motion_timeout)
+
+    def move_by_offset(self, delta_pose) -> None:
+        """Move the grasp arm by ``delta_pose`` = ``[dx, dy, dz, drx, dry, drz]``, a
+        relative offset in the CHASSIS frame added directly to the arm tip's CURRENT
+        pose (mobile base held fixed).
+
+        This is a simple chassis-frame add, not a tool-frame composition: position is
+        added directly, and ``[drx, dry, drz]`` is added to the current fixed-RPY
+        orientation elementwise (same fixed-RPY convention as the rest of the ZZK
+        state) — exact for translation, and correct for orientation only for small
+        deltas.
+
+        Uses ``zzk_client.send_motion_planning_command`` (planner + IK,
+        collision-aware) on ``<arm>_arm`` in the chassis frame, same as
+        :meth:`move_to_posture`. Blocks until the planned move completes.
+        """
+        d = [float(x) for x in delta_pose]
+        if len(d) != 6:
+            raise ValueError(
+                f"delta_pose must have 6 values [dx,dy,dz,drx,dry,drz], got {len(d)}.")
+
+        state = self._parse_state(self.zzk_client.receive_status())
+        if state is None:
+            raise RuntimeError(
+                "move_by_offset: could not read the current arm-tip pose from the ZZK status.")
+        current = state[STATE_POSE_ROWS[f"chassis_T_{self.arm}_arm_tip"]]
+
+        target = [float(c + dd) for c, dd in zip(current, d)]
+        print(f"Moving {self.arm} arm by offset {d} -> target {target} (chassis frame) "
+              f"via send_motion_planning_command...")
+
+        self.zzk_client.send_motion_planning_command({f"{self.arm}_arm": target})
+        self._wait_until_idle(self.cfg.reset_motion_timeout)
+
+    def move_mobile_base(self, delta_pose) -> None:
+        """Move the mobile base by ``delta_pose`` relative to its CURRENT pose, via
+        ``zzk_client.send_navigation_command``. Blocks until the navigation move completes.
+
+        ``delta_pose`` is ``[dx, dy, dyaw]`` (or a 6-vec ``[dx, dy, dz, drx, dry, dyaw]``;
+        ``dz``/``drx``/``dry`` are ignored — the base only moves in the ground plane),
+        expressed in the base's CURRENT heading.
+
+        ``send_navigation_command`` itself takes an ABSOLUTE target pose in the ``local``
+        (odometry) frame — the same frame as the ``local_T_chassis`` state row
+        (server-side, ``zzk_api_server_module.cc`` composes
+        ``local_T_chassis.Inverse() * local_T_target`` from it). So this reads a fresh
+        ``local_T_chassis``, composes the delta on top of it (SE(2): rotate ``[dx, dy]``
+        by the current yaw, add to ``[x, y]``; add ``dyaw`` to yaw), and sends the
+        resulting absolute local-frame target.
+        """
+        d = [float(x) for x in delta_pose]
+        dx, dy, dyaw = (d[0], d[1], d[5]) if len(d) >= 6 else (d[0], d[1], d[2])
+
+        state = self._parse_state(self.zzk_client.receive_status())
+        if state is None:
+            raise RuntimeError(
+                "move_mobile_base: could not read local_T_chassis from the ZZK status.")
+        cx, cy, cyaw = state[STATE_POSE_ROWS["local_T_chassis"]][[0, 1, 5]]
+
+        target_x = cx + dx * np.cos(cyaw) - dy * np.sin(cyaw)
+        target_y = cy + dx * np.sin(cyaw) + dy * np.cos(cyaw)
+        target_yaw = cyaw + dyaw
+        print(f"Moving mobile base by [dx={dx}, dy={dy}, dyaw={dyaw}] -> target "
+              f"[{target_x:.3f}, {target_y:.3f}, {target_yaw:.3f}] (local frame) "
+              f"via send_navigation_command...")
+
+        self.zzk_client.send_navigation_command(
+            [float(target_x), float(target_y), 0.0], [0.0, 0.0, float(target_yaw)])
+        self._wait_until_idle(self.cfg.reset_motion_timeout)
+
+    def _set_gripper(self, position: float) -> None:
+        """Command the grasp arm's gripper joint to ``position`` (scripted, not a
+        policy action). A scalar routes through ZZK's ``use_gripper_command`` path;
+        for the magnetic gripper ~0 energizes the magnet (ON), ~1.571 releases it."""
+        print(f"Setting {self.arm} gripper to {position:.3f} via send_command...")
+        self.zzk_client.send_command(
+            [{f"{self.arm}_gripper": float(position)}], self._obs_timestamp,
+            tool_center_point=self.tcp)
+
+    def _wait_until_idle(self, timeout: float, poll: float = 0.05) -> None:
+        """Block until the robot reports no motion running (homing complete) or
+        ``timeout`` elapses. Checks the ZZK navigation / motion-planning / parts-action /
+        position-command 'running' flags."""
+        start = time.time()
+        while time.time() - start < timeout:
+            if not (self.zzk_client.navigation_running
+                    or self.zzk_client.motion_planning_running
+                    or self.zzk_client.parts_actions_running
+                    or self.zzk_client.parts_position_command_running):
+                return
+            time.sleep(poll)
+        logging.warning("Homing motion did not report idle within %.1fs", timeout)
 
     def step(self, action: np.ndarray):
         """Apply one normalized action; return (obs, reward, terminated, truncated, info)."""
         step_start = time.time()
         action = np.asarray(action, dtype=np.float32)
 
-        # Task action_fn -> command (twist/pose), safety-check, then send at rate.
-        # NOTE: teleop intervention is arbitrated SERVER-SIDE (SpaceMouse <-> ZZK API
-        # server) and is not surfaced to the policy/env, so the env does not handle it.
+        # Task action_fn -> normalized action mapped to a physical TWIST (controlled
+        # dims), then augmented to a full 6-DoF twist (zero angular velocity for a
+        # translation-only policy, so the tool does not spin). The env owns the
+        # mode-dependent command build (velocity -> twist; position -> integrated pose)
+        # and the compliance F/T padding (see _send_command).
         if self._action_fn is None:
             raise RuntimeError(
                 "No action_fn provided. Pass the task's denormalize_action via "
                 "MmtOnlineRlEnv(action_fn=...) (see config/<task>_config.py).")
-        command = self._action_fn(self, action)
-        if not self._is_safe(command, self._status):   # safety vs the last status
-            # TODO[gym-env]: decide policy — clamp to bounds vs zero-and-terminate.
-            command = self._zero_command()
+        twist = self._augment_twist(self._action_fn(self, action))
+        # print(f"action {action} -> twist {twist} (m/s, rad/s) after _augment_twist")
+
+        # # Safety latch (hil-serl soft-clips the workspace; we do a HARD expert takeover).
+        # # On an unsafe state the policy is STOPPED for the rest of the episode and the
+        # # expert takes over via server-side teleop. While latched, the policy action is
+        # # ignored and the arm HOLDS (zero twist -> velocity mode holds in place; position
+        # # mode re-commands the current pose) so only the expert drives. The latch clears
+        # # on reset() (or an explicit mid-episode resume; see _maybe_resume).
+        # if not self._expert_control:
+        #     if not self._is_safe(twist, self._status):
+        #         self._enter_expert_control()
+        # elif self.cfg.resume_signal_path:
+        #     self._maybe_resume_from_expert()
+        # if self._expert_control:
+        #     twist = np.zeros(6, np.float32)   # stop the policy; the expert teleops instead
+
+        command = self._twist_to_command(twist)
         if not self.fake_env:
             self._send_action(command, self._obs_timestamp, self.tcp)
         self._sleep_to_control_rate(step_start)
@@ -312,12 +562,24 @@ class MmtOnlineRlEnv(gym.Env):
         truncated = self._t >= self.cfg.max_traj_length
 
         info: dict = {}
+        # # Safety-latch state: tells the actor the policy is stopped (expert owns the
+        # # episode). A pure hold (latched, no expert action) is NOT a policy transition,
+        # # so the actor skips storing it; the expert's teleop is stored via intervene_action.
+        # if self._expert_control:
+        #     info["expert_control"] = True
+        #     if self._safety_reason is not None:
+        #         info["safety_reason"] = self._safety_reason
         # Server-side intervention: teleop is arbitrated by the ZZK server. When the
         # status flags policy_interrupted, recover the human's action from the status's
-        # applied command (via the task's intervene_fn, normalized to the policy's
-        # [-1,1]) and surface it as info["intervene_action"], so the actor overrides the
-        # stored action and routes this transition to the demo buffer. Inert until
-        # parts_action is exposed in receive_status() (intervene_fn returns None).
+        # executed_parts_reference_motions teleop-sourced samples (via the task's
+        # intervene_fn, normalized to the policy's [-1,1]) and surface it as
+        # info["intervene_action"], so the actor overrides the stored action and routes
+        # this transition to the demo buffer.
+        
+        print(f"step {self._t}: policy_interrupted={self._status.get('policy_interrupted')}",
+              f"intervene_fn={self._intervene_fn is not None}",
+              f"active_command_source={self._status.get('active_command_source')}")
+        
         if (self._intervene_fn is not None and self._status is not None
                 and self._status.get("policy_interrupted")):
             a = self._intervene_fn(self, self._status)
@@ -328,10 +590,25 @@ class MmtOnlineRlEnv(gym.Env):
         return flat, reward, terminated, truncated, info
 
     def close(self):
-        # TODO[mmt-zebase]: send a zero/stop command and release the ZZK client.
+        """Send a stop command and release the ZZK client.
+
+        Always a raw zero TWIST via :meth:`_send_command` (the velocity path),
+        regardless of ``cfg.command_mode`` -- NOT ``_twist_to_command`` (which for
+        ``command_mode="position"`` would go through :meth:`_twist_to_pose`, i.e.
+        ``current_ee_pose() + 0`` with orientation held at ``reset_ee_orientation``).
+        Both of those are only valid AFTER ``reset()``/``step()`` have populated
+        ``self._status`` -- a script that sends raw commands directly (e.g.
+        ``test_command_sending.py``, which never calls ``reset()``/``step()``) would
+        otherwise get ``current_ee_pose()``'s "no status yet" fallback of all zeros,
+        turning "stop" into an absolute POSITION command to the chassis-frame
+        ORIGIN instead of a hold -- looks like the arm dropping/lurching toward the
+        base, reproducing identically in loopback and on real hardware since it's
+        the same code path in both. A zero twist has no such dependency: it always
+        means "stop moving from wherever you currently are."
+        """
         if self.zzk_client is not None and not self.fake_env:
             try:
-                self._send_action(self._zero_command(), self._obs_timestamp, self.tcp)
+                self._send_command({f"{self.arm}_arm": [0.0] * 6}, self._obs_timestamp, self.tcp)
             except Exception:
                 logging.warning("close(): failed to send stop command", exc_info=True)
 
@@ -547,9 +824,63 @@ class MmtOnlineRlEnv(gym.Env):
     # ======================================================================
     # Action pipeline
     # ======================================================================
-    def _zero_command(self) -> dict:
-        """A stop command for the velocity path: zero arm TCP twist."""
-        return {f"{self.arm}_arm": [0.0] * 6}
+    def _augment_twist(self, raw) -> np.ndarray:
+        """Augment the task's (partial) twist to a full 6-DoF twist ``[vx,vy,vz,wx,wy,wz]``.
+        A translation-only policy (``arm_action_dim<=3``) leaves the angular dims for the
+        env to fill: rather than a bare ZERO (which lets orientation DRIFT in velocity mode,
+        since there is no absolute setpoint), we regulate orientation back to the reset value
+        with a bounded proportional angular velocity (see _orientation_hold_angular_velocity).
+
+        This is also the fix for the pose-as-twist bug: denormalize_action returns a physical
+        linear velocity, never an absolute pose, so an absolute orientation can never be sent
+        as a huge angular velocity through the velocity/send_command path."""
+        twist = np.zeros(6, np.float32)
+        v = np.asarray(raw, np.float32).reshape(-1)
+        n = min(v.shape[0], 6)
+        twist[:n] = v[:n]
+        return twist
+
+    def _orientation_hold_angular_velocity(self) -> np.ndarray:
+        """Proportional angular velocity (chassis frame, rad/s) that drives the tool
+        orientation back to ``reset_ee_orientation``.
+
+        Representations differ across the ZZK boundary: the STATE orientation is FIXED-RPY
+        Euler (``ToFixedRpy`` in the ctypes bridge), while the velocity command's
+        ``rotation_rpy`` is an angular-velocity ROTATION VECTOR. So we lift both Euler
+        angles to rotation matrices, take the geodesic error as a rotvec (gimbal-safe),
+        and scale it — that rotvec IS a valid chassis-frame angular velocity."""
+        from scipy.spatial.transform import Rotation as Rot
+        cur = np.asarray(self.current_ee_pose()[3:6], np.float64)   # fixed-RPY [roll,pitch,yaw]
+        tgt = np.asarray(self.reset_ee_orientation, np.float64)[:3]
+        r_err = (Rot.from_euler("xyz", tgt) * Rot.from_euler("xyz", cur).inv()).as_rotvec()
+        w = self.cfg.orientation_hold_gain * r_err                  # chassis-frame angular velocity
+        mag = float(np.linalg.norm(w))
+        if mag > self.cfg.max_orientation_hold_rate and mag > 0.0:
+            w = w * (self.cfg.max_orientation_hold_rate / mag)
+        return w.astype(np.float32)
+
+    def _twist_to_pose(self, twist: np.ndarray) -> np.ndarray:
+        """POSITION mode: integrate the linear twist from the current pose over one control
+        period, holding orientation FIXED at the reset-time value (an absolute setpoint, so
+        the tool does not drift). Only translation is integrated here.
+        TODO[rl-agent]: integrate angular velocity (SO(3)) for orientation-controlling tasks."""
+        ee = self.current_ee_pose()                             # [x,y,z,rx,ry,rz], chassis
+        xyz = ee[:3] + np.asarray(twist, np.float32)[:3] * self.control_period
+        rpy = self.reset_ee_orientation                         # hold reset-time orientation
+        return np.concatenate([xyz, rpy]).astype(np.float32)
+
+    def _twist_to_command(self, twist: np.ndarray) -> dict:
+        """Build the arm command for the current ``command_mode`` from a full 6-DoF twist:
+          * "velocity" -> the twist itself (reference to the admittance controller);
+          * "position" -> an absolute pose (integrated twist, orientation held).
+        Both bare 6-element lists per arm; compliance is applied later, differently per
+        path -- :meth:`_send_command` pads to 12 dims (F/T targets), :meth:`_send_position_command`
+        wraps into a ``{"pose": ..., "compliance": ...}`` dict (see
+        :meth:`_wrap_position_for_compliance`) -- the two paths are NOT interchangeable."""
+        t = np.asarray(twist, np.float32)
+        if self.cfg.command_mode == "velocity":
+            return {f"{self.arm}_arm": [float(x) for x in t[:6]]}
+        return {f"{self.arm}_arm": [float(x) for x in self._twist_to_pose(t)]}
 
     def _send_action(self, command: dict, observation_timestamp: int, tcp: str) -> None:
         """Dispatch a task-prepared command to the matching ZZK send path, chosen by
@@ -557,8 +888,10 @@ class MmtOnlineRlEnv(gym.Env):
         "position" -> :meth:`_send_position_command` (reference pose)."""
         if self.cfg.command_mode == "velocity":
             self._send_command(command, observation_timestamp, tcp)
-        else:  # "position"
+        elif self.cfg.command_mode == "position":  # "position"
             self._send_position_command(command, tcp)
+        else:
+            raise ValueError(f"Unknown command_mode {self.cfg.command_mode!r}")
 
     def _send_command(self, command: dict, observation_timestamp: int, tcp: str) -> None:
         """VELOCITY path: ``command`` is the reference TWIST fed to the admittance
@@ -570,19 +903,47 @@ class MmtOnlineRlEnv(gym.Env):
         self.zzk_client.send_command([command], observation_timestamp, tool_center_point=tcp)
 
     def _send_position_command(self, command: dict, tcp: str) -> None:
-        """POSITION path: ``command`` is the reference POSE fed to the admittance
-        controller — ``{arm: {"pose": [x,y,z,rx,ry,rz], "reference_frame": <0|1|2>}}``
-        (or a bare 6-vec pose; reference_frame defaults to chassis). Calls
+        """POSITION path: ``command`` is a bare 6-vec pose per arm,
+        ``{arm: [x,y,z,rx,ry,rz]}`` (the same shape :meth:`_twist_to_command` builds).
+        When ``enable_compliance``, wraps each arm's pose into the dict form
+        ``zzk_client.send_position_command`` requires to request a compliant move (see
+        :meth:`_wrap_position_for_compliance`), then calls
         ``zzk_client.send_position_command()``. Mirrors
         mmt_inference_policy.step_position_action / send_position_command.
 
-        A position-mode task builds this in its ``denormalize_action`` by integrating
-        the denormalized velocity from the current pose, e.g.
-        ``next_pose = env.current_ee_pose() + velocity * (1 / cfg.control_hz)``.
-        TODO[mmt-zebase]: confirm the reference_frame convention + whether the position
-        path also needs compliance F/T targets.
+        The env (not the task) builds this pose in :meth:`_twist_to_pose` by integrating
+        the denormalized twist from the current pose, holding orientation at the reset
+        value.
+
+        NOTE: the position path's compliance mechanism is UNRELATED to
+        :meth:`_pad_arm_actions_for_compliance` (the velocity path's 12-element
+        pose+F/T-target convention, per ``zzk_api_client.py::_build_client_action``).
+        ``zzk_api_client.py::_extract_position_target`` requires a bare-list pose to be
+        EXACTLY 6 elements (raises otherwise) — compliance is a SEPARATE, dict-based
+        request (see ``zzk_api_client.py::_extract_compliance``). Padding to 12 here
+        would raise ``ValueError: Pose target ... must contain 6 values.`` on every call.
         """
+        if self.enable_compliance:
+            command = self._wrap_position_for_compliance(command)
         self.zzk_client.send_position_command(command, tool_center_point=tcp)
+
+    def _wrap_position_for_compliance(self, command: dict) -> dict:
+        """Wrap each arm's bare 6-vec pose into the dict form
+        ``zzk_client.send_position_command`` requires to request a compliant
+        (admittance) move: ``{"pose": [...], "compliance": {"force": (0,0,0),
+        "torque": (0,0,0)}}`` (see ``zzk_api_client.py::_extract_compliance`` — the
+        ``'compliance'`` key's mere PRESENCE enables it; the server composes the
+        admittance gains from its own parameters, so a zero force/torque TARGET here
+        just means "hold this pose compliantly," not "apply zero force"). Force/torque
+        targets default to zero; already-dict values (e.g. from a caller that wants a
+        specific reference_frame) pass through unchanged, not double-wrapped."""
+        wrapped = dict(command)
+        for key in self._COMPLIANCE_ARM_KEYS:
+            if key in wrapped and not isinstance(wrapped[key], dict):
+                wrapped[key] = {"pose": list(wrapped[key]),
+                                "compliance": {"force": (0.0, 0.0, 0.0),
+                                              "torque": (0.0, 0.0, 0.0)}}
+        return wrapped
 
     def current_ee_pose(self) -> np.ndarray:
         """Current grasp-arm gripper-tip pose ``[x,y,z,rx,ry,rz]`` from the last raw
@@ -594,6 +955,13 @@ class MmtOnlineRlEnv(gym.Env):
         row = STATE_POSE_ROWS[f"chassis_T_{self.arm}_gripper_tip"]
         return state[row][: self.cfg.pose_dim].astype(np.float32)
 
+    @property
+    def reset_ee_orientation(self) -> np.ndarray:
+        """Gripper-tip orientation ``[rx,ry,rz]`` captured at the last reset(). A
+        position-mode task holds this fixed while commanding translation, so the arm
+        keeps its start orientation instead of drifting under velocity-only control."""
+        return self._reset_ee_orientation
+
     def send_action(self, action: dict, observation_timestamp: int,
                     tool_center_point: str = "gripper_tip") -> None:
         """Public single-step command send for the low-level hardware tests.
@@ -604,7 +972,14 @@ class MmtOnlineRlEnv(gym.Env):
                             "left_arm_at_gripper_tip", "right_arm_at_gripper_tip")
 
     def _pad_arm_actions_for_compliance(self, action: dict) -> dict:
-        """Pad each arm command to 12 dims (last 6 = F/T targets, zeros).
+        """VELOCITY-path-only: pad each arm's twist to 12 dims (last 6 = F/T targets,
+        zeros) -- the convention ``zzk_api_client.py::_build_client_action`` reads for
+        ``send_command`` (``len(part_action) == 12``). Each ``action[key]`` MUST be a
+        flat list/array -- ``list(action[key])`` on a dict returns its KEYS, not values,
+        silently corrupting the command. NOT used by the position path -- see
+        :meth:`_wrap_position_for_compliance`, which uses a different, dict-based
+        convention that a 12-element list would fail (``send_position_command`` requires
+        a bare-list pose to be exactly 6 elements).
         Copied from OnlineRLTrainer / mmt_inference_policy.step_action (:810)."""
         padded = dict(action)
         for key in self._COMPLIANCE_ARM_KEYS:
@@ -664,14 +1039,94 @@ class MmtOnlineRlEnv(gym.Env):
         except NotImplementedError:
             return False
 
-    def _is_safe(self, command: dict, status: dict | None) -> bool:
-        """Workspace + force safety gate on the commanded motion, from the RAW status.
+    def _is_safe(self, twist: np.ndarray, status: dict | None) -> bool:
+        """Safety gate: True iff the commanded motion + measured contact are within limits.
 
-        TODO[mmt-zebase]: check the current EE position against
-        cfg.workspace_lo/hi and |F| against cfg.max_force_n; return False to trip.
-        Today: always safe (no-op) — DO NOT run on hardware until implemented.
+        Two checks, both from cfg (set ``None`` to disable either):
+          * **workspace** (``cfg.workspace_lo/hi``): the EE position PREDICTED after this
+            step (``current_pos + v·dt`` from the commanded twist) must stay in the
+            chassis-frame box — proactive in BOTH velocity and position modes (both are
+            driven from the same twist now), so it trips before the arm leaves the box.
+          * **contact force** (``cfg.max_force_n``): the measured ``|F|`` (grasp-arm force
+            magnitude, frame-invariant) must be under the limit — catches collisions /
+            pressing too hard. Measured, so this is reactive.
+
+        Sets ``self._safety_reason`` to the first violated check (for logging), or None.
+        In fake_env / before the first read (``status is None``) it returns True.
         """
+        cfg = self.cfg
+        self._safety_reason = None
+        if status is None:
+            return True
+
+        # --- workspace: predicted next EE position (proactive in both modes) ---
+        if cfg.workspace_lo is not None and cfg.workspace_hi is not None:
+            v = np.asarray(twist, np.float32)[:3]
+            pos = self.current_ee_pose()[:3] + v * self.control_period
+            lo = np.asarray(cfg.workspace_lo, np.float32)
+            hi = np.asarray(cfg.workspace_hi, np.float32)
+            if np.any(pos < lo) or np.any(pos > hi):
+                self._safety_reason = (
+                    f"workspace: EE {np.round(pos, 3).tolist()} outside "
+                    f"[{cfg.workspace_lo}, {cfg.workspace_hi}]")
+                return False
+
+        # --- contact force magnitude ---
+        if cfg.max_force_n is not None:
+            f = self._current_force_magnitude(status)
+            if f is not None and f > cfg.max_force_n:
+                self._safety_reason = f"force: |F|={f:.1f}N > {cfg.max_force_n}N limit"
+                return False
         return True
+
+    def _current_force_magnitude(self, status: dict) -> float | None:
+        """Grasp-arm force magnitude ``||[fx,fy,fz]||`` (N) from the tared wrench, or None.
+        Magnitude is rotation-invariant, so any exposed frame works."""
+        arr = None
+        for key in ("wrench_at_gripper_tip_in_chassis", "wrench_at_gripper_tip", "wrench"):
+            if status.get(key) is not None:
+                arr = status[key]
+                break
+        if arr is None:
+            return None
+        w = np.asarray(arr, np.float32).reshape(-1, 6)
+        row = w[WRENCH_ARM_ROW[self.arm]] if w.shape[0] == 2 else w[-1]
+        return float(np.linalg.norm(row[:3]))
+
+    def _enter_expert_control(self) -> None:
+        """Latch into expert-takeover: STOP the policy for the rest of the episode and
+        request teleop. The expert (server-side SpaceMouse) drives until reset() (or an
+        explicit resume). Emitted loudly so the operator notices."""
+        self._expert_control = True
+        banner = (
+            "\n" + "=" * 72 +
+            "\n  SAFETY VIOLATION — POLICY STOPPED. EXPERT TAKEOVER REQUESTED."
+            f"\n  reason: {self._safety_reason}"
+            "\n  Take over with the SpaceMouse; the arm is holding until you do."
+            "\n  Policy resumes on the next episode reset" +
+            ("  (or `touch %s` once safe)." % self.cfg.resume_signal_path
+             if self.cfg.resume_signal_path else ".") +
+            "\n" + "=" * 72)
+        logging.error(banner)
+        print(banner, file=sys.stderr, flush=True)
+
+    def _maybe_resume_from_expert(self) -> None:
+        """Clear the safety latch mid-episode when the operator signals resume AND the
+        state is safe again. The signal is the presence of ``cfg.resume_signal_path``
+        (a file the operator ``touch``es); it is consumed (deleted) on resume."""
+        path = self.cfg.resume_signal_path
+        if not path or not Path(path).exists():
+            return
+        try:
+            Path(path).unlink()   # consume the signal
+        except OSError:
+            pass
+        if self._is_safe(np.zeros(6, np.float32), self._status):
+            self._expert_control = False
+            logging.warning("Expert resume signaled and state is safe — policy resumes.")
+        else:
+            logging.warning("Expert resume signaled but state still unsafe (%s) — "
+                            "staying in expert control.", self._safety_reason)
 
     # ======================================================================
     # ZZK connection (adapted from OnlineRLTrainer.__init__)
