@@ -9,21 +9,22 @@ tolerances) is a FIXED, safe default -- not a CLI flag -- and is printed to the 
 as part of each phase's confirmation prompt, so what's about to happen is always visible
 before it happens:
 
-  1. twist       — send_command: small chassis-frame delta twists on ONE arm, per axis
-                   (orientation then position), oscillating +/- back to start.
-  2. position    — send_position_command: the SAME per-axis oscillation trajectory as
-                   phase 1 (orientation axes then position axes, +delta then back to
-                   the baseline pose, each leg sent STEPS_PER_LEG times), but as
-                   absolute-pose targets instead of twists -- so BOTH position and
-                   orientation tracking get verified, not just one axis. The env always
-                   connects with enable_compliance=True, so env._send_position_command
-                   wraps each pose into a compliant request (see
-                   MmtOnlineRlEnv._wrap_position_for_compliance).
-  3. navigation  — send_navigation_command (via MmtOnlineRlEnv.move_mobile_base): the
-                   fixed 4-move square, then rotate in place +30deg then -30deg (both
-                   directions).
-  4. gripper     — send_command's scalar gripper path: release then re-engage, reading
-                   back {arm}_gripper_position to confirm it actually moved.
+  1. twist          — send_command: small chassis-frame delta twists on ONE arm, per axis
+                      (orientation then position), oscillating +/- back to start.
+  2. position       — send_position_command: the SAME per-axis oscillation trajectory as
+                      phase 1 (orientation axes then position axes, +delta then back to
+                      the baseline pose, each leg sent STEPS_PER_LEG times), but as
+                      absolute-pose targets instead of twists -- so BOTH position and
+                      orientation tracking get verified, not just one axis. The env always
+                      connects with enable_compliance=True, so env._send_position_command
+                      wraps each pose into a compliant request (see
+                      MmtOnlineRlEnv._wrap_position_for_compliance). Moves to each target
+                      as fast as possible then holds.
+  3. navigation     — send_navigation_command (via MmtOnlineRlEnv.move_mobile_base): the
+                      fixed 4-move square, then rotate in place +30deg then -30deg (both
+                      directions).
+  4. gripper        — send_command's scalar gripper path: release then re-engage, reading
+                      back {arm}_gripper_position to confirm it actually moved.
 
 After each of phases 1-3, reads back mmt_zebase's ZzkApiStatus v5 executed-reference-
 motion feedback (``executed_parts_reference_motions``) and prints the echoed value next
@@ -110,13 +111,13 @@ def echo_deltas(rate):
 ECHO_TOL = 0.01      # max |echoed - sent| before FAIL (shared: m for position axes, rad for orientation axes)
 ECHO_TIMEOUT = 3.0   # seconds to wait for a fresh echo / idle
 
-# Phase 3 (navigation): a fixed square, then rotate in place +/-30 deg (two directions).
+# Phase 4 (navigation): a fixed square, then rotate in place +/-30 deg (two directions).
 NAV_SQUARE_MOVES = [(0.3, 0.0, 0.0), (0.0, 0.3, 0.0), (-0.3, 0.0, 0.0), (0.0, -0.3, 0.0)]
 NAV_ROTATION_DEG = 30.0
 NAV_POS_TOL = 0.05        # max allowed position error (m)
 NAV_YAW_TOL_DEG = 5.0     # max allowed yaw error (degrees)
 
-# Phase 4 (gripper).
+# Phase 5 (gripper).
 GRIPPER_TOL = 0.1        # max |reached - target| before FAIL
 GRIPPER_TIMEOUT = 2.0    # seconds to wait for the gripper to reach each target
 
@@ -192,7 +193,13 @@ def confirm(args, prompt):
 # ---------------------------------------------------------------------------
 def send_leg(env, arm, tcp, axis_idx, axis_name, value, steps, rate, log):
     """Send `steps` twist commands with `value` on one axis; zero elsewhere.
-    After the last send, read back the echoed twist and compare."""
+    After the last send, read back the echoed twist and compare.
+
+    Also reads back the REAL executed chassis_V_tcp after EVERY send (not just
+    once at the end of the leg) and logs it as this row's `echoed` value --
+    mirrors send_position_leg's per-step `_current_full_pose` readback, and is
+    what plot_command_sending.py needs to draw a dense actual-twist curve
+    instead of a single end-of-leg point."""
     arm_key = f"{arm}_arm"
     period = 1.0 / rate
 
@@ -204,9 +211,21 @@ def send_leg(env, arm, tcp, axis_idx, axis_name, value, steps, rate, log):
         obs = env.get_observation()
         ts = obs["timestamp"]
         print(f"observed timestamp={ts:.3f}  sending {arm_key} twist {np.round(vec, 4).tolist()} ")
+        t_send = time.time()
         env._send_command({arm_key: vec}, ts, tcp)
-        log.row("twist", "send", part=arm_key, axis=axis_name, sent=vec)
-        time.sleep(period)
+
+        # Real-time readback: same ring/source filter as the end-of-leg check
+        # below, but polled every step with a budget capped well under the
+        # control period so it can't blow the loop's rate.
+        _, motion = latest_reference_motion(env, arm_key, timeout=min(0.5 * period, 0.1),
+                                            poll=0.02, source=SOURCE_POLICY)
+        echoed = (np.asarray(motion["chassis_V_tcp"], np.float32)
+                  if motion is not None and motion["chassis_V_tcp"] is not None else None)
+        log.row("twist", "send", part=arm_key, axis=axis_name, sent=vec, echoed=echoed)
+
+        elapsed = time.time() - t_send
+        if elapsed < period:
+            time.sleep(period - elapsed)
 
     sent = np.zeros(6, np.float32)
     sent[axis_idx] = value
@@ -284,19 +303,50 @@ def linear_reference_trajectory(start, end, steps):
     return [start + step_vec * (i + 1) for i in range(steps)]
 
 
-def send_position_leg(env, part_name, axis_name, start, end, steps, rate, log):
+def _check_leg_echo(env, part_name, axis_name, phase, target, log):
+    """Shared tail of send_position_leg: read back the reference-motion echo ONCE
+    after a leg finishes and confirm the echoed ``chassis_T_tcp_reference`` matches
+    the leg's final waypoint (``target``, all 6 dims, so BOTH position and
+    orientation axes are checked, not just whichever axis this leg moved) and that
+    ``chassis_V_tcp`` stays None (pose-sourced, not velocity-sourced)."""
+    _, motion = latest_reference_motion(env, part_name, timeout=ECHO_TIMEOUT, source=SOURCE_POLICY)
+    if motion is None:
+        fail(f"{phase} echo ({axis_name}): no executed_parts_reference_motions sample "
+             f"for '{part_name}' arrived within {ECHO_TIMEOUT}s.")
+        log.row(phase, "echo", part=part_name, axis=axis_name, sent=target, passed=False,
+                note="no executed_parts_reference_motions sample")
+        return False
+    passed = True
+    if motion["chassis_V_tcp"] is not None:
+        fail(f"{phase} echo ({axis_name}): chassis_V_tcp is populated for a "
+             f"position-sourced command (expected None).")
+        passed = False
+    echoed = np.asarray(motion["chassis_T_tcp_reference"], np.float32)
+    d = float(np.abs(echoed - target).max())
+    if d > ECHO_TOL:
+        fail(f"{phase} echo ({axis_name}): sent target {target.tolist()} but status "
+             f"echoed {echoed.tolist()} (|Δ|={d:.4f} > {ECHO_TOL}).")
+        passed = False
+    else:
+        ok(f"{phase} echo ({axis_name}): status echoed {echoed.tolist()} (|Δ|={d:.4f})")
+    log.row(phase, "echo", part=part_name, axis=axis_name, sent=target, echoed=echoed,
+            delta=f"{d:.4f}", tol=f"{ECHO_TOL}", passed=passed)
+    return passed
+
+
+def send_position_leg(env, part_name, axis_name, start, end, steps, rate, log,
+                      *, phase="position", send_fn=None):
     """Send a LINEAR, velocity-limited reference trajectory from ``start`` to
     ``end`` (see ``linear_reference_trajectory``) -- ``steps`` DIFFERENT waypoints,
     one per control tick, not the same fixed target repeated. This is what tests
     TRACKING a moving reference (matching phase 1's twist velocity exactly), not
     just holding a static one. Each waypoint is a bare ``{part: [x,y,z,rx,ry,rz]}``
-    list, the SAME shape ``_twist_to_command`` builds. ``_send_position_command``
-    (since ``enable_compliance=True``, always on here) wraps this into the dict
-    form ``zzk_client.send_position_command`` needs to request a compliant move
-    (``{"pose": [...], "compliance": {...}}`` -- see ``_wrap_position_for_compliance``);
-    a bare list stays exactly 6 elements as required by
-    ``zzk_api_client.py::_extract_position_target``, unlike the velocity path's
-    12-element ``_pad_arm_actions_for_compliance`` padding.
+    list, the SAME shape ``_twist_to_command`` builds. ``send_fn`` (default
+    ``env._send_position_command``) wraps this into the dict form the ZZK send
+    path needs to request a compliant move (``{"pose": [...], "compliance": {...}}``
+    -- see ``_wrap_position_for_compliance``); a bare list stays exactly 6 elements
+    as required by ``zzk_api_client.py::_extract_position_target``, unlike the
+    velocity path's 12-element ``_pad_arm_actions_for_compliance`` padding.
 
     Every step ALSO reads back the actual measured pose (from the ZZK state, not the
     reference-motion ring) right after sending, so both the REFERENCE (commanded
@@ -308,55 +358,29 @@ def send_position_leg(env, part_name, axis_name, start, end, steps, rate, log):
     fully reach the reference if it meets resistance), not a reason to abort.
 
     After the leg, ALSO reads back the reference-motion echo ONCE (mirrors
-    ``send_leg``) -- confirms the echoed ``chassis_T_tcp_reference`` matches the
-    FINAL waypoint (``end``, all 6 dims, so BOTH position and orientation axes are
-    checked, not just whichever axis this leg moved) and that ``chassis_V_tcp``
-    stays None (pose-sourced, not velocity-sourced). Calling the env's
-    ``_send_position_command`` (not ``zzk_client.send_position_command`` directly)
-    means this exercises the REAL code path ``step()`` uses."""
+    ``send_leg``, see ``_check_leg_echo``). Calling the env's own send method (not
+    ``zzk_client``'s directly) means this exercises the REAL code path ``step()``
+    uses."""
+    send_fn = send_fn or env._send_position_command
     period = 1.0 / rate
     waypoints = linear_reference_trajectory(start, end, steps)
     for wp in waypoints:
-        env._send_position_command({part_name: [float(x) for x in wp]}, env.tcp)
+        send_fn({part_name: [float(x) for x in wp]}, env.tcp)
         actual = _current_full_pose(env)   # measured pose right after this send -- ACTUAL trajectory
         d_step = float(np.abs(actual - wp).max())
-        print(f"sending {part_name} position waypoint {np.round(wp, 4).tolist()} -> "
+        print(f"sending {part_name} {phase} waypoint {np.round(wp, 4).tolist()} -> "
               f"actual {np.round(actual, 4).tolist()} (|Δ|={d_step:.4f}) "
               f"(tcp={env.tcp}, compliance=ON)")
         # sent=waypoint/echoed=actual every step, regardless of |Δ| -- never stop
         # the leg on a large mismatch, just keep recording both trajectories.
-        log.row("position", "send", part=part_name, axis=axis_name, sent=wp,
+        log.row(phase, "send", part=part_name, axis=axis_name, sent=wp,
                 echoed=actual, delta=f"{d_step:.4f}", note="compliance=ON")
         time.sleep(period)
     wait_position_idle(env, ECHO_TIMEOUT)
-
-    target = waypoints[-1]   # the leg's final reference == `end`
-    _, motion = latest_reference_motion(env, part_name, timeout=ECHO_TIMEOUT, source=SOURCE_POLICY)
-    if motion is None:
-        fail(f"position echo ({axis_name}): no executed_parts_reference_motions sample "
-             f"for '{part_name}' arrived within {ECHO_TIMEOUT}s.")
-        log.row("position", "echo", part=part_name, axis=axis_name, sent=target, passed=False,
-                note="no executed_parts_reference_motions sample")
-        return False
-    passed = True
-    if motion["chassis_V_tcp"] is not None:
-        fail(f"position echo ({axis_name}): chassis_V_tcp is populated for a "
-             f"position-sourced command (expected None).")
-        passed = False
-    echoed = np.asarray(motion["chassis_T_tcp_reference"], np.float32)
-    d = float(np.abs(echoed - target).max())
-    if d > ECHO_TOL:
-        fail(f"position echo ({axis_name}): sent target {target.tolist()} but status "
-             f"echoed {echoed.tolist()} (|Δ|={d:.4f} > {ECHO_TOL}).")
-        passed = False
-    else:
-        ok(f"position echo ({axis_name}): status echoed {echoed.tolist()} (|Δ|={d:.4f})")
-    log.row("position", "echo", part=part_name, axis=axis_name, sent=target, echoed=echoed,
-            delta=f"{d:.4f}", tol=f"{ECHO_TOL}", passed=passed)
-    return passed
+    return _check_leg_echo(env, part_name, axis_name, phase, waypoints[-1], log)
 
 
-def run_position_phase(env, args, part_name, name, axes, delta, baseline, log):
+def run_position_phase(env, args, part_name, name, axes, delta, baseline, log, *, phase="position"):
     """Mirrors run_twist_phase's per-axis oscillation, but as a linear reference
     TRAJECTORY of absolute-pose waypoints instead of a twist: for each axis, ramp
     from the BASELINE pose to +delta over STEPS_PER_LEG waypoints, then ramp back
@@ -372,9 +396,9 @@ def run_position_phase(env, args, part_name, name, axes, delta, baseline, log):
         target = baseline.copy()
         target[idx] += delta
         passed = send_position_leg(env, part_name, axis_name, baseline, target,
-                                   STEPS_PER_LEG, args.rate, log) and passed
+                                   STEPS_PER_LEG, args.rate, log, phase=phase) and passed
         passed = send_position_leg(env, part_name, f"{axis_name}_return", target, baseline,
-                                   STEPS_PER_LEG, args.rate, log) and passed
+                                   STEPS_PER_LEG, args.rate, log, phase=phase) and passed
     return passed
 
 
