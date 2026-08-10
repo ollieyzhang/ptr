@@ -4,6 +4,42 @@ from path_config import PROJECT_ROOT, DATA_DIR, absjoin
 import numpy as np
 
 
+# --- Frame transforms ---------------------------------------------------------
+def wrench_tool_to_chassis(wrench: np.ndarray, chassis_T_tool: np.ndarray) -> np.ndarray:
+    """Rotate a wrench from the TOOL (gripper_tip) frame into the CHASSIS frame.
+
+    Reproduces ZZK's ``wrench_at_gripper_tip_in_chassis`` from the tool-frame
+    wrench: same application point (gripper tip), just re-expressed in the chassis
+    orientation, so the force and torque vectors are each rotated by the tool pose's
+    rotation (no moment-arm term, since the point is unchanged). Use this when the
+    only F/T source is tool-frame (e.g. the last sample of the wrench buffer); if
+    ``wrench_at_gripper_tip_in_chassis`` is already in the status, use that directly.
+
+    Args:
+        wrench: (6,) or (N, 6) ``[fx, fy, fz, tx, ty, tz]`` in the tool frame.
+        chassis_T_tool: (6,) pose ``[x, y, z, rx, ry, rz]`` of the gripper tip in the
+            chassis frame (e.g. ``obs["cartesian"]["chassis_T_<arm>_gripper_tip"]``).
+            Rotation is euler ``"xyz"`` — the ZZK status convention (see
+            insertion_detection/preprocess/pose_features.py). Only ``[rx, ry, rz]`` is used.
+
+    Returns:
+        Wrench in the chassis frame, same shape as ``wrench``.
+
+    Note: "chassis" is gravity-aligned only when the base is level. For a tilted
+    base, rotate to local/global (via ``local_T_chassis`` / ``global_T_local``) instead.
+    """
+    from scipy.spatial.transform import Rotation
+
+    w = np.asarray(wrench, dtype=np.float32)
+    single = w.ndim == 1
+    w = w.reshape(1, 6) if single else w
+    rot = Rotation.from_euler("xyz", np.asarray(chassis_T_tool, np.float32)[3:6]).as_matrix()
+    out = np.empty_like(w)
+    out[:, :3] = w[:, :3] @ rot.T   # rotate force  (v_chassis = R @ v_tool)
+    out[:, 3:] = w[:, 3:] @ rot.T   # rotate torque
+    return out[0] if single else out
+
+
 # --- Suffix convention: clean_wrench.py -> _clean, trim_episode.py -> _contact -
 CLEAN_TAG = "_clean"
 CONTACT_TAG = "_contact"
