@@ -6,7 +6,7 @@ gripper-tip position (chassis frame) within ``goal_radius`` of a fixed
 the kinematic loopback sim — no contact physics), distance-to-a-point is exactly
 as meaningful in loopback as on real hardware, so this reward is what validates the
 full online-RL stack (env <-> hil-serl <-> ZZK) end to end before ever touching the
-real pick task's force-based reward. See ``config/reach_config.py``.
+real pick task's force-based reward. See ``envs/mmt_online_rl_reach_env.py``.
 
 Input: the RAW ``receive_status()`` dict — same contract as every :class:`SuccessReward`
 (``rewards/base.py``). The gripper-tip position is read from the ``(11, 6)`` pose
@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 
 # Make ``src.ptr...`` importable when this file is run/loaded outside the trainer.
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 

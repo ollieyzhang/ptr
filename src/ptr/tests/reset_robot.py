@@ -33,8 +33,8 @@ actual outcome.
 
 Pass --estimate_object_pose to also trigger one on-demand object pose estimate
 right after the base+arm reset (MmtOnlineRlEnv._estimate_object_pose() -- the
-same call config/pick_config.py's estimate_object_pose_on_reset makes inside a
-real episode reset()), and print the result plus how long it took. Useful for
+same call PickEnv's estimate_object_pose_on_reset makes inside a real episode
+reset()), and print the result plus how long it took. Useful for
 checking the pose-estimator module responds/finds the part BEFORE pointing a
 full training run at it.
 
