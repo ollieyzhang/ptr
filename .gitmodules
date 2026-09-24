@@ -1,0 +1,3 @@
+[submodule "libs/hil-serl"]
+	path = libs/hil-serl
+	url = https://github.shared-services.aws.tri.global/yan-zhang/hil-serl.git

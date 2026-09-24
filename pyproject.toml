@@ -1,0 +1,92 @@
+[project]
+name = "ptr"
+version = "0.1.0"
+description = "PTR online RL on mmt_zebase (HIL-SERL / JAX)."
+requires-python = "==3.10.*"
+dependencies = [
+    # --- online RL: HIL-SERL / JAX --- jax itself comes from the "cpu" or "gpu"
+    # extra below (mutually exclusive, see [tool.uv] conflicts) -- pick one per
+    # machine: `uv sync --extra cpu` (actor/robot) or `uv sync --extra gpu` (learner).
+    "serl_launcher",                    # from git (see [tool.uv.sources]); pulls agentlace
+    "agentlace",
+    # --- HIL-SERL serl_launcher/requirements.txt (its setup.py omits these) ---
+    "gym>=0.26",
+    "gymnasium==0.29.1",
+    "flax>=0.8.0",
+    "optax>=0.1.5",
+    "distrax>=0.1.2",
+    "chex>=0.1.85",
+    "ml_collections>=0.1.0",
+    "tensorflow>=2.15.0",
+    "tensorflow_probability>=0.23.0",
+    "tf-keras",
+    "wandb>=0.12.14",
+    "scipy==1.11.4",
+    "numpy>=1.24.3",
+    "absl-py>=0.12.0",
+    "tqdm>=4.60.0",
+    "einops>=0.6.1",
+    "imageio>=2.31.1",
+    "moviepy>=1.0.3",
+    "pynput",
+    "natsort",
+    "matplotlib",
+    # --- reward (torch, CPU) + trainer I/O ---
+    "torch",                            # CPU build (see sources) — reward is tiny; GPU stays JAX's
+    "opencv-python>=4.9",               # keep <=4.10 to stay within the exclude-newer cutoff
+]
+
+[project.optional-dependencies]
+# Mutually exclusive JAX backends -- see [tool.uv] conflicts below. Robot/actor
+# machines (avoid clashing with the perception stack's own CUDA/TensorRT
+# install) use `cpu`; the learner machine (real training compute) uses `gpu`.
+cpu = ["jax[cpu]==0.4.35"]
+gpu = ["jax[cuda12]==0.4.35"]
+
+[tool.uv]
+# ptr is run as scripts (repo-root on sys.path), not installed as a package yet,
+# so uv manages dependencies only. Flip this when you package ptr for import.
+package = false
+# cpu/gpu both provide jaxlib and can never both be installed at once -- this lets
+# `uv lock` resolve both as valid alternatives (one shared lockfile) instead of
+# erroring, and `uv sync --extra cpu`/`--extra gpu` picks which one lands in .venv.
+conflicts = [
+    [
+        { extra = "cpu" },
+        { extra = "gpu" },
+    ],
+]
+# Pin the whole stack to the JAX 0.4.35 era (~Oct 2024) so flax/optax/distrax/
+# tfp/TF/torch resolve to versions contemporary with HIL-SERL, not future ones
+# that break it at runtime. Also acts as a supply-chain guard.
+exclude-newer = "2024-11-01T00:00:00Z"
+
+# Drop the obsolete `typing` backport that serl_launcher pulls in: on py3.10 it
+# shadows stdlib typing. Override its marker to something never satisfied.
+# Also bump ptxas past the exclude-newer cutoff (see [tool.uv.exclude-newer-package]
+# below): 12.6.77 (jax 0.4.35's pin) can't target Blackwell (sm_120, e.g. RTX 5090)
+# -- "ptxas too old" at runtime. 12.8+ adds sm_120 support; nvcc/ptxas is a
+# standalone compiler binary, safe to bump independently of jaxlib itself.
+override-dependencies = [
+    "typing ; sys_platform == 'no-such-platform'",
+    "nvidia-cuda-nvcc-cu12==12.8.93",
+]
+
+[tool.uv.exclude-newer-package]
+nvidia-cuda-nvcc-cu12 = "2025-04-01T00:00:00Z"
+
+# torch CPU-only wheels -> no CUDA libs to clash with JAX's CUDA runtime.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+# Vendored under libs/hil-serl/ (paths relative to this pyproject) — installed
+# from the local folders, so no GitHub access is needed on the robot.
+serl_launcher = { path = "libs/hil-serl/serl_launcher", editable = true }
+agentlace = { path = "libs/hil-serl/agentlace", editable = true }
+
+[dependency-groups]
+dev = []
