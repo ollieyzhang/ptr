@@ -83,6 +83,7 @@ explicit = true
 
 [tool.uv.sources]
 torch = [{ index = "pytorch-cpu" }]
+torchvision = [{ index = "pytorch-cpu" }]
 # Vendored under libs/hil-serl/ (paths relative to this pyproject) — installed
 # from the local folders, so no GitHub access is needed on the robot.
 serl_launcher = { path = "libs/hil-serl/serl_launcher", editable = true }
@@ -90,3 +91,18 @@ agentlace = { path = "libs/hil-serl/agentlace", editable = true }
 
 [dependency-groups]
 dev = []
+# Frozen image encoders for the image-based success classifier
+# (src/ptr/rewards/place/image_features.py): `uv sync --extra <cpu|gpu> --group perception`.
+perception = [
+    "torchvision",                      # ResNet (CPU build, see sources)
+    "transformers>=4.40",               # DINOv2
+]
+# Interactive matplotlib backend for the labeling tools (rewards/place/
+# label_episode_and_holes.py, label_holes.py, label_episodes.py). Without a
+# Qt/Tk binding, matplotlib silently falls back to the non-interactive Agg
+# backend -- plt.show() does nothing and no window appears -- even with
+# DISPLAY set; it needs an actual GUI toolkit package, not just an X server.
+# `uv sync --group labeling`.
+labeling = [
+    "PyQt5",
+]

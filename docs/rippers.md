@@ -180,7 +180,7 @@ bazel run //mmt/zebase/rippers:insertion_detection_behavior_npz_ripper -- \
 | `wrench_at_TCP`                       | `[N, 6]`  | ~40 wrench samples over the 5 Hz interval|
 | `rgb`                                 | `[H,W,3]` | Head-camera RGB frame                    |
 | `timestamp`                           | `[1]`     | int64 nanoseconds                        |
-| `success`                             | `[1]`     | Placeholder `0` — label manually later   |
+| `success`                             | `[1]`     | `1` while SPACE was held (online label), else `0` |
 
 ### Notes
 

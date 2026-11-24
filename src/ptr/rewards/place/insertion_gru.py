@@ -64,6 +64,7 @@ class StatefulGRU(nn.Module):
         wrench_raw_dim: int,
         n_wrench_axes: int,
         wrench_samples_per_step: int,
+        output_dim: int = 1,
     ):
         super().__init__()
         self.wrench_encoder = wrench_encoder
@@ -71,6 +72,7 @@ class StatefulGRU(nn.Module):
         self.wrench_raw_dim = wrench_raw_dim
         self.n_wrench_axes = n_wrench_axes
         self.wrench_samples_per_step = wrench_samples_per_step
+        self.output_dim = output_dim
 
         effective_dim = input_dim - wrench_raw_dim + wrench_encoder.output_dim
         self.hidden_size = hidden_size
@@ -89,7 +91,7 @@ class StatefulGRU(nn.Module):
             nn.Linear(hidden_size, hidden_size),
             nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Linear(hidden_size, 1),
+            nn.Linear(hidden_size, output_dim),
         )
 
     def _encode_wrench(self, x: torch.Tensor) -> torch.Tensor:
@@ -106,8 +108,8 @@ class StatefulGRU(nn.Module):
     ) -> torch.Tensor:
         """Full-sequence forward (training, BPTT). x: (B, T, input_dim), optional
         initial hidden h0: (num_layers, B, hidden_size). Returns per-timestep
-        logits (B, T, 1). See libs/insertion_detection/models/gru.py; ported
-        verbatim -- the training-time counterpart of :meth:`step`."""
+        logits (B, T, output_dim). See libs/insertion_detection/models/gru.py;
+        ported verbatim -- the training-time counterpart of :meth:`step`."""
         x = self._encode_wrench(x)
         x = self.input_proj(x)
         gru_out, _ = self.gru(x, h0)
@@ -154,8 +156,19 @@ class InsertionGruPredictor:
         assert not feat_cfg.get("use_arm_action", True), "use_arm_action not supported"
         assert feat_cfg.get("use_arm_action_wo_compliance", True), \
             "use_arm_action_wo_compliance=False not supported"
-        assert not feat_cfg.get("use_pose", True), "use_pose not supported"
         assert feat_cfg.get("use_wrench", True), "use_wrench=False not supported"
+        # Pose (chassis-frame EEF pose, target-relative -- see
+        # classifier_common.py::load_twist_wrench_episode's use_pose
+        # docstring) is OPTIONAL per checkpoint, unlike the other asserted-
+        # fixed fields above: whether it's on is read from the checkpoint's
+        # own config.json, not assumed. update() then requires/forbids the
+        # `pose` arg to match, so a caller can't silently feed the wrong
+        # feature set to a checkpoint trained on the other one.
+        self.use_pose = bool(feat_cfg.get("use_pose", False))
+        self.twist_source = config["data"].get("twist_source", "logged")
+        self.demonstrated_chassis_t_eef_target = config["data"].get(
+            "demonstrated_chassis_t_eef_target")   # set iff use_pose (EEF-target-frame pose)
+        self.pose_dim = int(config["data"].get("pose_dim", 6)) if self.use_pose else 0
         assert config["data"].get("velocity_frame") == "tcp", \
             "only velocity_frame='tcp' is supported"
         assert config["data"].get("wrench_subsample") is None, \
@@ -169,6 +182,10 @@ class InsertionGruPredictor:
         assert not config["preprocess"].get("wrench_normalize", {}).get("enabled", False), \
             "wrench_normalize not supported"
 
+        if config["data"].get("twist_source", "logged") != "pose_diff":
+            print(f"WARNING: {checkpoint_path} was trained on the logged twist field, but "
+                  "the live classifier feeds finite-difference pose twist (pose_diff) -- "
+                  "expect a train/serve mismatch; retrain with TWIST_SOURCE='pose_diff'.")
         self.device = torch.device(device)
         samples_per_step = config["data"].get("wrench_samples_per_step", 40)
         n_axes = 6
@@ -221,18 +238,32 @@ class InsertionGruPredictor:
         self.wrench_highpass.reset()
         self._smoothed_prob = 0.0
 
-    def update(self, twist: np.ndarray, wrench: np.ndarray) -> float:
+    def update(self, twist: np.ndarray, wrench: np.ndarray,
+               pose: np.ndarray | None = None) -> float:
         """One step: twist is the (6,) measured TCP-frame twist, wrench is the
         (samples_per_step, 6) high-rate wrench window for this step (both in
         the SAME frame the checkpoint was trained on -- see
         PlaceSuccessClassifier.gripper_tip_twist/gripper_tip_wrench_buffer).
-        Returns the EMA-smoothed P(insertion), and advances the GRU hidden
-        state + high-pass baseline + smoothing accumulator by one step."""
+        ``pose`` is the (6,) chassis-frame EEF pose, REQUIRED iff this
+        checkpoint's config.json has ``use_pose: true`` (see self.use_pose) --
+        must already be in the same target-relative frame training used (see
+        classifier_common.py::load_twist_wrench_episode's use_pose
+        docstring; PlaceSuccessClassifier passes the Δ-corrected
+        eef-target-frame pose, not raw chassis_T_tcp). Returns the
+        EMA-smoothed P(insertion), and advances the GRU hidden state +
+        high-pass baseline + smoothing accumulator by one step."""
+        if self.use_pose and pose is None:
+            raise ValueError("This checkpoint was trained with use_pose=True -- "
+                              "a pose must be passed to update().")
+        if not self.use_pose and pose is not None:
+            raise ValueError("This checkpoint was trained with use_pose=False -- "
+                              "update() was passed a pose it can't use.")
         wrench_f = self.wrench_highpass.step(wrench.astype(np.float32))
 
-        features = np.concatenate(
-            [twist.astype(np.float32).reshape(1, -1), wrench_f.reshape(1, -1)], axis=1
-        )
+        feature_blocks = [twist.astype(np.float32).reshape(1, -1), wrench_f.reshape(1, -1)]
+        if self.use_pose:
+            feature_blocks.append(pose.astype(np.float32).reshape(1, -1))
+        features = np.concatenate(feature_blocks, axis=1)
         features = self.scaler.transform(features)  # (1, D)
 
         with torch.no_grad():
@@ -270,6 +301,7 @@ GRU_NUM_LAYERS = 1
 GRU_DROPOUT = 0.2
 WRENCH_HIGHPASS_ALPHA = 0.1
 SCALER_CLIP_VALUE = 10.0
+POSE_DIM = 6   # (x, y, z, roll, pitch, yaw) -- see use_pose below
 
 DEFAULT_EPOCHS = 80
 DEFAULT_LR = 2.0e-3
@@ -279,9 +311,13 @@ DEFAULT_LABEL_SMOOTHING = 0.01
 DEFAULT_PATIENCE = 30
 DEFAULT_SEED = 42
 EXPERIMENT_NAME = "stateful_gru_wrench_enc"
+# Twist the GRU trains on: finite difference of consecutive chassis_T_tcp poses, the
+# SAME computation PlaceSuccessClassifier.gripper_tip_twist does live. ("logged" =
+# the ripper's arm_action_without_compliance_tcp field, which does NOT match it.)
+TWIST_SOURCE = "pose_diff"
 
 
-def _build_model(input_dim: int) -> StatefulGRU:
+def _build_model(input_dim: int, output_dim: int = 1) -> StatefulGRU:
     encoder = WrenchEncoder(
         samples_per_step=WRENCH_SAMPLES_PER_STEP,
         n_axes=N_WRENCH_AXES,
@@ -300,23 +336,29 @@ def _build_model(input_dim: int) -> StatefulGRU:
         wrench_raw_dim=WRENCH_SAMPLES_PER_STEP * N_WRENCH_AXES,
         n_wrench_axes=N_WRENCH_AXES,
         wrench_samples_per_step=WRENCH_SAMPLES_PER_STEP,
+        output_dim=output_dim,
     )
 
 
-def _converged_config() -> dict:
+def _converged_config(use_pose: bool = False) -> dict:
     """The config.json schema InsertionGruPredictor.__init__ asserts against --
-    hardcoding configs/stateful_gru_wrench_encoder.yaml's converged recipe."""
+    hardcoding configs/stateful_gru_wrench_encoder.yaml's converged recipe.
+    ``use_pose``: whether this checkpoint also takes the chassis-frame EEF
+    pose as input (see classifier_common.py's use_pose docstring and
+    InsertionGruPredictor.update's pose arg) -- per-task opt-in, not part of
+    the converged recipe itself."""
     return {
         "data": {
             "features": {
                 "use_arm_action": False,
                 "use_arm_action_wo_compliance": True,
-                "use_pose": False,
+                "use_pose": use_pose,
                 "use_wrench": True,
             },
             "velocity_frame": "tcp",
             "wrench_subsample": None,
             "wrench_samples_per_step": WRENCH_SAMPLES_PER_STEP,
+            **({"pose_dim": POSE_DIM} if use_pose else {}),
         },
         "model": {
             "type": "stateful_gru",
@@ -358,12 +400,24 @@ def _bce_loss(logits: torch.Tensor, labels: torch.Tensor, pos_weight: torch.Tens
     return F.binary_cross_entropy_with_logits(logits, labels, pos_weight=pos_weight)
 
 
+def _pos_weight(episodes: list[tuple[torch.Tensor, torch.Tensor]],
+                 device: torch.device) -> torch.Tensor:
+    """n_neg/n_pos, elementwise over the LAST label dim -- a scalar (shape
+    (1,)) for the single-output recipe, one weight per hole (shape (K,),
+    correctly broadcasting against (T, K) logits) for the per-hole recipe."""
+    labels_cat = torch.cat([labels for _, labels in episodes], dim=0)
+    n_pos, n_neg = labels_cat.sum(dim=0), (1 - labels_cat).sum(dim=0)
+    pos_weight = torch.where(n_pos > 0, n_neg / n_pos, torch.ones_like(n_pos))
+    return pos_weight.reshape(-1).to(device)
+
+
 # --- Training loop ------------------------------------------------------------
 
 def train_stateful_gru(
     train_episodes: list[tuple[torch.Tensor, torch.Tensor]],
     val_episodes: list[tuple[torch.Tensor, torch.Tensor]],
     input_dim: int,
+    output_dim: int = 1,
     epochs: int = DEFAULT_EPOCHS,
     lr: float = DEFAULT_LR,
     weight_decay: float = DEFAULT_WEIGHT_DECAY,
@@ -395,11 +449,9 @@ def train_stateful_gru(
 
     if seed is not None:
         torch.manual_seed(seed)
-    model = _build_model(input_dim).to(device)
+    model = _build_model(input_dim, output_dim).to(device)
 
-    n_pos = sum(float(labels.sum()) for _, labels in train_episodes)
-    n_neg = sum(float((1 - labels).sum()) for _, labels in train_episodes)
-    pos_weight = torch.tensor([n_neg / n_pos if n_pos > 0 else 1.0], device=device)
+    pos_weight = _pos_weight(train_episodes, device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
@@ -450,16 +502,24 @@ def train_stateful_gru(
 # --- Orchestration: grouped-LOEO check + final deployment model -------------
 
 def run_grouped_loeo(data_dir: str | Path, output_dir: str | Path,
-                      seg_glob: str = "*_clean_contact.npz", **train_kwargs) -> dict:
+                      seg_glob: str = "*_clean_contact.npz", use_pose: bool = False,
+                      demonstrated_chassis_t_eef_target=None, task: str | None = None,
+                      **train_kwargs) -> dict:
     """Grouped Leave-One-Episode-Out CV: for each raw demo, train on every other
     demo and test on the held-out one (its segments/clips never split across
     train/val). The only honest generalization estimate at 15-20 demos -- see
     docs/reward_classifier_state_based.md. Writes metrics.json under a fresh
     ``output_dir/<exp>_<timestamp>/`` (same convention as the original
-    train.py), and returns the aggregated dict."""
+    train.py), and returns the aggregated dict. ``use_pose``: see
+    classifier_common.py's use_pose docstring -- the clips' own
+    ``chassis_T_tcp`` is converted to the EEF-target (jig) frame with each clip's own
+    mobile-base calibration Δ (needs ``demonstrated_chassis_t_eef_target``; clips
+    without a valid Δ raise)."""
     episodes = load_all_episodes(
         Path(data_dir), seg_glob,
-        wrench_transform=lambda w: causal_highpass_wrench(w, alpha=WRENCH_HIGHPASS_ALPHA))
+        wrench_transform=lambda w: causal_highpass_wrench(w, alpha=WRENCH_HIGHPASS_ALPHA),
+        twist_source=TWIST_SOURCE, use_pose=use_pose,
+        demonstrated_chassis_t_eef_target=demonstrated_chassis_t_eef_target)
     groups = sorted({ep["group"] for ep in episodes})
     if len(groups) < 2:
         raise ValueError("grouped LOEO requires at least two distinct demonstration groups")
@@ -533,16 +593,44 @@ def run_grouped_loeo(data_dir: str | Path, output_dir: str | Path,
 
 
 def train_final(data_dir: str | Path, output_dir: str | Path,
-                 seg_glob: str = "*_clean_contact.npz", **train_kwargs) -> Path:
+                 seg_glob: str = "*_clean_contact.npz", use_pose: bool = False,
+                 demonstrated_chassis_t_eef_target=None, task: str | None = None,
+                 per_hole_labels: bool = False, **train_kwargs) -> Path:
     """Train ONE StatefulGRU on ALL episodes (no hold-out) for deployment.
     Writes model_final.pt + scaler.pkl + config.json into a fresh
     ``output_dir/<exp>_<timestamp>/`` -- the exact schema InsertionGruPredictor
     reads. Run a separate :func:`run_grouped_loeo` for the honest generalization
-    number; this run has no held-out set by construction."""
+    number; this run has no held-out set by construction. ``use_pose``: see
+    classifier_common.py's use_pose docstring -- the clips' own
+    ``chassis_T_tcp`` is converted to the EEF-target (jig) frame with each clip's own
+    mobile-base calibration Δ (needs ``demonstrated_chassis_t_eef_target``; clips
+    without a valid Δ raise).
+
+    ``per_hole_labels``: train on each hole's own ground truth (see
+    classifier_common.py::load_per_hole_labels) instead of the clip's combined
+    ``success`` column, giving a model with one output per hole (StatefulGRU
+    ``output_dim = len(hole_names)``) rather than one combined output. This is
+    an alternate, independently selectable recipe -- ``per_hole_labels=False``
+    (the default) reproduces the original single-output combined-label model
+    exactly; InsertionGruPredictor (the deployed-inference path) only supports
+    that single-output checkpoint today, so a per-hole checkpoint is for
+    offline evaluation/comparison, not (yet) deployment."""
     episodes = load_all_episodes(
         Path(data_dir), seg_glob,
-        wrench_transform=lambda w: causal_highpass_wrench(w, alpha=WRENCH_HIGHPASS_ALPHA))
-    print(f"Training FINAL model on all {len(episodes)} episode(s) (no hold-out)")
+        wrench_transform=lambda w: causal_highpass_wrench(w, alpha=WRENCH_HIGHPASS_ALPHA),
+        twist_source=TWIST_SOURCE, use_pose=use_pose,
+        demonstrated_chassis_t_eef_target=demonstrated_chassis_t_eef_target,
+        per_hole_labels=per_hole_labels)
+    hole_names = episodes[0]["hole_names"] if per_hole_labels else None
+    if per_hole_labels:
+        for ep in episodes:
+            assert ep["hole_names"] == hole_names, (
+                f"{ep['path'].name}: hole_names {ep['hole_names']} != {hole_names} "
+                f"(other clips) -- all clips must share the same holes")
+    output_dim = len(hole_names) if hole_names else 1
+    print(f"Training FINAL model on all {len(episodes)} episode(s) (no hold-out)"
+          f"{' with pose' if use_pose else ''}"
+          f"{f', per-hole ({hole_names})' if per_hole_labels else ''}")
 
     scaler = fit_scaler([ep["features"] for ep in episodes], clip_value=SCALER_CLIP_VALUE)
     sequences = to_tensor_episodes(episodes, scaler)
@@ -550,14 +638,18 @@ def train_final(data_dir: str | Path, output_dir: str | Path,
 
     # No hold-out: monitor on the training set itself, including the original
     # recipe's early-stopping behavior. LOEO remains the honest evaluation.
-    model, _ = train_stateful_gru(sequences, sequences, input_dim=input_dim, **train_kwargs)
+    model, _ = train_stateful_gru(sequences, sequences, input_dim=input_dim,
+                                   output_dim=output_dim, **train_kwargs)
 
     run_dir = Path(output_dir) / f"{EXPERIMENT_NAME}_{timestamp()}"
     run_dir.mkdir(parents=True, exist_ok=True)
-    torch.save({"model_state_dict": model.state_dict(), "input_dim": input_dim},
-               run_dir / "model_final.pt")
+    checkpoint = {"model_state_dict": model.state_dict(), "input_dim": input_dim,
+                  "output_dim": output_dim}
+    if hole_names:
+        checkpoint["hole_names"] = hole_names
+    torch.save(checkpoint, run_dir / "model_final.pt")
     scaler.save(run_dir / "scaler.pkl")
-    config = _converged_config()
+    config = _converged_config(use_pose=use_pose)
     for arg_name, config_name in (
         ("epochs", "epochs"),
         ("lr", "learning_rate"),
@@ -569,6 +661,15 @@ def train_final(data_dir: str | Path, output_dir: str | Path,
             config["training"][config_name] = train_kwargs[arg_name]
     if "seed" in train_kwargs:
         config["experiment"]["seed"] = train_kwargs["seed"]
+    config["data"]["twist_source"] = TWIST_SOURCE
+    if use_pose:
+        config["data"]["pose_frame"] = "eef_target"
+        config["data"]["task"] = task
+        config["data"]["demonstrated_chassis_t_eef_target"] = [
+            float(v) for v in demonstrated_chassis_t_eef_target]
+    if per_hole_labels:
+        config["data"]["per_hole_labels"] = True
+        config["data"]["hole_names"] = hole_names
     config["provenance"] = {
         "data_dir": str(Path(data_dir).resolve()),
         "seg_glob": seg_glob,
@@ -597,19 +698,62 @@ def _parse_args() -> argparse.Namespace:
                          help="Train ONE deployment model on ALL episodes. Default: "
                               "grouped-LOEO check (prints ROC-AUC/PR-AUC/F1).")
     parser.add_argument("--seg-glob", default="*_clean_contact.npz")
+    parser.add_argument("--use-pose", action="store_true",
+                         help="Also feed the gripper-tip pose relative to the EEF target "
+                              "(jig) frame, built from each clip's chassis_T_tcp and its "
+                              "mobile-base calibration Δ (see classifier_common.py's "
+                              "use_pose docstring). Needs --task and clips recorded with a "
+                              "valid calibration; other clips raise.")
+    parser.add_argument("--task", choices=sorted(_TASK_CONFIGS),
+                         help="Which task's demonstrated_chassis_t_eef_target to use for "
+                              "--use-pose (required with --use-pose).")
+    parser.add_argument("--per-hole", action="store_true",
+                         help="Train on each hole's own ground truth (classifier_common.py's "
+                              "load_per_hole_labels) instead of the clip's combined 'success' "
+                              "column, giving one output per hole instead of one combined "
+                              "output. An alternate recipe alongside the default combined-label "
+                              "one -- requires --train-final (LOEO metrics aren't generalized "
+                              "for multi-output yet) and clips with a holes_<episode>.npz "
+                              "sidecar (see label_holes.py / label_holes_from_ft_success.py).")
     parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS)
     parser.add_argument("--lr", type=float, default=DEFAULT_LR)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--device", default="cpu", help="torch device for training, e.g. cuda (default cpu)")
     return parser.parse_args()
+
+
+_TASK_CONFIGS = {
+    "place_small": "src.ptr.config.place_small_config",
+    "place_middle": "src.ptr.config.place_middle_config",
+    "place_middle_cam": "src.ptr.config.place_middle_cam_config",
+    "place_large": "src.ptr.config.place_large_config",
+    "place_large_cam": "src.ptr.config.place_large_cam_config",
+    "place_small_cam": "src.ptr.config.place_small_cam_config",
+}
+
+
+def _demonstrated_target(task: str):
+    import importlib
+    return importlib.import_module(_TASK_CONFIGS[task]).RESET_DEFAULT.demonstrated_chassis_t_eef_target
 
 
 def main() -> None:
     args = _parse_args()
-    train_kwargs = dict(epochs=args.epochs, lr=args.lr, seed=args.seed)
+    train_kwargs = dict(epochs=args.epochs, lr=args.lr, seed=args.seed, device=torch.device(args.device))
+    if args.use_pose:
+        if not args.task:
+            raise SystemExit("--use-pose requires --task (place_small/place_middle/place_large)")
+        train_kwargs.update(task=args.task,
+                            demonstrated_chassis_t_eef_target=_demonstrated_target(args.task))
+    if args.per_hole and not args.train_final:
+        raise SystemExit("--per-hole requires --train-final (LOEO metrics aren't generalized "
+                          "for multi-output checkpoints yet)")
     if args.train_final:
-        train_final(args.data_dir, args.output_dir, seg_glob=args.seg_glob, **train_kwargs)
+        train_final(args.data_dir, args.output_dir, seg_glob=args.seg_glob,
+                    use_pose=args.use_pose, per_hole_labels=args.per_hole, **train_kwargs)
     else:
-        run_grouped_loeo(args.data_dir, args.output_dir, seg_glob=args.seg_glob, **train_kwargs)
+        run_grouped_loeo(args.data_dir, args.output_dir, seg_glob=args.seg_glob,
+                          use_pose=args.use_pose, **train_kwargs)
 
 
 if __name__ == "__main__":

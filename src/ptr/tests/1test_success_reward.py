@@ -10,7 +10,12 @@ action, so it is safe to run while a human drives the arm. Two modes, --mode
   live (default) -- on-screen camera overlay: the chosen camera feed with the
       reward's prediction (border colour + label + probability bar) and a
       force/torque bar drawn on top, for diagnosing and presentation. Optional
-      --record PATH.mp4 to also save a video (off by default).
+      --record PATH.mp4 to also save a video (off by default). With
+      --vision-run-dir, shows THREE per-camera windows (left/head/right) with
+      the pure-vision per-hole classifier's predictions (each camera's own
+      single-camera prediction + the fused all-3-camera one) next to the
+      --task reward's own F/T-based prediction, instead of the single
+      --camera window -- see image_head.py for training that classifier.
   log -- numeric CSV logging + a printed table (fz/twist/wrench/probability
       etc., no camera), then automatically renders the offline plot (see
       plot_success_reward.py's PICK_PLOT_SPEC/PLACE_PLOT_SPEC, declared in THIS
@@ -26,7 +31,7 @@ signal move.
 
 Reward tuning (force thresholds, gripper type, checkpoint path, force/torque bar
 scale, ...) lives in src/ptr/config/{pick,place}_config.py, NOT as CLI flags here
--- edit those files to change behavior. PickEnv/PlaceEnv build their own
+-- edit those files to change behavior. PickEnv/PlaceSmallEnv build their own
 reward_fn from these SAME dataclasses, so a reading here always matches what's
 actually used in training, and adding a new task never means a pile of new flags
 in this script.
@@ -61,6 +66,21 @@ Usage (on the robot):
         --camera right_wrist --wrench-frame gripper_tip
     # ... add --record outputs/place_demo.mp4 to also save it.
 
+    # Pure-vision per-hole classifier: 3 windows (left/head/right), vision + F/T side by
+    # side. --task place_middle_cam's own VisionRewardConfig.VISION_DEFAULT.run_dir is
+    # picked up automatically -- no --vision-run-dir needed (pass it, or --no-vision, to
+    # override).
+    uv run python src/ptr/tests/1test_success_reward.py \
+        --zzk_api_client_path /path/to/zzk_api_client_dir --arm right --task place_middle_cam
+
+    # place_large_cam: the live pose + vision + F/T reward its env trains with (FUSION_REWARD_DEFAULT).
+    # 3 camera windows with hole A / B, success = min(A, B) held, reward = mean(A, B), the reward
+    # compute time per step against the 5 Hz budget, and the camera frame sizes at startup. Add
+    # --no-fusion for the F/T-only reward. Needs torchvision (`uv sync --group perception`) and the
+    # ImageNet ResNet18 weights in ~/.cache/torch/hub/checkpoints (copy them if the robot is offline).
+    uv run python src/ptr/tests/1test_success_reward.py \
+        --zzk_api_client_path /path/to/zzk_api_client_dir --arm right --task place_large_cam
+
     # CSV log + auto-plot.
     uv run python src/ptr/tests/1test_success_reward.py \
         --zzk_api_client_path /path/to/zzk_api_client_dir --arm right --task pick --mode log
@@ -79,6 +99,7 @@ turn saving (and the auto-plot, which needs the CSV) off with ``--no_save``.
 """
 import argparse
 import csv
+from collections import deque
 import dataclasses
 import json
 import signal
@@ -95,17 +116,51 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.ptr.config import pick_config, place_config
+from src.ptr.config import pick_config
+from src.ptr.config import (
+    place_large_cam_config, place_large_config, place_middle_cam_config, place_middle_config,
+    place_small_cam_config, place_small_config,
+)
 from src.ptr.config.robot_config import add_robot_args, resolve_robot_params
 from src.ptr.envs.mmt_online_rl_env import CAMERA_KEYS, MmtEnvConfig, MmtOnlineRlEnv
+from src.ptr.envs.mmt_online_rl_place_large_cam_env import (
+    _eef_target_T_chassis as _place_large_cam_eef_target_T_chassis)
+from src.ptr.envs.mmt_online_rl_place_large_env import (
+    _eef_target_T_chassis as _place_large_eef_target_T_chassis)
+from src.ptr.envs.mmt_online_rl_place_middle_env import (
+    _eef_target_T_chassis as _place_middle_eef_target_T_chassis)
+from src.ptr.envs.mmt_online_rl_place_small_env import (
+    _eef_target_T_chassis as _place_small_eef_target_T_chassis)
 from src.ptr.rewards.pick.pick_success_classifier_state import PickSuccessClassifier
+from src.ptr.rewards.place.image_head import ImageSuccessPredictor
+from src.ptr.rewards.place.place_fusion_success_classifier import PlaceFusionSuccessClassifier
 from src.ptr.rewards.place.place_success_classifier_state import PlaceSuccessClassifier
-from src.ptr.rewards.reward_render import render_frame
+from src.ptr.rewards.reward_render import (
+    render_frame, render_fusion_dashboard, render_holes_frame)
 from src.ptr.tests._common import SOURCE_NAMES, output_path
 
 # CAMERA_KEYS is {raw_status_key: friendly_name}; we want the inverse for CLI lookup.
 CAMERA_NAME_TO_KEY = {name: key for key, name in CAMERA_KEYS.items()}
 WRENCH_ARM_ROW = {"left": 0, "right": 1}
+
+# Each place task's own _eef_target_T_chassis (duplicated per env file, not
+# shared -- see those files' own convention), passed to PlaceSuccessClassifier
+# as target_pose_fn when that task's checkpoint has use_pose=True (see
+# PlaceRewardConfig.use_pose).
+PLACE_TARGET_POSE_FNS = {
+    "place_small": _place_small_eef_target_T_chassis,
+    "place_middle": _place_middle_eef_target_T_chassis,
+    # place_middle_cam is the same physical task/object as place_middle (just a
+    # separate reward-model-comparison config, see place_middle_cam_config.py)
+    # -- no dedicated env module, reuse place_middle's own target pose fn.
+    "place_middle_cam": _place_middle_eef_target_T_chassis,
+    "place_large": _place_large_eef_target_T_chassis,
+    # *_cam: same physical objects as place_large/place_small (3-camera tzkmc0003 variants).
+    # place_large_cam has its own env (reads place_large_cam_config's target); place_small_cam
+    # has no dedicated env yet, so it reuses the base env's target pose fn.
+    "place_large_cam": _place_large_cam_eef_target_T_chassis,
+    "place_small_cam": _place_small_eef_target_T_chassis,
+}
 
 RATE_HZ = 5.0   # live mode's fixed render rate -- matches the ZZK control rate
                 # everywhere else in ptr. log mode keeps its own --rate (below).
@@ -152,11 +207,39 @@ PICK_BOOL_FIELDNAMES = {s["shade"] for s in PICK_PLOT_SPEC if s.get("shade")}
 PLACE_BOOL_FIELDNAMES = {s["shade"] for s in PLACE_PLOT_SPEC if s.get("shade")}
 
 
-def build_reward(task: str, arm: str):
+# One reward config per place object (each has its own classifier checkpoint).
+PLACE_CONFIGS = {
+    "place_small": place_small_config,
+    "place_middle": place_middle_config,
+    "place_middle_cam": place_middle_cam_config,
+    "place_large": place_large_config,
+    "place_large_cam": place_large_cam_config,
+    "place_small_cam": place_small_cam_config,
+}
+
+
+# TEST-ONLY model overrides for the fusion reward: {task: run_dir} this script loads instead of the task
+# config's FUSION_REWARD_DEFAULT.run_dir. place_middle_cam's config already points at the new-jig vision + F/T
+# model (2026-11-18). place_large_cam (2026-11-21): the large_newjig model retrained with the hole A labels
+# trimmed (first and last 5 frames of each success run set to false), under test before it goes into the config
+# (the policy run still uses the config's model). `--fusion-run-dir config` loads the config's model instead.
+# 2026-11-24: place_large_cam = large_box2, retrained with the bigger hole B head box (1020, 597, 1260, 790) + the 2026-11-24 demos; under test, the config (and the policy eval) still use large_newjig_relabel
+# (hole B box 1060, 657, 1260, 790). Previous test model: data/vision_color_cue/deploy_resnet/large_newjig_relabel.
+TEST_FUSION_RUN_DIR: dict[str, str] = {"place_large_cam": "data/vision_color_cue/deploy_resnet/large_box2"}
+
+
+def build_reward(task: str, arm: str, use_fusion: bool = True, fusion_run_dir: str | None = None):
     """Construct this task's reward from src/ptr/config/{pick,place}_config.py --
-    the SAME dataclass PickEnv/PlaceEnv build their own reward_fn from. Returns
+    the SAME dataclass PickEnv/PlaceSmallEnv build their own reward_fn from. Returns
     (reward, cfg): cfg carries display-only settings too (force_max/torque_max
-    for live mode's bars), so those don't need their own CLI flags."""
+    for live mode's bars), so those don't need their own CLI flags.
+
+    A place task whose config has FUSION_REWARD_DEFAULT with a run_dir (place_large_cam) gets the
+    live pose + vision + F/T reward -- what its env trains with -- unless ``use_fusion`` is False
+    (--no-fusion: the F/T-only StatefulGRU of PlaceRewardConfig).
+
+    ``fusion_run_dir`` (test-only, see TEST_FUSION_RUN_DIR / --fusion-run-dir) replaces the config's
+    fusion model folder; the returned cfg then carries the folder actually loaded."""
     if task == "pick":
         cfg = pick_config.DEFAULT
         reward = PickSuccessClassifier(
@@ -167,12 +250,29 @@ def build_reward(task: str, arm: str):
             success_window=cfg.success_window,
         )
         return reward, cfg
-    cfg = place_config.DEFAULT
+    fusion_cfg = getattr(PLACE_CONFIGS[task], "FUSION_REWARD_DEFAULT", None)
+    if use_fusion and fusion_cfg is not None and fusion_cfg.run_dir is not None:
+        if fusion_run_dir is not None:
+            fusion_cfg = dataclasses.replace(fusion_cfg, run_dir=fusion_run_dir)
+        reward = PlaceFusionSuccessClassifier(
+            run_dir=fusion_cfg.run_dir, arm=arm, device=fusion_cfg.device,
+            num_threads=fusion_cfg.num_threads,
+            success_prob_threshold=fusion_cfg.success_prob_threshold,
+            success_window=fusion_cfg.success_window,
+            grace_period_seconds=fusion_cfg.grace_period_seconds,
+            reward_mode=fusion_cfg.reward_mode, target_pose_fn=PLACE_TARGET_POSE_FNS[task],
+            policy_vision_run_dir=getattr(fusion_cfg, "policy_vision_run_dir", None))
+        return reward, fusion_cfg
+    cfg = PLACE_CONFIGS[task].DEFAULT
     reward = PlaceSuccessClassifier(
         arm=arm, checkpoint_path=cfg.checkpoint_path, device=cfg.device,
         success_prob_threshold=cfg.success_prob_threshold,
         success_window=cfg.success_window,
         grace_period_seconds=cfg.grace_period_seconds,
+        # See PlaceRewardConfig.use_pose -- only this task's checkpoint
+        # decides whether pose is actually fed in, same as each place env's
+        # own PlaceSuccessClassifier construction site.
+        target_pose_fn=PLACE_TARGET_POSE_FNS[task] if cfg.use_pose else None,
     )
     return reward, cfg
 
@@ -301,9 +401,11 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     add_robot_args(p)  # --robot/--config/--zzk_api_client_path/--robot_hostname/--robot_port/--arm
-    p.add_argument("--task", default="place", choices=["pick", "place"],
-                   help="Which reward to test/visualize. Tuning lives in "
-                        "src/ptr/config/{pick,place}_config.py.")
+    p.add_argument("--task", default="place_small", choices=["pick", *PLACE_CONFIGS],
+                   help="Which reward to test/visualize (place_<size> = that object's own "
+                        "classifier). Tuning lives in "
+                        "src/ptr/config/{pick_config,place_small_config,place_middle_config,"
+                        "place_large_config}.py.")
     p.add_argument("--mode", default="live", choices=["live", "log"],
                    help="'live' (default): on-screen camera overlay. "
                         "'log': CSV + printed table, auto-plotted at the end.")
@@ -313,8 +415,47 @@ def parse_args():
     p.add_argument("--wrench-frame", default="chassis", choices=["gripper_tip", "chassis"],
                    help="[live] Frame for the displayed force/torque bars.")
     p.add_argument("--record", default=None,
-                   help="[live] Path to also save an MP4 (default: off -- on-screen only).")
+                   help="[live] Path to also save an MP4 (default: off -- on-screen only). "
+                        "Ignored when --vision-run-dir is set (3 windows -- no single video "
+                        "to record).")
     p.add_argument("--fourcc", default="mp4v", help="[live] VideoWriter FourCC codec.")
+    p.add_argument("--vision-run-dir", default=None,
+                   help="[live] Path to an image_head.py `train-final` run dir "
+                        "(data/image_head_runs/final_.../), overriding --task's own "
+                        "VisionRewardConfig.VISION_DEFAULT.run_dir if it has one (e.g. "
+                        "place_middle_cam_config.py) -- usually left unset. When resolved "
+                        "(from here or the task config), shows THREE per-camera windows "
+                        "(left/head/right) with the pure-vision per-hole classifier's "
+                        "predictions -- each window's own single-camera prediction plus the "
+                        "fused all-3-camera one -- next to the --task reward's own F/T-based "
+                        "prediction, instead of the single --camera window.")
+    p.add_argument("--no-vision", action="store_true",
+                   help="[live] Disable the vision window even if --task's own "
+                        "VisionRewardConfig.VISION_DEFAULT.run_dir is set.")
+    p.add_argument("--no-display", action="store_true",
+                   help="[live] No camera windows (for a headless ssh session): the reward still runs "
+                        "every tick and the timing / status-gap summary is printed every 5 s and at the end.")
+    p.add_argument("--no-fusion", action="store_true",
+                   help="Use the F/T-only StatefulGRU reward (PlaceRewardConfig) even if --task's "
+                        "config has a FUSION_REWARD_DEFAULT (pose + vision + F/T, the reward its env "
+                        "trains with, shown as 3 camera windows with hole A/B, the min/mean values, "
+                        "the held-success flag and the per-step reward time).")
+    p.add_argument("--fusion-run-dir", default=None,
+                   help="Folder of the fusion (vision + F/T) reward model to load. Default: this script's "
+                        "TEST_FUSION_RUN_DIR entry for --task if there is one (place_middle_cam: the new-jig "
+                        "model), else the task config's FUSION_REWARD_DEFAULT.run_dir. Pass 'config' to use "
+                        "the config's model (e.g. to compare with the previous one). The config file is "
+                        "never changed by this flag.")
+    p.add_argument("--vision-solo-view", action="store_true",
+                   help="[live] Also compute each window's own single-camera-only "
+                        "prediction (diagnostic ablation), on top of the fused one shown by "
+                        "default. Off by default: it DOUBLES the per-tick ResNet18 forward "
+                        "passes (6/tick at 5Hz = 30/s instead of 3/tick = 15/s) -- real CPU "
+                        "load when run on the robot's own CPU (--robot_hostname localhost), "
+                        "which was observed to starve zzk_api_server's wrist-camera "
+                        "stereo-depth sync (its 1s liveness timeout) enough to make both "
+                        "wrist images disappear from status entirely. Turn this on only when "
+                        "you actually need the per-camera diagnostic.")
     # --- log mode ---
     p.add_argument("--rate", type=float, default=5.0, help="[log] Print rate (Hz).")
     p.add_argument("--no_save", action="store_true",
@@ -359,50 +500,200 @@ def _print_status_sanity_check(task: str, reward_cfg, raw_status: dict, arm: str
           f"num_wrench_measurements = {n!r} (cap=40)")
 
 
+# Frame sizes the fusion models were trained on (data/place_large_cam raw episodes): the crop boxes
+# are in these pixels, so a different live size would silently crop the wrong region.
+EXPECTED_FRAME_SHAPES = {"rgb": (1024, 1280, 3), "rgb_left_wrist": (512, 640, 3),
+                         "rgb_right_wrist": (512, 640, 3)}
+
+
+def _print_camera_sanity_check(reward: PlaceFusionSuccessClassifier, raw_status: dict) -> None:
+    """The fusion reward's three cameras: present, the size the crop boxes were chosen on, and the
+    boxes inside the frame."""
+    predictor = reward._predictor
+    for cam in predictor.cameras:
+        frame = raw_status.get(cam)
+        if frame is None or getattr(frame, "size", 0) == 0:
+            print(f"[camera] '{cam}' MISSING in the status -- the reward stays 0.0 until it appears.")
+            continue
+        shape = tuple(np.asarray(frame).shape)
+        expected = EXPECTED_FRAME_SHAPES.get(cam)
+        x0, y0, x1, y1 = predictor.rois[cam]
+        ok = shape == expected and x1 <= shape[1] and y1 <= shape[0]
+        print(f"[camera] '{cam}' shape = {shape} (trained on {expected}), crop box = "
+              f"{(x0, y0, x1, y1)}  {'ok' if ok else 'MISMATCH -- the crop box would not match the training frames'}")
+
+
+def _print_timing_summary(reward_ms: list, timestamps: list, period: float) -> None:
+    """Reward compute time per step against the control budget, and how the status stream was read."""
+    if not reward_ms:
+        return
+    ms = np.asarray(reward_ms)
+    budget = 1e3 * period
+    gaps = np.diff(np.asarray(timestamps, np.float64)) * 1e-9
+    print(f"[timing] reward step over {len(ms)} ticks: mean {ms.mean():.0f} ms, p95 {np.percentile(ms, 95):.0f} ms, "
+          f"max {ms.max():.0f} ms (budget {budget:.0f} ms at {RATE_HZ:g} Hz); "
+          f"{100 * (ms > budget).mean():.0f}% of ticks over the budget")
+    if len(gaps):
+        print(f"[status] gap between the statuses read: mean {gaps.mean():.2f} s, max {gaps.max():.2f} s; "
+              f"same status read twice {int((gaps == 0).sum())}x, statuses skipped (gap > 1.5 periods) "
+              f"{int((gaps > 1.5 * period).sum())}x")
+
+
+DASHBOARD_WINDOW_S = 30.0   # seconds of history in the fusion dashboard's plots
+
+
 def run_live(args, cfg: dict, reward, reward_cfg, env) -> None:
-    """--mode live: on-screen camera + prediction + force/torque overlay."""
+    """--mode live: on-screen camera + prediction + force/torque overlay.
+
+    With the fusion reward (the default for place_large_cam): ONE window -- left wrist, head, right
+    wrist side by side (the crop boxes drawn), a rolling plot of hole A / B with the success threshold,
+    and the raw per-step success status as a step trace; --record writes that window.
+
+    With --vision-run-dir: THREE per-camera windows (left/head/right) instead of
+    the single --camera one. Each shows that camera's OWN single-camera
+    prediction (the other two cameras' blocks zeroed -- an ablation view, using
+    ImageSuccessPredictor's existing missing-camera robustness), plus the fused
+    all-3-camera prediction and the --task reward's own F/T-based prediction as
+    extra rows, so all three information sources are visible side by side.
+    --record is not supported in this mode (no single frame to write)."""
     arm = cfg["arm"]
-    camera_key = CAMERA_NAME_TO_KEY[args.camera]
-    window = "live_success_reward"
-    cv2.namedWindow(window, cv2.WINDOW_NORMAL)
-    writer = None   # lazily opened once we know the frame size
     period = 1.0 / RATE_HZ
     t0 = time.time()
 
+    # The fusion reward (pose + vision + F/T) takes over the 3-camera windows from the pure-vision
+    # classifier: same layout, but it shows the reward the env actually uses.
+    fusion = reward if isinstance(reward, PlaceFusionSuccessClassifier) else None
+    vision = (None if fusion is not None else
+              ImageSuccessPredictor(args.vision_run_dir) if args.vision_run_dir else None)
+    view = fusion._predictor if fusion is not None else vision   # has .cameras / .rois / .hole_names
+    writer = None   # lazily opened once we know the frame size (single-camera mode only)
+    def show(window: str, image) -> None:
+        if not args.no_display:
+            cv2.imshow(window, image)
+
+    reward_ms: list = []     # per-tick reward compute time
+    timestamps: list = []    # zzk timestamp of every status read
+
+    if view is None:
+        camera_key = CAMERA_NAME_TO_KEY[args.camera]
+        window = "live_success_reward"
+        if not args.no_display:
+            cv2.namedWindow(window, cv2.WINDOW_NORMAL)
+    else:
+        prefix = "fusion" if fusion is not None else "vision"
+        print(f"[{prefix}] loaded {fusion and 'the fusion reward' or args.vision_run_dir}  "
+              f"cameras={view.cameras}  holes={view.hole_names}")
+        if fusion is not None:
+            # One window: left wrist | head | right wrist (whichever of them the model uses).
+            dash_window = "fusion_reward"
+            dash_order = [c for c in ("rgb_left_wrist", "rgb", "rgb_right_wrist") if c in view.cameras]
+            dash_order += [c for c in view.cameras if c not in dash_order]
+            if not args.no_display:
+                cv2.namedWindow(dash_window, cv2.WINDOW_NORMAL)
+            history_len = int(DASHBOARD_WINDOW_S * RATE_HZ)
+            hist_t, hist_probs, hist_success = (deque(maxlen=history_len) for _ in range(3))
+        else:
+            windows = {cam: f"{prefix}_{CAMERA_KEYS[cam]}" for cam in view.cameras}
+            for w in windows.values():
+                if not args.no_display:
+                    cv2.namedWindow(w, cv2.WINDOW_NORMAL)
+            if args.record is not None:
+                print("[vision] --record is ignored in 3-window vision mode.")
+
     try:
         while True:
+            tick_start = time.time()
             status = env.zzk_client.receive_status()
-            rgb = status.get(camera_key)
+            timestamps.append(status.get("timestamp", 0))
+            t_reward = time.perf_counter()
             prob = reward.success_probability(status)
             decided = reward.is_success(status)
-            wrench6 = get_wrench_for_display(args.task, reward, status, arm, args.wrench_frame)
+            reward_ms.append(1e3 * (time.perf_counter() - t_reward))
+            if len(reward_ms) % int(5 * RATE_HZ) == 0:
+                _print_timing_summary(reward_ms[-int(5 * RATE_HZ):], timestamps[-int(5 * RATE_HZ):], period)
 
-            if rgb is not None and getattr(rgb, "size", 0) > 0:
-                frame = render_frame(np.asarray(rgb), prob, decided, wrench6,
-                                     args.wrench_frame, reward_cfg.force_max, reward_cfg.torque_max,
-                                     threshold=reward_cfg.success_prob_threshold)
-                cv2.imshow(window, frame)
+            if view is None:
+                rgb = status.get(camera_key)
+                wrench6 = get_wrench_for_display(args.task, reward, status, arm, args.wrench_frame)
 
+                if rgb is not None and getattr(rgb, "size", 0) > 0:
+                    frame = render_frame(np.asarray(rgb), prob, decided, wrench6,
+                                         args.wrench_frame, reward_cfg.force_max, reward_cfg.torque_max,
+                                         threshold=reward_cfg.success_prob_threshold)
+                    show(window, frame)
+
+                    if args.record is not None and writer is None:
+                        out_path = Path(args.record)
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        h, w = frame.shape[:2]
+                        fourcc = cv2.VideoWriter_fourcc(*args.fourcc)
+                        writer = cv2.VideoWriter(str(out_path), fourcc, RATE_HZ, (w, h))
+                        print(f"[record] -> {out_path}")
+                    if writer is not None:
+                        writer.write(frame)
+                else:
+                    print(f"[WARNING] no frame for camera '{args.camera}' this tick "
+                          "(rows/cols invalid or camera disabled).")
+            elif fusion is not None:
+                holes = np.asarray(reward.hole_probabilities(status), np.float64)
+                hist_t.append(time.time())
+                hist_probs.append(holes)
+                hist_success.append(bool(decided))
+                header = ("SUCCESS HELD" if decided else "success not held") + "   " + "   ".join(
+                    f"{n}={p:.2f}" for n, p in zip(fusion.hole_names, holes))
+                footer = (f"min {prob:.2f}  mean {reward.reward(status):.2f}  "
+                          f"(success: min >= {reward_cfg.success_prob_threshold:.2f} for "
+                          f"{reward.success_window} steps)   reward step {reward_ms[-1]:.0f} ms")
+                missing = [c for c in dash_order if status.get(c) is None]
+                if missing:
+                    print(f"[WARNING] no frame for camera(s) {missing} this tick.")
+                dash = render_fusion_dashboard(
+                    [(CAMERA_KEYS[c], status.get(c), view.rois.get(c)) for c in dash_order],
+                    hist_t, hist_probs, hist_success, list(fusion.hole_names),
+                    reward_cfg.success_prob_threshold, window_s=DASHBOARD_WINDOW_S,
+                    header=header, footer=footer)
+                show(dash_window, dash)
                 if args.record is not None and writer is None:
                     out_path = Path(args.record)
                     out_path.parent.mkdir(parents=True, exist_ok=True)
-                    h, w = frame.shape[:2]
-                    fourcc = cv2.VideoWriter_fourcc(*args.fourcc)
-                    writer = cv2.VideoWriter(str(out_path), fourcc, RATE_HZ, (w, h))
+                    h, w = dash.shape[:2]
+                    writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*args.fourcc),
+                                             RATE_HZ, (w, h))
                     print(f"[record] -> {out_path}")
                 if writer is not None:
-                    writer.write(frame)
+                    writer.write(dash)
             else:
-                print(f"[WARNING] no frame for camera '{args.camera}' this tick "
-                      "(rows/cols invalid or camera disabled).")
+                frames = {cam: np.asarray(status[cam]) for cam in vision.cameras
+                         if status.get(cam) is not None and getattr(status[cam], "size", 0) > 0}
+                print(f"[vision] {len(frames)}/{len(vision.cameras)} camera(s) present this "
+                      f"tick: {sorted(frames.keys())}")
+                fused = vision.predict(frames) if frames else {n: 0.0 for n in vision.hole_names}
+                for cam, window in windows.items():
+                    rgb = frames.get(cam)
+                    if rgb is None:
+                        print(f"[WARNING] no frame for camera '{cam}' this tick.")
+                        continue
+                    if args.vision_solo_view:
+                        shown = vision.predict({cam: rgb})
+                        title = CAMERA_KEYS[cam]
+                        extra = ([("fused (3 cam)", None)] + list(fused.items())
+                                + [("F/T reward", prob)])
+                    else:
+                        shown = fused
+                        title = f"{CAMERA_KEYS[cam]} (fused)"
+                        extra = [("F/T reward", prob)]
+                    out = render_holes_frame(rgb, shown, roi=vision.rois.get(cam),
+                                             title=title, extra_lines=extra)
+                    show(window, out)
 
-            key = cv2.waitKey(1) & 0xFF
+            key = 0 if args.no_display else cv2.waitKey(1) & 0xFF
             if key in (27, ord("q")):
                 break
             if args.duration and (time.time() - t0) >= args.duration:
                 break
-            time.sleep(period)
+            time.sleep(max(0.0, period - (time.time() - tick_start)))   # a fixed 5 Hz loop, like training
     finally:
+        _print_timing_summary(reward_ms, timestamps, period)
         if writer is not None:
             writer.release()
             print(f"[record] saved -> {args.record}")
@@ -410,7 +701,10 @@ def run_live(args, cfg: dict, reward, reward_cfg, env) -> None:
 
 
 def run_log(args, cfg: dict, reward, reward_cfg, env) -> None:
-    """--mode log: numeric CSV + printed table, auto-plotted at the end."""
+    """--mode log: numeric CSV + printed table, auto-plotted at the end.
+    --vision-run-dir is NOT supported here yet (live mode only, for now)."""
+    if args.vision_run_dir:
+        print("[vision] --vision-run-dir is only supported in --mode live for now; ignoring it.")
     arm = cfg["arm"]
     part_name = f"{arm}_arm"
     fieldnames, row_fn = ((PICK_FIELDNAMES, pick_row) if args.task == "pick"
@@ -500,8 +794,25 @@ def main():
     print(f"[robot] {cfg['robot']} @ {cfg['robot_hostname']}:{cfg['robot_port']} "
           f"arm={arm} task={args.task} mode={args.mode}")
 
-    reward, reward_cfg = build_reward(args.task, arm)
+    fusion_run_dir = (None if args.fusion_run_dir == "config"
+                      else args.fusion_run_dir or TEST_FUSION_RUN_DIR.get(args.task))
+    reward, reward_cfg = build_reward(args.task, arm, use_fusion=not args.no_fusion,
+                                      fusion_run_dir=fusion_run_dir)
     print(f"[config] {type(reward_cfg).__name__} = {reward_cfg}")
+    if isinstance(reward, PlaceFusionSuccessClassifier):
+        print(f"[fusion] model folder loaded: {reward_cfg.run_dir}"
+              + ("  (test override; the task config is unchanged)" if fusion_run_dir else "  (the task config's model)"))
+
+    # Auto-resolve the vision classifier from the task's own config (no
+    # --vision-run-dir needed for e.g. --task place_middle_cam) unless the CLI
+    # flag explicitly overrides it, or --no-vision disables it outright.
+    if args.vision_run_dir is None and not args.no_vision:
+        vision_cfg = getattr(PLACE_CONFIGS.get(args.task), "VISION_DEFAULT", None)
+        if vision_cfg is not None and vision_cfg.run_dir is not None:
+            args.vision_run_dir = vision_cfg.run_dir
+            print(f"[vision] task '{args.task}' VISION_DEFAULT.run_dir -> {args.vision_run_dir}")
+    elif args.no_vision:
+        args.vision_run_dir = None
     env = MmtOnlineRlEnv(
         MmtEnvConfig(arm=arm), fake_env=False, reward_fn=reward,
         zzk_api_client_path=cfg["zzk_api_client_path"],
@@ -510,6 +821,8 @@ def main():
 
     raw_status = env.zzk_client.receive_status()
     _print_status_sanity_check(args.task, reward_cfg, raw_status, arm)
+    if isinstance(reward, PlaceFusionSuccessClassifier):
+        _print_camera_sanity_check(reward, raw_status)
     time.sleep(2)
 
     # Both rewards read the F/T sensor: PickSuccessClassifier thresholds a

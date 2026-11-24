@@ -275,10 +275,116 @@ def discover_clips(data_dir: Path, seg_glob: str) -> list[Path]:
     return paths
 
 
+def pose_diff_twist(poses: np.ndarray, timestamps_ns: np.ndarray) -> np.ndarray:
+    """Per-tick twist in the TCP frame from consecutive ``chassis_T_tcp`` poses
+    (one tick apart, dt from the logged timestamps) -- the SAME computation the
+    live classifier does in PlaceSuccessClassifier.gripper_tip_twist (via
+    rewards/utils.py::finite_diff_twist). Tick 0 (no previous pose) and any
+    non-positive dt get a zero twist."""
+    from src.ptr.rewards.utils import finite_diff_twist
+    poses = np.asarray(poses, np.float32)
+    ts = np.asarray(timestamps_ns).reshape(-1).astype(np.float64) * 1e-9
+    twist = np.zeros((len(poses), 6), np.float32)
+    for i in range(1, len(poses)):
+        dt = ts[i] - ts[i - 1]
+        if dt > 0:
+            twist[i] = finite_diff_twist(poses[i - 1], poses[i], dt)
+    return np.nan_to_num(twist)
+
+
+def pose_in_eef_target_frame(data, demonstrated_chassis_t_eef_target) -> np.ndarray:
+    """Per-step gripper-tip pose in the EEF-TARGET (jig) frame, ``(T, 6)``
+    ``[x,y,z,roll,pitch,yaw]``, from a clip's ``chassis_T_tcp`` and the mobile-base
+    calibration Δ the ripper stores in it (``chassis_T_demonstrated_chassis``):
+
+        eef_target_T_chassis = inverse(demonstrated_chassis_T_eef_target) * inverse(Δ)
+        pose = eef_target_T_chassis * chassis_T_tcp
+
+    The SAME formula the place envs use live (``_eef_target_T_chassis`` in
+    ``envs/mmt_online_rl_place_*_env.py``), so training and live inference see the
+    same feature. Never falls back to the raw chassis pose or to identity: raises
+    unless every step has a valid calibration, except leading invalid step(s) (see
+    below), which take the clip's constant Δ."""
+    from src.ptr.envs.mmt_online_rl_env import _compose_rpy_poses, _invert_rpy_pose
+
+    if "mobile_base_calibration_valid" not in data.files or \
+            "chassis_T_demonstrated_chassis" not in data.files:
+        raise ValueError("clip has no mobile_base_calibration_valid/"
+                         "chassis_T_demonstrated_chassis (recorded before the ripper "
+                         "saved the calibration) -- cannot build a target-relative pose.")
+    valid = np.asarray(data["mobile_base_calibration_valid"]).reshape(-1).astype(bool)
+    delta = np.asarray(data["chassis_T_demonstrated_chassis"], np.float64).copy()
+    if not valid.all():
+        # The logger can start a tick or two before the first ZzkApiStatus sample, so the
+        # LEADING step(s) of a log may read valid=0 (Δ = zeros) although the calibration
+        # was done. Accept exactly that case: invalid steps form a prefix and every valid
+        # step carries the same Δ (it is one cached value per session) -> use that Δ there.
+        # Anything else (no valid step, a gap, or a changing Δ) raises.
+        n_lead = int(np.argmax(valid)) if valid.any() else len(valid)
+        if (not valid.any() or valid[:n_lead].any() or not valid[n_lead:].all()
+                or len(np.unique(delta[valid], axis=0)) != 1):
+            raise ValueError("clip has steps with mobile_base_calibration_valid=0 that are "
+                             "not just the leading step(s) of a constant-Δ log -- cannot "
+                             "build a target-relative pose.")
+        delta[:n_lead] = delta[n_lead]
+    target = np.asarray(demonstrated_chassis_t_eef_target, np.float64)
+    inv_target = _invert_rpy_pose(target)
+    chassis_T_tcp = np.asarray(data["chassis_T_tcp"], np.float64)
+    out = np.empty_like(chassis_T_tcp)
+    for t in range(len(chassis_T_tcp)):
+        eef_target_T_chassis = _compose_rpy_poses(inv_target, _invert_rpy_pose(delta[t]))
+        out[t] = _compose_rpy_poses(eef_target_T_chassis, chassis_T_tcp[t])
+    return out.astype(np.float32)
+
+
+def load_per_hole_labels(clip_path: Path) -> tuple[np.ndarray, list[str]]:
+    """Per-step ``(T, K)`` float32 hole_filled ground truth for one
+    ``*_clean_contact.npz`` clip's own frame grid, ``(labels, hole_names)``.
+
+    ``holes_<episode>.npz`` (written by label_holes.py /
+    label_holes_from_ft_success.py) stores ``hole_filled (T_raw, K)`` indexed
+    by the RAW episode's own frame order, with no timestamp column of its
+    own -- so this matches each clip frame back to its raw index by exact
+    ``timestamp`` value (a clip is an unmodified index-slice of its raw
+    episode -- see rewards/utils.py::clip_demo -- so timestamps match
+    exactly, the same trick label_holes_from_ft_success.py and
+    clip_episode_video.py use) and reads that row. Expects both the raw
+    episode (``<episode>.npz``) and its holes sidecar in the clip's
+    ``dataset/../raw`` sibling directory (the stage-5..7 pipeline's layout).
+    Raises if either file is missing or a clip timestamp has no raw match."""
+    clip_path = Path(clip_path)
+    episode_name = group_key(clip_path)
+    raw_dir = clip_path.parent.parent / "raw"
+    raw_path, holes_path = raw_dir / f"{episode_name}.npz", raw_dir / f"holes_{episode_name}.npz"
+    if not raw_path.exists() or not holes_path.exists():
+        raise FileNotFoundError(f"{clip_path.name}: need both {raw_path} and {holes_path} "
+                                 f"for per-hole labels")
+    raw = np.load(raw_path, allow_pickle=True)
+    holes = np.load(holes_path, allow_pickle=True)
+    hole_names = [str(n) for n in holes["hole_names"]]
+    hole_filled = holes["hole_filled"].astype(np.float32)  # (T_raw, K)
+
+    index_of_ts = {int(t): i for i, t in enumerate(raw["timestamp"].reshape(-1))}
+    clip = np.load(clip_path, allow_pickle=True)
+    clip_ts = clip["timestamp"].reshape(-1)
+    labels = np.empty((len(clip_ts), len(hole_names)), dtype=np.float32)
+    for i, t in enumerate(clip_ts):
+        idx = index_of_ts.get(int(t))
+        if idx is None:
+            raise ValueError(f"{clip_path.name}: timestamp {t} not found in {episode_name}'s "
+                              f"raw episode -- a clip should be an exact slice of it")
+        labels[i] = hole_filled[idx]
+    return labels, hole_names
+
+
 def load_twist_wrench_episode(
     path: Path,
     *,
     wrench_transform: Callable[[np.ndarray], np.ndarray] = lambda w: w,
+    twist_source: str = "logged",
+    use_pose: bool = False,
+    demonstrated_chassis_t_eef_target=None,
+    per_hole_labels: bool = False,
 ) -> dict:
     """Load one ``*_clean_contact.npz`` clip's measured TCP-frame twist +
     wrench window + per-timestep ``success`` label. ``wrench_transform`` is
@@ -286,20 +392,59 @@ def load_twist_wrench_episode(
     -- pass :func:`causal_highpass_wrench` for the GRU classifier's recipe
     (invariant to the steady contact-force level), or leave it as the
     identity (default) to keep the raw/absolute force level for a
-    control-oriented encoder."""
+    control-oriented encoder.
+
+    ``use_pose``: append the gripper-tip pose as a third feature block after the
+    wrench, giving geometric (position/orientation) information the twist+wrench
+    signal alone can't provide -- see insertion_gru.py's module docstring for
+    why (contact force/motion alone can't disambiguate "truly seated" from
+    "resting against the wrong surface at a similar depth"). The pose is
+    converted to the EEF-TARGET (jig) frame with the clip's own mobile-base
+    calibration Δ (:func:`pose_in_eef_target_frame`), the same feature the live
+    classifier gets (place_success_classifier_state.py), so it does not depend
+    on how the base docked. Requires ``demonstrated_chassis_t_eef_target`` (the
+    task's ``RESET_DEFAULT.demonstrated_chassis_t_eef_target``) and a clip with
+    a valid calibration on every step; otherwise raises.
+
+    ``per_hole_labels``: use :func:`load_per_hole_labels` for ``labels`` (per-step
+    ``(T, K)`` ground truth, one column per hole) instead of the clip's own
+    combined ``success`` column -- for training a model that predicts each
+    hole's state separately. The returned dict's ``hole_names`` is then the
+    ordered list of hole names, else ``None``."""
     data = np.load(path, allow_pickle=True)
-    twist = np.nan_to_num(data["arm_action_without_compliance_tcp"].astype(np.float32))
+    if twist_source == "pose_diff":
+        twist = pose_diff_twist(data["chassis_T_tcp"], data["timestamp"])
+    elif twist_source == "logged":
+        twist = np.nan_to_num(data["arm_action_without_compliance_tcp"].astype(np.float32))
+    else:
+        raise ValueError(f"twist_source must be 'logged' or 'pose_diff', got {twist_source!r}")
     wrench = np.nan_to_num(data["wrench_at_TCP"].astype(np.float32))
-    labels = data["success"].astype(np.float32)
-    if labels.ndim == 2 and labels.shape[1] == 1:
-        labels = labels.squeeze(axis=1)
+    if per_hole_labels:
+        labels, hole_names = load_per_hole_labels(path)
+    else:
+        labels = data["success"].astype(np.float32)
+        if labels.ndim == 2 and labels.shape[1] == 1:
+            labels = labels.squeeze(axis=1)
+        hole_names = None
     T = twist.shape[0]
     assert wrench.shape[0] == T and labels.shape[0] == T, (
         f"{path.name}: length mismatch twist={twist.shape} wrench={wrench.shape} "
         f"labels={labels.shape}")
-    features = np.concatenate([twist, wrench_transform(wrench).reshape(T, -1)],
-                               axis=1).astype(np.float32)
-    return {"path": path, "group": group_key(path), "features": features, "labels": labels}
+    feature_blocks = [twist, wrench_transform(wrench).reshape(T, -1)]
+    if use_pose:
+        if demonstrated_chassis_t_eef_target is None:
+            raise ValueError("use_pose=True requires demonstrated_chassis_t_eef_target")
+        try:
+            pose = np.nan_to_num(
+                pose_in_eef_target_frame(data, demonstrated_chassis_t_eef_target))
+        except ValueError as e:
+            raise ValueError(f"{path.name}: {e}") from None
+        assert pose.shape[0] == T, (
+            f"{path.name}: length mismatch pose={pose.shape} vs T={T}")
+        feature_blocks.append(pose)
+    features = np.concatenate(feature_blocks, axis=1).astype(np.float32)
+    return {"path": path, "group": group_key(path), "features": features, "labels": labels,
+            "hole_names": hole_names}
 
 
 def load_all_episodes(data_dir: Path, seg_glob: str, **load_kwargs) -> list[dict]:

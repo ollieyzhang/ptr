@@ -21,9 +21,10 @@ from src.ptr.rewards.utils import (
 )
 
 # --- Directories --------------------------------------------------------------
-# All place-task demonstrations live under data/place/episodes/<date>/.
+# Place-task demonstrations live under <DATA_DIR>/episodes/<date>/, with DATA_DIR
+# per object (data/place_small, data/place_large, ...); set it via the DATA_DIR env.
 PROJECT_DIR = Path(PROJECT_ROOT)
-PLACE_DATA_DIR = Path(os.environ.get("DATA_DIR", Path(BASE_DATA_DIR) / "place"))
+PLACE_DATA_DIR = Path(os.environ.get("DATA_DIR", Path(BASE_DATA_DIR) / "place_small"))
 EPISODES_DIR = PLACE_DATA_DIR / "episodes"
 
 
@@ -36,7 +37,9 @@ def list_labeled_episodes(folder: Path) -> list[Path]:
 
 
 def available_folders() -> list[str]:
-    """Sub-folders (usually collection dates) under data/place/episodes/."""
+    """Sub-folders (usually collection dates) under <DATA_DIR>/episodes/."""
+    if not EPISODES_DIR.is_dir():
+        return []
     return sorted(p.name for p in EPISODES_DIR.iterdir() if p.is_dir())
 
 
@@ -49,8 +52,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "folder",
-        help="Folder under data/place/episodes/, normally the collection "
+        help="Folder under <DATA_DIR>/episodes/, normally the collection "
              "date (e.g. 2026-07-06).",
+    )
+    parser.add_argument(
+        "--raw-dir", type=Path, default=None,
+        help="Directory of raw episode_NNN.npz to read "
+             "(default: <DATA_DIR>/episodes/<folder>/raw).",
+    )
+    parser.add_argument(
+        "--dataset-dir", type=Path, default=None,
+        help="Directory to write *_clean_contact.npz clips into "
+             "(default: <DATA_DIR>/episodes/<folder>/dataset).",
     )
     parser.add_argument(
         "--preprocess", action="store_true",
@@ -86,8 +99,8 @@ if __name__ == "__main__":
     # Each collection date is split into raw/ (merged episode_NNN.npz, the input)
     # and dataset/ (the *_clean_contact.npz clips this step produces).
     episode_dir = EPISODES_DIR / args.folder
-    raw_dir = episode_dir / "raw"
-    dataset_dir = episode_dir / "dataset"
+    raw_dir = args.raw_dir or episode_dir / "raw"
+    dataset_dir = args.dataset_dir or episode_dir / "dataset"
     if not raw_dir.is_dir():
         raise SystemExit(
             f"raw folder not found: {raw_dir}\n"

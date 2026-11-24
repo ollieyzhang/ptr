@@ -31,15 +31,22 @@ Shows (same XyYawPanel as tests/7test_teleop_within_state_range.py -- that
 script's live, no-policy pre-check viewer for this SAME safety box):
   - Top-down (x, y) trail of the gripper-tip pose in EEF-TARGET frame (see
     PlaceEnv.assemble_state's docstring for what that frame is and why), with
-    a reference SQUARE at --state_range (PlaceEnv's STATE_RANGE default)
-    marking the position half of _within_state_range()'s safety box, centered
-    on the eef-target frame's own origin (DEMONSTRATED_CHASSIS_T_EEF_TARGET,
-    the recorded successful-insertion pose).
-  - A yaw needle + a --orientation_range reference wedge (PlaceEnv's
-    ORIENTATION_RANGE default) -- the orientation half of that same box.
-  - A narrow side panel for z: a +/-STATE_RANGE reference box around the
-    eef-target frame's z=0 origin, with a horizontal line marking the CURRENT
-    z -- same vertical meters-per-pixel scale as the XY panel's own square.
+    a reference RECTANGLE for x/y marking the position half of
+    _within_state_range()'s safety box (per-axis lo/hi, so it can be
+    asymmetric), relative to the eef-target frame's own origin
+    (DEMONSTRATED_CHASSIS_T_EEF_TARGET, the recorded successful-insertion pose).
+  - A yaw needle + a reference wedge (the task's orientation_range) -- the
+    orientation half of that same box.
+  - A narrow side panel for z: the box's z lo..hi around the eef-target frame's
+    z=0 origin, with a horizontal line marking the CURRENT z -- same vertical
+    meters-per-pixel scale as the XY panel.
+
+The box and wedge are read from ``--task``'s config (src/ptr/config/
+place_<size>_config.py::STATE_RANGE_DEFAULT) -- the SAME single definition the
+task's env enforces -- via a plain import of that (light, dataclass-only) config
+module, so this viewer still never imports the env/jax. --state_range /
+--orientation_range remain as optional overrides. Restart the viewer after editing
+the config (it reads it once at startup).
   - z, roll/pitch/yaw (degrees) of that same pose.
   - The twist actually sent this tick (chassis frame, post safety-zeroing).
   - state_in_range / expert_control / mobile_base_calibration_valid flags,
@@ -49,12 +56,13 @@ script's live, no-policy pre-check viewer for this SAME safety box):
     training process, not separate position/orientation flags).
 
 Usage:
-    uv run python src/ptr/tests/pose_action_viewer_while_learning.py
-    uv run python src/ptr/tests/pose_action_viewer_while_learning.py \
-        --address /tmp/my_run_pose_action.sock --state_range 0.05 \
-        --orientation_range 0.4712 --trail 200
+    uv run python src/ptr/tests/pose_action_viewer_while_learning.py --task place_large
+    uv run python src/ptr/tests/pose_action_viewer_while_learning.py --task place_large \
+        --address /tmp/my_run_pose_action.sock --trail 200
+    # --state_range R (symmetric +-R cube) / --orientation_range RAD override the config.
 """
 import argparse
+import importlib
 import signal
 import sys
 import threading
@@ -105,6 +113,25 @@ def _flag_line(canvas, x, y, label, value_ok):
     _draw_text(canvas, text, (x, y), 0.55, GREEN_BGR if value_ok else RED_BGR)
 
 
+def resolve_state_range(task, state_range=None, orientation_range=None):
+    """(lo[3], hi[3], orientation_range) of the safety box to draw: read from the task
+    config's STATE_RANGE_DEFAULT (what the env enforces); an explicit ``state_range``
+    (symmetric +-R cube) or ``orientation_range`` overrides the config value."""
+    cfg = importlib.import_module(f"src.ptr.config.{task}_config").STATE_RANGE_DEFAULT
+    lo = np.asarray(cfg.position_lo, np.float64)
+    hi = np.asarray(cfg.position_hi, np.float64)
+    if state_range is not None:
+        lo, hi = np.full(3, -float(state_range)), np.full(3, float(state_range))
+    orient = cfg.orientation_range if orientation_range is None else float(orientation_range)
+    return lo, hi, orient
+
+
+def plot_half_range(lo, hi):
+    """Half-range (m) of the XY/Z panels: 2.5x the box's farthest edge from the origin
+    (never below 0.05) -- ONE value shared by both panels so they keep the same scale."""
+    return max(float(np.max(np.abs(np.concatenate([lo, hi])))) * 2.5, 0.05)
+
+
 class XyYawPanel:
     """Top-down (x, y) trail + yaw needle, drawn on a fixed PLOT_SIZE square
     canvas. SAME panel as tests/7test_teleop_within_state_range.py's own
@@ -122,12 +149,13 @@ class XyYawPanel:
     process (see _maybe_publish_pose_action_frame) -- so a single ``in_range``
     bool colours the square/wedge/needle/trail-dot here."""
 
-    def __init__(self, state_range: float, orientation_range: float, trail_len: int):
-        self.lim = max(state_range * 2.5, 0.05)
+    def __init__(self, lo, hi, orientation_range: float, trail_len: int, lim: float):
+        self.lim = lim
         self.trail: deque = deque(maxlen=trail_len)
         self.half = PLOT_SIZE // 2
         self.scale = (self.half - MARGIN) / self.lim   # px per meter
-        self.state_range = state_range
+        self.lo = np.asarray(lo, np.float64)
+        self.hi = np.asarray(hi, np.float64)
         self.orientation_range = orientation_range
         self.needle_len_px = self.half - MARGIN
 
@@ -150,13 +178,13 @@ class XyYawPanel:
         cv2.line(canvas, (self.half, 0), (self.half, PLOT_SIZE), GREY_BGR, 1)
         cv2.line(canvas, (0, self.half), (PLOT_SIZE, self.half), GREY_BGR, 1)
 
-        # Position half of the safety box: a +/-STATE_RANGE SQUARE (position is
-        # boxed per-axis in _within_state_range(), not a radius).
-        half_px = int(round(self.state_range * self.scale))
-        if half_px > 0:
-            cv2.rectangle(canvas, (self.half - half_px, self.half - half_px),
-                         (self.half + half_px, self.half + half_px), GREY_BGR, 1,
-                         cv2.LINE_AA)
+        # Position half of the safety box: the x/y RECTANGLE lo..hi (position is boxed
+        # per-axis in _within_state_range(), not a radius; may be asymmetric about
+        # the origin). +y is up, so the top edge is hi_y.
+        top_left = self._to_px(self.lo[0], self.hi[1])
+        bottom_right = self._to_px(self.hi[0], self.lo[1])
+        if bottom_right[0] > top_left[0] and bottom_right[1] > top_left[1]:
+            cv2.rectangle(canvas, top_left, bottom_right, GREY_BGR, 1, cv2.LINE_AA)
 
         # Origin crosshair (DEMONSTRATED_CHASSIS_T_EEF_TARGET's own origin).
         cv2.drawMarker(canvas, (self.half, self.half), WHITE_BGR,
@@ -186,27 +214,29 @@ class XyYawPanel:
 
         _draw_text(canvas, "gripper-tip [x, y, yaw], top-down (eef-target frame)",
                   (8, 20), 0.5, WHITE_BGR)
-        _draw_text(canvas, f"square=+/-{self.state_range:.3f} m   "
-                          f"wedge=+/-{deg:.1f} deg", (8, PLOT_SIZE - 10), 0.45, GREY_BGR)
+        _draw_text(canvas, f"x[{self.lo[0]:+.3f},{self.hi[0]:+.3f}] y[{self.lo[1]:+.3f},"
+                          f"{self.hi[1]:+.3f}] m  wedge +/-{deg:.1f} deg",
+                   (8, PLOT_SIZE - 10), 0.42, GREY_BGR)
         return canvas
 
 
 class ZPanel:
-    """Narrow side panel for z: a +/-STATE_RANGE reference box around the
-    eef-target frame's z=0 origin, with a horizontal line marking the CURRENT
+    """Narrow side panel for z: the safety box's z lo..hi reference box relative to
+    the eef-target frame's z=0 origin, with a horizontal line marking the CURRENT
     z. SAME panel as tests/7test_teleop_within_state_range.py's own ZPanel --
     uses the SAME vertical meters-per-pixel scale as XyYawPanel (same
-    PLOT_SIZE/MARGIN, same state_range*2.5 half-range), so this box's height
+    PLOT_SIZE/MARGIN, same plot_half_range()), so this box's height
     is directly comparable to that panel's own reference square -- +z is up
     (pixel rows decrease), matching the XY panel's +y-up convention. Redrawn
     from scratch each tick, same as XyYawPanel."""
 
-    def __init__(self, state_range: float, width: int = Z_PANEL_WIDTH):
-        self.lim = max(state_range * 2.5, 0.05)
+    def __init__(self, z_lo: float, z_hi: float, lim: float, width: int = Z_PANEL_WIDTH):
+        self.lim = lim
         self.width = width
         self.half = PLOT_SIZE // 2
         self.scale = (self.half - MARGIN) / self.lim   # px per meter, matches XyYawPanel
-        self.state_range = state_range
+        self.z_lo = float(z_lo)
+        self.z_hi = float(z_hi)
 
     def _to_py(self, z: float) -> int:
         return int(round(self.half - z * self.scale))
@@ -223,10 +253,10 @@ class ZPanel:
         # Vertical axis through the origin.
         cv2.line(canvas, (cx, 0), (cx, PLOT_SIZE), GREY_BGR, 1)
 
-        # Position half of the safety box: a +/-STATE_RANGE box (same GREY_BGR
-        # reference as XyYawPanel's square/wedge).
-        top_py = self._to_py(self.state_range)
-        bottom_py = self._to_py(-self.state_range)
+        # Position half of the safety box: the z lo..hi box (same GREY_BGR reference
+        # as XyYawPanel's rectangle/wedge). +z is up, so the top edge is z_hi.
+        top_py = self._to_py(self.z_hi)
+        bottom_py = self._to_py(self.z_lo)
         half_box_w = self.width // 2 - MARGIN // 2
         cv2.rectangle(canvas, (cx - half_box_w, top_py), (cx + half_box_w, bottom_py),
                      GREY_BGR, 1, cv2.LINE_AA)
@@ -243,7 +273,7 @@ class ZPanel:
         cv2.line(canvas, (4, z_py), (self.width - 4, z_py), colour, 2, cv2.LINE_AA)
 
         _draw_text(canvas, "z", (8, 20), 0.5, WHITE_BGR)
-        _draw_text(canvas, f"+/-{self.state_range:.3f} m", (4, PLOT_SIZE - 10), 0.4, GREY_BGR)
+        _draw_text(canvas, f"[{self.z_lo:+.3f},{self.z_hi:+.3f}]", (4, PLOT_SIZE - 10), 0.4, GREY_BGR)
         return canvas
 
 
@@ -254,16 +284,18 @@ def parse_args():
                    help="Unix socket the training process's pose/action publisher "
                         "is listening on -- must match the running PlaceEnv's "
                         "POSE_ACTION_VIZ_ADDRESS (default matches it).")
-    p.add_argument("--state_range", type=float, default=0.05,
-                   help="Half-width (m) of the reference square drawn around the "
-                        "eef-target origin -- this viewer never touches PlaceEnv's "
-                        "config, so pass the task's actual STATE_RANGE if you want "
-                        "the square to mean something (default matches today's "
-                        "PlaceEnv.STATE_RANGE).")
-    p.add_argument("--orientation_range", type=float, default=0.15 * np.pi,
-                   help="Half-width (rad) of the reference wedge drawn around the "
-                        "eef-target origin's yaw -- same caveat as --state_range "
-                        "(default matches today's PlaceEnv.ORIENTATION_RANGE).")
+    p.add_argument("--task", default="place_small",
+                   choices=["place_small", "place_middle", "place_large", "place_large_cam"],
+                   help="Which task's config to read the safety box (position lo/hi per "
+                        "axis, orientation range) from: "
+                        "src/ptr/config/<task>_config.py::STATE_RANGE_DEFAULT -- must "
+                        "match whichever task is actually training and publishing.")
+    p.add_argument("--state_range", type=float, default=None,
+                   help="Optional override: draw a symmetric +-R (m) cube instead of "
+                        "the task config's box.")
+    p.add_argument("--orientation_range", type=float, default=None,
+                   help="Optional override (rad) of the config's orientation wedge "
+                        "half-width.")
     p.add_argument("--trail", type=int, default=200,
                    help="Number of recent (x, y) points to keep in the trail.")
     return p.parse_args()
@@ -271,6 +303,12 @@ def parse_args():
 
 def main():
     args = parse_args()
+    lo, hi, orientation_range = resolve_state_range(
+        args.task, args.state_range, args.orientation_range)
+    lim = plot_half_range(lo, hi)
+    info(f"task={args.task}: safety box lo={np.round(lo, 3).tolist()} hi={np.round(hi, 3).tolist()} m, "
+         f"orientation +/-{np.degrees(orientation_range):.1f} deg "
+         f"({'config' if args.state_range is None and args.orientation_range is None else 'config + CLI override'})")
     info(f"Connecting to pose/action viz publisher at {args.address} ...")
     info("(blocks/retries until PlaceEnv(visualize_pose_action=True) is up -- "
          "start this viewer anytime.)")
@@ -294,8 +332,8 @@ def main():
 
     window = "pose_action_viewer_while_learning"
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
-    xy_panel = XyYawPanel(args.state_range, args.orientation_range, args.trail)
-    z_panel = ZPanel(args.state_range)
+    xy_panel = XyYawPanel(lo, hi, orientation_range, args.trail, lim)
+    z_panel = ZPanel(lo[2], hi[2], lim)
 
     n_drawn = 0
     last_timestamp = None

@@ -24,10 +24,10 @@ the other live viewers.
 
 Usage:
     uv run python src/ptr/tests/plot_onlinerl_loop_live.py \\
-        --dir src/ptr/training/outputs/place_residual_20260923v8
+        --dir src/ptr/training/outputs/place_small_residual_20260923v8
 
     uv run python src/ptr/tests/plot_onlinerl_loop_live.py \\
-        --dir src/ptr/training/outputs/place_residual_20260923v8 --interval 30
+        --dir src/ptr/training/outputs/place_small_residual_20260923v8 --interval 30
 """
 import argparse
 import subprocess

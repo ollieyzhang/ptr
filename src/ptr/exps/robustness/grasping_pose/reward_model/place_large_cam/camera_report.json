@@ -1,0 +1,242 @@
+[
+ {
+  "source_episode": "0000",
+  "n_steps": 267,
+  "cameras": {
+   "rgb": {
+    "n_valid": 267,
+    "max_abs_skew_ms": 0.0
+   },
+   "rgb_left_wrist": {
+    "n_valid": 266,
+    "max_abs_skew_ms": 0.800619
+   },
+   "rgb_right_wrist": {
+    "n_valid": 266,
+    "max_abs_skew_ms": 0.800619
+   }
+  },
+  "logset": "log_2026-11-03-16-32-15.mmt",
+  "ignored_static": [],
+  "outputs": [
+   {
+    "file": "episode_000.npz",
+    "steps": [
+     0,
+     266
+    ]
+   }
+  ],
+  "camera_events": []
+ },
+ {
+  "source_episode": "0001",
+  "n_steps": 285,
+  "cameras": {
+   "rgb": {
+    "n_valid": 285,
+    "max_abs_skew_ms": 0.0
+   },
+   "rgb_left_wrist": {
+    "n_valid": 285,
+    "max_abs_skew_ms": 0.9128919999999999
+   },
+   "rgb_right_wrist": {
+    "n_valid": 284,
+    "max_abs_skew_ms": 0.9128919999999999
+   }
+  },
+  "logset": "log_2026-11-03-16-33-11.mmt",
+  "ignored_static": [],
+  "outputs": [
+   {
+    "file": "episode_001.npz",
+    "steps": [
+     0,
+     284
+    ]
+   }
+  ],
+  "camera_events": []
+ },
+ {
+  "source_episode": "0002",
+  "n_steps": 317,
+  "cameras": {
+   "rgb": {
+    "n_valid": 317,
+    "max_abs_skew_ms": 0.0
+   },
+   "rgb_left_wrist": {
+    "n_valid": 317,
+    "max_abs_skew_ms": 0.84059
+   },
+   "rgb_right_wrist": {
+    "n_valid": 317,
+    "max_abs_skew_ms": 0.84059
+   }
+  },
+  "logset": "log_2026-11-03-16-37-32.mmt",
+  "ignored_static": [],
+  "outputs": [
+   {
+    "file": "episode_002.npz",
+    "steps": [
+     0,
+     316
+    ]
+   }
+  ],
+  "camera_events": []
+ },
+ {
+  "source_episode": "0003",
+  "n_steps": 142,
+  "cameras": {
+   "rgb": {
+    "n_valid": 142,
+    "max_abs_skew_ms": 0.0
+   },
+   "rgb_left_wrist": {
+    "n_valid": 142,
+    "max_abs_skew_ms": 0.8191849999999999
+   },
+   "rgb_right_wrist": {
+    "n_valid": 142,
+    "max_abs_skew_ms": 0.8191849999999999
+   }
+  },
+  "logset": "log_2026-11-03-16-38-39.mmt",
+  "ignored_static": [],
+  "outputs": [
+   {
+    "file": "episode_003.npz",
+    "steps": [
+     0,
+     141
+    ]
+   }
+  ],
+  "camera_events": []
+ },
+ {
+  "source_episode": "0004",
+  "n_steps": 213,
+  "cameras": {
+   "rgb": {
+    "n_valid": 213,
+    "max_abs_skew_ms": 0.0
+   },
+   "rgb_left_wrist": {
+    "n_valid": 212,
+    "max_abs_skew_ms": 0.839456
+   },
+   "rgb_right_wrist": {
+    "n_valid": 212,
+    "max_abs_skew_ms": 0.839456
+   }
+  },
+  "logset": "log_2026-11-03-16-41-15.mmt",
+  "ignored_static": [],
+  "outputs": [
+   {
+    "file": "episode_004.npz",
+    "steps": [
+     0,
+     212
+    ]
+   }
+  ],
+  "camera_events": []
+ },
+ {
+  "source_episode": "0005",
+  "n_steps": 157,
+  "cameras": {
+   "rgb": {
+    "n_valid": 157,
+    "max_abs_skew_ms": 0.0
+   },
+   "rgb_left_wrist": {
+    "n_valid": 157,
+    "max_abs_skew_ms": 0.796373
+   },
+   "rgb_right_wrist": {
+    "n_valid": 157,
+    "max_abs_skew_ms": 0.796373
+   }
+  },
+  "logset": "log_2026-11-03-16-42-10.543101238.mmt",
+  "ignored_static": [],
+  "outputs": [
+   {
+    "file": "episode_005.npz",
+    "steps": [
+     0,
+     156
+    ]
+   }
+  ],
+  "camera_events": []
+ },
+ {
+  "source_episode": "0006",
+  "n_steps": 275,
+  "cameras": {
+   "rgb": {
+    "n_valid": 275,
+    "max_abs_skew_ms": 0.0
+   },
+   "rgb_left_wrist": {
+    "n_valid": 275,
+    "max_abs_skew_ms": 0.762523
+   },
+   "rgb_right_wrist": {
+    "n_valid": 274,
+    "max_abs_skew_ms": 0.762523
+   }
+  },
+  "logset": "log_2026-11-03-16-44-32.mmt",
+  "ignored_static": [],
+  "outputs": [
+   {
+    "file": "episode_006.npz",
+    "steps": [
+     0,
+     274
+    ]
+   }
+  ],
+  "camera_events": []
+ },
+ {
+  "source_episode": "0007",
+  "n_steps": 180,
+  "cameras": {
+   "rgb": {
+    "n_valid": 180,
+    "max_abs_skew_ms": 0.0
+   },
+   "rgb_left_wrist": {
+    "n_valid": 180,
+    "max_abs_skew_ms": 0.8026099999999999
+   },
+   "rgb_right_wrist": {
+    "n_valid": 180,
+    "max_abs_skew_ms": 0.8026099999999999
+   }
+  },
+  "logset": "log_2026-11-03-16-45-32.mmt",
+  "ignored_static": [],
+  "outputs": [
+   {
+    "file": "episode_007.npz",
+    "steps": [
+     0,
+     179
+    ]
+   }
+  ],
+  "camera_events": []
+ }
+]

@@ -37,10 +37,10 @@ other --task, same guard as mmt_online_rl_residual.py.
 Usage (run via eval_actor.sh for the live pose/action + reward viewers too):
     uv run python src/ptr/training/mmt_online_rl_residual_compare_eval.py --task place \\
         --robot tzkm0004 --episodes 10 \\
-        --checkpoint_path src/ptr/training/outputs/place_residual_20260923v8.1/best_checkpoint
+        --checkpoint_path src/ptr/training/outputs/place_small_residual_20260923v8.1/best_checkpoint
 
     ./src/ptr/training/eval_actor.sh \\
-        src/ptr/training/outputs/place_residual_20260923v8.1/best_checkpoint \\
+        src/ptr/training/outputs/place_small_residual_20260923v8.1/best_checkpoint \\
         --task place --robot tzkm0004 \\
         --eval_script src/ptr/training/mmt_online_rl_residual_compare_eval.py -- --episodes 10
 """

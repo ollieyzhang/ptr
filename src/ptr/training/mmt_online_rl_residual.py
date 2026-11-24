@@ -10,8 +10,8 @@ task).
 Motivation (place task): a plain SAC policy with a fully free 4D action space
 was converging to ~60% success and getting stuck in local minima. The base
 policy here always pulls toward the jig/EEF-target frame's origin (x, y, z)
-and zero yaw, at a FIXED speed (see envs/mmt_online_rl_place_env.py::
-bang_bang_attractor_action / config/place_config.py::PlaceResidualConfig) --
+and zero yaw, at a FIXED speed (see envs/mmt_online_rl_place_small_env.py::
+bang_bang_attractor_action / config/place_small_config.py::PlaceResidualConfig) --
 covering "go toward the peg and insert" for free, so the residual SAC policy
 only has to learn (a) the ~2cm offset between that assumed origin and the
 TRUE successful-insertion region (a camera pose-estimation error, not
@@ -31,7 +31,7 @@ ONLY behavioral differences from a plain mmt_online_rl.py run:
      would have produced the same effect -- see that class's docstring for
      why this matters: without it, the replay/demo buffer would mix two
      different meanings of "action" under one action space).
-  2. PlaceEnv's own policy_output_bias_init (a fresh-agent initial-bias trick
+  2. PlaceSmallEnv's own policy_output_bias_init (a fresh-agent initial-bias trick
      for the SAME kind of "encourage descent" nudge) is force-disabled --
      the base policy already supplies a persistent, stronger version of that
      pull every step, so stacking both would just eat into the residual's
@@ -84,7 +84,7 @@ def _wrap_with_residual(env, task):
     if base_policy_fn is None:
         raise SystemExit(
             f"{task.__name__} has no base_policy_fn -- residual training is only "
-            f"wired for 'place' today (see envs/mmt_online_rl_place_env.py::"
+            f"wired for the place tasks today (see envs/mmt_online_rl_place_small_env.py::"
             f"bang_bang_attractor_action).")
     return ResidualActionWrapper(env, base_policy_fn)
 

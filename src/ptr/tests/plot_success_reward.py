@@ -64,6 +64,10 @@ TASK_SPECS = {
     "place": (_reward_test.PLACE_FIELDNAMES, _reward_test.PLACE_PLOT_SPEC,
               _reward_test.PLACE_BOOL_FIELDNAMES),
 }
+# 1test_success_reward.py saves --task place_<size> into the CSV/.meta.json; they all share
+# the place columns/panels ("place" above stays for CSVs recorded before the rename).
+for _size in ("small", "middle", "large"):
+    TASK_SPECS[f"place_{_size}"] = TASK_SPECS["place"]
 
 
 def _to_bool(s):

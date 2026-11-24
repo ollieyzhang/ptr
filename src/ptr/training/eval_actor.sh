@@ -36,7 +36,7 @@
 #   ./eval_actor.sh src/ptr/training/outputs/place_v6 --task place --robot tzkm0004
 #
 #   # residual place checkpoint's best_checkpoint/, real robot, 20 episodes
-#   ./eval_actor.sh src/ptr/training/outputs/place_residual_20260923v8.1/best_checkpoint \
+#   ./eval_actor.sh src/ptr/training/outputs/place_small_residual_20260923v8.1/best_checkpoint \
 #       --task place --robot tzkm0004 \
 #       --eval_script src/ptr/training/mmt_online_rl_residual_eval.py -- --episodes 20
 set -euo pipefail

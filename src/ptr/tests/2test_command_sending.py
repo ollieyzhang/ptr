@@ -32,6 +32,15 @@ to what was sent, so a MISMATCH (frame convention drift, wrong part_name, compli
 not engaging) shows up immediately instead of only being inferred from watching the
 robot. Phase 4 reads back {arm}_gripper_position directly.
 
+Task mode (--task place_large_cam): builds that task's REAL env (the same constructor
+arguments mmt_online_rl.py's make_env() uses) and runs a fifth phase, ``policy_step``, that
+drives the env's own ``step()`` with scripted normalized actions -- i.e. exactly the training
+pipeline: denormalize -> tilt hold -> safety/box check -> velocity ``_send_command`` ->
+5 Hz sleep -> observation + live reward. It records the twist actually sent, the obs
+timestamp it was stamped with, the executed twist the server echoes, the measured TCP
+velocity, and the step timing. With --task the default phase is ``policy_step`` only.
+  python src/ptr/tests/2test_command_sending.py --robot tzkmc0003 --task place_large_cam
+
 SAFETY:
   * Put the arm (and, for phase 3, the base) in FREE SPACE with clearance first.
   * All magnitudes are fixed, safe defaults -- printed before each phase's confirmation.
@@ -85,6 +94,7 @@ ROT_AXES = [("wx", 3), ("wy", 4), ("wz", 5)]
 POSE_POS_AXES = [("x", 0), ("y", 1), ("z", 2)]
 POSE_ROT_AXES = [("rx", 3), ("ry", 4), ("rz", 5)]
 ALL_PHASES = ["twist", "position", "navigation", "gripper"]
+TASK_PHASES = ["policy_step"]   # only with --task (needs the task env)
 
 # --- Fixed, safe defaults for every phase -- NOT CLI flags. Printed + confirmed
 # before each phase sends anything (see the phase_* functions). ------------------
@@ -126,8 +136,27 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     add_robot_args(p)  # --robot/--config/--zzk_api_client_path/--robot_hostname/--robot_port/--arm
-    p.add_argument("--phases", default="all",
-                   help=f"Comma-separated subset of {ALL_PHASES}, or 'all' (default).")
+    p.add_argument("--phases", default=None,
+                   help=f"Comma-separated subset of {ALL_PHASES + TASK_PHASES}, or 'all'. Default: "
+                        "'all' without --task, 'policy_step' with --task.")
+    p.add_argument("--task", default=None,
+                   help="Task name (src/ptr/envs/mmt_online_rl_<task>_env.py, e.g. place_large_cam): "
+                        "build that task's real env and enable the 'policy_step' phase.")
+    p.add_argument("--amp", type=float, default=0.2,
+                   help="policy_step: normalized action amplitude of the per-axis legs (1.0 = the "
+                        "env's full per-axis speed).")
+    p.add_argument("--leg_steps", type=int, default=15,
+                   help="policy_step: env steps per +/- leg (15 steps = 3 s at 5 Hz).")
+    p.add_argument("--seed", type=int, default=0, help="policy_step: seed of the random-action leg.")
+    p.add_argument("--no_compliance", action="store_true",
+                   help="DIAGNOSTIC (--task only): build the env with enable_compliance=False, so "
+                        "velocity commands are sent as plain 6-element twists with no compliance "
+                        "request (the training run always uses compliance ON). Use it to see "
+                        "whether shaking comes from the admittance controller.")
+    p.add_argument("--reset_first", action="store_true",
+                   help="policy_step: run the task env's own reset() (moves the arm through the "
+                        "reset stages) before the legs. Without it the arm must already be inside "
+                        "the task's safety box.")
     p.add_argument("--tcp", default="gripper_tip", choices=["gripper_tip", "arm_tip"])
     p.add_argument("--rate", type=float, default=5.0, help="Control rate (Hz).")
     p.add_argument("--yes", action="store_true",
@@ -525,9 +554,142 @@ def phase_gripper(env, args, log):
 
 
 # ---------------------------------------------------------------------------
+# Phase 5 (--task only): the task env's REAL step() pipeline
+# ---------------------------------------------------------------------------
+def policy_step_patterns(n_dims, amp, leg_steps, seed):
+    """[(name, [normalized action, ...])]: hold, then +amp / -amp on each action axis, then a
+    uniform-random [-1, 1] leg (what the actor's random_steps phase sends), then a short hold."""
+    zero = np.zeros(n_dims, np.float32)
+    axis_names = ["x", "y", "z", "yaw", "wx", "wy", "wz"][:n_dims]
+    patterns = [("hold", [zero] * leg_steps)]
+    for i, name in enumerate(axis_names):
+        up = zero.copy()
+        up[i] = amp
+        patterns += [(f"{name}+", [up] * leg_steps), (f"{name}-", [-up] * leg_steps)]
+    rng = np.random.default_rng(seed)
+    patterns.append(("random", [rng.uniform(-1.0, 1.0, n_dims).astype(np.float32)
+                                for _ in range(2 * leg_steps)]))
+    patterns.append(("hold_end", [zero] * 5))
+    return patterns
+
+
+def phase_policy_step(env, args, log):
+    from scipy.spatial.transform import Rotation
+    mod = sys.modules[type(env).__module__]
+    mode = env.action_config.mode
+    scale = np.asarray(mod._ACTION_SCALES[mode], np.float64)
+    arm_key = f"{env.arm}_arm"
+    period = env.control_period
+    print(f"\n=== Phase 5: {type(env).__name__}.step() pipeline (velocity, compliance "
+          f"{'ON' if env.enable_compliance else 'OFF'}) ===")
+    print(f"  command_mode={env.cfg.command_mode} tcp={env.tcp} control={1.0 / period:.1f} Hz "
+          f"action mode={mode} per-axis scale (m/s | rad/s)={np.round(scale, 4).tolist()}")
+    print(f"  tilt hold: gain={env.cfg.orientation_hold_gain} /s, max={env.cfg.max_orientation_hold_rate} rad/s")
+    print(f"  legs: amp={args.amp} ({np.round(args.amp * scale, 4).tolist()}) x {args.leg_steps} steps, "
+          f"then a uniform-random [-1,1] leg ({2 * args.leg_steps} steps)")
+
+    # The tilt hold regulates the tool +Z axis to the orientation captured ONCE when the env was
+    # built (env.reset_ee_orientation) -- a stale reference makes the arm rotate at up to
+    # max_orientation_hold_rate on every step.
+    cur = Rotation.from_euler("xyz", np.asarray(env.current_ee_pose()[3:6], np.float64))
+    ref = Rotation.from_euler("xyz", np.asarray(env.reset_ee_orientation, np.float64)[:3])
+    tilt_deg = float(np.degrees(np.arccos(np.clip(np.dot(cur.apply([0, 0, 1]), ref.apply([0, 0, 1])), -1, 1))))
+    hold_w = float(np.linalg.norm(mod._roll_pitch_hold_velocity(env)))
+    info(f"tilt-hold reference vs current tool axis: {tilt_deg:.2f} deg  (hold would command "
+         f"{hold_w:.4f} rad/s now)")
+
+    if args.reset_first:
+        if not confirm(args, f"policy_step will run {type(env).__name__}.reset() (the arm moves through "
+                             f"the reset stages). Workspace clear?"):
+            return
+        env.reset()
+    pose_t = env.current_ee_pose_eef_target_frame()
+    if pose_t is None:
+        fail("no target-frame pose (mobile base calibration invalid?) -- step() would hold every step.")
+        return
+    inside = bool(np.all(pose_t[:3] >= mod.STATE_RANGE_LO) and np.all(pose_t[:3] <= mod.STATE_RANGE_HI))
+    info(f"target-frame pose x,y,z={np.round(pose_t[:3] * 1e3, 1).tolist()} mm  box lo={np.round(mod.STATE_RANGE_LO * 1e3, 0).tolist()} "
+         f"hi={np.round(mod.STATE_RANGE_HI * 1e3, 0).tolist()} mm -> {'inside' if inside else 'OUTSIDE'}")
+    if not inside:
+        fail("the arm is outside the safety box, so step() would hold every step. Move it inside "
+             "(e.g. run the episode reset) or pass --reset_first.")
+        return
+    if not confirm(args, f"Is the {args.arm} arm in FREE SPACE (not touching the part or the jig)? "
+                         f"It will move up to ~{args.amp * scale[0] * args.leg_steps * period * 1e3:.0f} mm per leg."):
+        return
+
+    if env.reward_fn is not None and env._status is not None:
+        env.reward_fn.reset(env._status)
+    env._poll_status()   # fresh obs timestamp for the first step
+
+    sent = []   # (wall time, obs timestamp ns, commanded twist) of every _send_command call
+    orig_send = env._send_command
+
+    def _capture(command, observation_timestamp, tcp):
+        sent.append((time.time(), int(observation_timestamp),
+                     np.asarray(command[arm_key], np.float64)[:6]))
+        return orig_send(command, observation_timestamp, tcp)
+
+    env._send_command = _capture
+    step_ms, gaps_ms, obs_dts_ms, triggered, latched = [], [], [], 0, 0
+    last_start = None
+    try:
+        for name, actions in policy_step_patterns(len(scale), args.amp, args.leg_steps, args.seed):
+            cmd_v, meas_v, flips, prev_sign = [], [], 0, None
+            print(f"-- {name} ({len(actions)} steps)")
+            for a in actions:
+                n_before = len(sent)
+                ts0, p0 = env._status.get("timestamp"), np.asarray(env.current_ee_pose()[:3], np.float64)
+                t0 = time.time()
+                _, _, _, _, step_info = env.step(a)
+                dur = time.time() - t0
+                step_ms.append(dur * 1e3)
+                if last_start is not None:
+                    gaps_ms.append((t0 - last_start) * 1e3)
+                last_start = t0
+                ts1, p1 = env._status.get("timestamp"), np.asarray(env.current_ee_pose()[:3], np.float64)
+                v_meas = (p1 - p0) / ((ts1 - ts0) * 1e-9) if ts0 and ts1 and ts1 > ts0 else np.full(3, np.nan)
+                _, motion = latest_reference_motion(env, arm_key, timeout=0.05, poll=0.01, source=SOURCE_POLICY)
+                echoed = (np.asarray(motion["chassis_V_tcp"], np.float32)
+                          if motion is not None and motion["chassis_V_tcp"] is not None else None)
+                if len(sent) > n_before:
+                    wall, obs_ts, twist = sent[-1]
+                    if len(sent) > 1 and n_before > 0:
+                        obs_dts_ms.append((obs_ts - sent[n_before - 1][1]) * 1e-6)
+                    cmd_v.append(twist[:3])
+                    sign = np.sign(twist[:3])
+                    if prev_sign is not None:
+                        flips += int(np.sum((sign != prev_sign) & (sign != 0) & (prev_sign != 0)))
+                    prev_sign = sign
+                    log.row("policy_step", "send", part=arm_key, axis=name, sent=twist, echoed=echoed,
+                            delta=f"{dur * 1e3:.1f}",
+                            note=f"action={np.round(a, 3).tolist()} meas_v={np.round(v_meas, 4).tolist()} "
+                                 f"obs_ts={obs_ts} range_trip={bool(step_info.get('state_range_triggered'))}")
+                meas_v.append(v_meas)
+                triggered += bool(step_info.get("state_range_triggered"))
+                latched += bool(step_info.get("expert_control"))
+            if cmd_v:
+                c, m = np.mean(cmd_v, axis=0), np.nanmean(np.array(meas_v), axis=0)
+                print(f"   commanded mean v={np.round(c * 1e3, 2).tolist()} mm/s | measured={np.round(m * 1e3, 2).tolist()} mm/s "
+                      f"| per-axis sign flips in the commanded twist: {flips}")
+    finally:
+        env._send_command = orig_send
+        env.step(np.zeros(len(scale), np.float32))   # leave the arm with a zero-twist command
+    st, gp = np.asarray(step_ms), np.asarray(gaps_ms)
+    print(f"[timing] env.step(): mean {st.mean():.0f} ms, p95 {np.percentile(st, 95):.0f} ms, max {st.max():.0f} ms "
+          f"(period {period * 1e3:.0f} ms); step-start gap mean {gp.mean():.0f} ms, max {gp.max():.0f} ms")
+    if obs_dts_ms:
+        d = np.asarray(obs_dts_ms)
+        print(f"[stamp] obs timestamp change between consecutive commands: mean {d.mean():.0f} ms, min {d.min():.0f} ms, "
+              f"max {d.max():.0f} ms, repeated (0 ms) {int(np.sum(d == 0))}x of {len(d)}")
+    print(f"[flags] state-range holds: {triggered}, safety-latch steps: {latched}")
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 PHASE_FNS = {
+    "policy_step": phase_policy_step,
     "twist": phase_twist,
     "position": phase_position,
     "navigation": phase_navigation,
@@ -538,20 +700,42 @@ PHASE_FNS = {
 def main():
     args = parse_args()
     logging.basicConfig(level=logging.INFO)  # surface the env's connect + compliance logs
-    phases = ALL_PHASES if args.phases == "all" else [s.strip() for s in args.phases.split(",")]
+    allowed = ALL_PHASES + (TASK_PHASES if args.task else [])
+    if args.phases is None:
+        phases = list(TASK_PHASES) if args.task else list(ALL_PHASES)
+    elif args.phases == "all":
+        phases = list(ALL_PHASES)
+    else:
+        phases = [s.strip() for s in args.phases.split(",")]
     for p in phases:
-        if p not in ALL_PHASES:
-            raise SystemExit(f"Unknown phase {p!r}; choose from {ALL_PHASES}.")
+        if p not in allowed:
+            raise SystemExit(f"Unknown phase {p!r}; choose from {allowed}"
+                             f"{'' if args.task else ' (policy_step needs --task)'}.")
 
     cfg = resolve_robot_params(args)  # CLI > env > src/ptr/config/robots.yaml > default
     args.arm = cfg["arm"]
     print(f"[robot] {cfg['robot']} @ {cfg['robot_hostname']}:{cfg['robot_port']} arm={cfg['arm']}")
-    env = MmtOnlineRlEnv(
-        MmtEnvConfig(arm=cfg["arm"]), fake_env=False,
-        zzk_api_client_path=cfg["zzk_api_client_path"],
-        robot_hostname=cfg["robot_hostname"], robot_port=cfg["robot_port"],
-        enable_compliance=True,   # always on -- no --enable_compliance flag
-    )
+    if args.task:
+        # Same constructor arguments as mmt_online_rl.py's make_env() (task class lookup as in
+        # load_task_and_apply_hyperparams). render_reward off: only the live viewer's IPC.
+        import importlib
+        module = importlib.import_module(f"src.ptr.envs.mmt_online_rl_{args.task}_env")
+        task_cls = getattr(module, "".join(w.capitalize() for w in args.task.split("_")) + "Env")
+        env = task_cls(
+            arm=cfg["arm"], fake_env=False,
+            zzk_api_client_path=cfg["zzk_api_client_path"],
+            robot_hostname=cfg["robot_hostname"], robot_port=cfg["robot_port"],
+            enable_compliance=not args.no_compliance, render_reward=False,
+        )
+        if args.no_compliance:
+            print("[diagnostic] compliance OFF -- NOT the training configuration.")
+    else:
+        env = MmtOnlineRlEnv(
+            MmtEnvConfig(arm=cfg["arm"]), fake_env=False,
+            zzk_api_client_path=cfg["zzk_api_client_path"],
+            robot_hostname=cfg["robot_hostname"], robot_port=cfg["robot_port"],
+            enable_compliance=True,   # always on -- no --enable_compliance flag
+        )
     print(f"\nCommand-sending test | arm={args.arm} tcp={args.tcp} phases={phases} "
           f"compliance=ON")
 
@@ -570,7 +754,9 @@ def main():
                 "source_script": Path(__file__).name,   # which script produced this dataset
                 "robot": cfg["robot"], "robot_hostname": cfg["robot_hostname"],
                 "robot_port": cfg["robot_port"], "arm": args.arm, "tcp": args.tcp,
-                "rate": args.rate, "phases": phases,
+                "rate": args.rate, "phases": phases, "task": args.task,
+                "amp": args.amp, "leg_steps": args.leg_steps, "seed": args.seed,
+                "compliance": not (args.task and args.no_compliance),
                 "files": {p: str(path) for p, path in csv_paths.items()},
                 "rot_delta": ROT_DELTA, "pos_delta": POS_DELTA, "steps_per_leg": STEPS_PER_LEG,
                 "echo_rot_delta": echo_rot_delta, "echo_pos_delta": echo_pos_delta,

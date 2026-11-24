@@ -76,6 +76,10 @@ WRENCH_EMBED_DIM = 16
 # reach "covers the window", not hit it exactly. OBS_WINDOW_LEN is the
 # module's own default (used by the CLI and by callers that don't sweep it).
 OBS_WINDOW_LEN = 5
+# Twist the encoder trains on: finite difference of consecutive chassis_T_tcp poses --
+# what the live env feeds it (MmtOnlineRlEnv._finite_diff_twist), unlike the logged
+# arm_action_without_compliance_tcp field, which leads the real motion by 1-2 ticks.
+TWIST_SOURCE = "pose_diff"
 TCN_KERNEL_SIZE = 3
 TCN_DILATION_BASE = 2
 TCN_DROPOUT = 0.2
@@ -438,7 +442,7 @@ def evaluate_holdout(model: ContactStateTCN, scaler: "FeatureScaler", data_dir: 
     case the returned metrics measure agreement with the GRU's predictions,
     not ground-truth accuracy; the caller is responsible for making that
     distinction clear when reporting the numbers."""
-    episodes = load_all_episodes(Path(data_dir), seg_glob)   # raw wrench (identity transform)
+    episodes = load_all_episodes(Path(data_dir), seg_glob, twist_source=TWIST_SOURCE)   # raw wrench (identity transform)
     if gru_pseudo_label_checkpoint is not None:
         for ep in episodes:
             twist = ep["features"][:, :TWIST_DIM]
@@ -467,7 +471,7 @@ def run_grouped_loeo(data_dir: str | Path, output_dir: str | Path,
     always grouped by their SOURCE episode when splitting folds (no leakage
     of a window into both train and val), even though within a fold they're
     trained as i.i.d. examples."""
-    episodes = load_all_episodes(Path(data_dir), seg_glob)   # raw wrench (identity transform)
+    episodes = load_all_episodes(Path(data_dir), seg_glob, twist_source=TWIST_SOURCE)   # raw wrench (identity transform)
     groups = sorted({ep["group"] for ep in episodes})
     if len(groups) < 2:
         raise ValueError("grouped LOEO requires at least two distinct demonstration groups")
@@ -544,7 +548,7 @@ def train_final(data_dir: str | Path, output_dir: str | Path,
     reported numbers then measure agreement with the deployed GRU
     classifier's predictions, not ground-truth accuracy; see
     :func:`evaluate_holdout`."""
-    episodes = load_all_episodes(Path(data_dir), seg_glob)
+    episodes = load_all_episodes(Path(data_dir), seg_glob, twist_source=TWIST_SOURCE)
     print(f"Training FINAL model on all {len(episodes)} episode(s) (no hold-out)")
 
     scaler = fit_scaler([ep["features"] for ep in episodes], clip_value=SCALER_CLIP_VALUE)
@@ -574,6 +578,7 @@ def train_final(data_dir: str | Path, output_dir: str | Path,
             config.setdefault("training", {})[config_name] = train_kwargs[arg_name]
     if "seed" in train_kwargs:
         config["experiment"]["seed"] = train_kwargs["seed"]
+    config.setdefault("data", {})["twist_source"] = TWIST_SOURCE
     (run_dir / "config.json").write_text(json.dumps(config, indent=2))
     print(f"Saved deployment artifacts in {run_dir}: model_final.pt, scaler.pkl, config.json")
 
@@ -621,12 +626,16 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=DEFAULT_LR)
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--window", type=int, default=OBS_WINDOW_LEN,
+                         help="Horizon: number of consecutive ticks the TCN sees "
+                              "(its receptive field is sized to cover it).")
     return parser.parse_args()
 
 
 def main() -> None:
     args = _parse_args()
-    train_kwargs = dict(epochs=args.epochs, lr=args.lr, batch_size=args.batch_size, seed=args.seed)
+    train_kwargs = dict(epochs=args.epochs, lr=args.lr, batch_size=args.batch_size,
+                        seed=args.seed, window=args.window)
     if args.train_final:
         train_final(args.data_dir, args.output_dir, seg_glob=args.seg_glob,
                      holdout_data_dir=args.holdout_data_dir,

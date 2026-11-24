@@ -3,7 +3,7 @@
 Jump-Start RL online training entry point (Uchendu et al., 2023, "Jump-Start
 Reinforcement Learning"): mmt_online_rl.py's SAC/RLPD agent learns the WHOLE
 action from scratch, while a fixed, hand-written base/guide policy (see
-envs/mmt_online_rl_place_env.py::bang_bang_attractor_action -- the SAME one
+envs/mmt_online_rl_place_small_env.py::bang_bang_attractor_action -- the SAME one
 mmt_online_rl_residual.py uses) takes over individual steps at a probability
 that decays from p0 down to 0 over the first --jsrl_decay_steps actor steps
 of the run, then never intervenes again.
@@ -104,7 +104,7 @@ def _wrap_with_jumpstart(env, task):
     if base_policy_fn is None:
         raise SystemExit(
             f"{task.__name__} has no base_policy_fn -- jump-start training is only "
-            f"wired for 'place' today (see envs/mmt_online_rl_place_env.py::"
+            f"wired for the place tasks today (see envs/mmt_online_rl_place_small_env.py::"
             f"bang_bang_attractor_action).")
     # Seeded (not a fresh, unseeded generator) so a run's guide-intervention
     # schedule is reproducible under --seed, same convention as this

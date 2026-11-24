@@ -124,6 +124,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 import tqdm
 from absl import app, flags
 from flax.training import checkpoints
@@ -135,8 +136,10 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from agentlace.data.data_store import QueuedDataStore
+from src.ptr.training.token_replay_buffer import TokenReplayBuffer, token_obs_keys
 from agentlace.trainer import TrainerClient, TrainerConfig, TrainerServer
 from serl_launcher.agents.continuous.sac import SACAgent
+from serl_launcher.common.common import JaxRLTrainState
 from serl_launcher.data.data_store import ReplayBufferDataStore
 from serl_launcher.utils.train_utils import concat_batches
 
@@ -415,7 +418,10 @@ def save_buffer(buffer, path):
     Copies the arrays under the buffer's lock (fast memcpy), then pickles/writes
     outside the lock so the learner's sampler is barely blocked. Temp-file +
     os.replace makes the on-disk file atomic (never a half-written snapshot)."""
-    with buffer._lock:
+    if hasattr(buffer, "snapshot"):                  # TokenReplayBuffer: copies under its own lock
+        snap = buffer.snapshot()
+    else:
+      with buffer._lock:
         snap = {
             "size": buffer._size,
             "insert_index": buffer._insert_index,
@@ -432,6 +438,12 @@ def restore_buffer(buffer, path):
     """Restore a snapshot written by save_buffer into `buffer`. Returns #transitions."""
     with open(path, "rb") as f:
         snap = pkl.load(f)
+    if snap.get("kind") == "token":
+        if not hasattr(buffer, "load_snapshot"):
+            raise ValueError(f"{path} is a TokenReplayBuffer snapshot but the buffer is a {type(buffer).__name__}")
+        return buffer.load_snapshot(snap)
+    if hasattr(buffer, "load_snapshot"):
+        raise ValueError(f"{path} is a plain-buffer snapshot but the buffer is a TokenReplayBuffer")
     if snap["size"] > buffer._capacity:
         raise ValueError(
             f"snapshot has {snap['size']} transitions > buffer capacity {buffer._capacity}")
@@ -452,6 +464,36 @@ def _buffer_paths(ckpt_path):
 # State-only SAC agent (validated in tests/test_onlinerl_training.py).
 # Mirrors SACAgent.create_pixels but with a trivial state encoder, no images.
 # ---------------------------------------------------------------------------
+def scale_encoder_learning_rates(agent, scales):
+    """Give encoder submodules a smaller learning rate than the critic's. ``scales`` maps a
+    submodule name under ``params["modules_actor"]["encoder"]`` to a multiplier.
+
+    The encoder is shared and stored under modules_actor, but the actor loss reaches it only through
+    stop_gradient, so it is trained by the CRITIC optimizer. That optimizer's updates are scaled
+    here, AFTER Adam: Adam normalizes the gradient scale, so scaling the gradients would do
+    nothing. The critic's own parameters keep the full rate. Side effect: SACAgent.update no
+    longer logs ``critic_lr`` (its optimizer state is now a chain)."""
+    encoder = agent.state.params["modules_actor"].get("encoder", {})
+    scales = {name: sc for name, sc in scales.items() if name in encoder and sc != 1.0}
+    if not scales:
+        return agent
+
+    def mask_for(name):
+        def mask(params):
+            return jax.tree_util.tree_map_with_path(
+                lambda path, _: (len(path) > 2 and path[0].key == "modules_actor"
+                                 and path[1].key == "encoder" and path[2].key == name), params)
+        return mask
+
+    txs = dict(agent.state.txs)
+    txs["critic"] = optax.chain(
+        txs["critic"], *[optax.masked(optax.scale(sc), mask_for(name)) for name, sc in scales.items()])
+    state = JaxRLTrainState.create(
+        apply_fn=agent.state.apply_fn, params=agent.state.params, txs=txs,
+        target_params=agent.state.target_params, rng=agent.state.rng)
+    return agent.replace(state=state)
+
+
 def make_sac_state_agent(seed, sample_obs, sample_action, discount,
                          ensemble_size=2, subsample_size=0, encoder_cls=None,
                          target_entropy=None, temperature_init=1e-2,
@@ -540,6 +582,10 @@ def make_sac_state_agent(seed, sample_obs, sample_action, discount,
     if warmstart_checkpoint:
         agent = encoder_cls.warm_start(agent, warmstart_checkpoint)
 
+    lr_scales = getattr(encoder_cls, "param_lr_scales", None)
+    if lr_scales:
+        agent = scale_encoder_learning_rates(agent, lr_scales)
+
     if policy_output_bias_init:
         actor_params = agent.state.params["modules_actor"]
         mean_kernel = actor_params["Dense_0"]["kernel"]
@@ -570,15 +616,21 @@ def make_env(task_cls, *, fake_env: bool, arm: str = "right",
     )
 
 
+# Optional task hook (task.batch_augment_fn, set in main()): applied to every batch the learner trains on, e.g. place_middle_cam's random pose offset. None = batches go through unchanged.
+_BATCH_AUGMENT_FN = None
+
+
 def sample_rlpd(replay, demo, batch_size):
     """RLPD batch: half online + half demo, concatenated (train_rlpd.py:288-334).
-    Falls back to online-only if the demo buffer can't yet fill its half."""
+    Falls back to online-only if the demo buffer can't yet fill its half. The task's batch_augment_fn (if any) is applied last."""
     half = batch_size // 2
     if len(demo) >= half and len(replay) >= half:
         rb = next(replay.get_iterator(sample_args={"batch_size": half}))
         db = next(demo.get_iterator(sample_args={"batch_size": half}))
-        return concat_batches(rb, db, axis=0)
-    return next(replay.get_iterator(sample_args={"batch_size": batch_size}))
+        batch = concat_batches(rb, db, axis=0)
+    else:
+        batch = next(replay.get_iterator(sample_args={"batch_size": batch_size}))
+    return _BATCH_AUGMENT_FN(batch) if _BATCH_AUGMENT_FN is not None else batch
 
 
 def _trainer_config():
@@ -754,13 +806,19 @@ def _resume_step(ckpt_path):
     return 0
 
 
+def _new_buffer(env):
+    """The plain RLPD buffer for a state-only observation; TokenReplayBuffer (each camera tick stored once) when the observation holds windows of token grids (``vision_*`` keys)."""
+    keys = token_obs_keys(env.observation_space)
+    if keys:
+        return TokenReplayBuffer(env.observation_space, env.action_space, capacity=FLAGS.replay_buffer_capacity, token_keys=keys)
+    return ReplayBufferDataStore(env.observation_space, env.action_space, capacity=FLAGS.replay_buffer_capacity)
+
+
 def _make_online_buffers(env):
     """Construct the online/demo RLPD buffers and preload FLAGS.demo_path. No
     crash-resume restore -- see _build_online_buffers for that."""
-    replay_buffer = ReplayBufferDataStore(
-        env.observation_space, env.action_space, capacity=FLAGS.replay_buffer_capacity)
-    demo_buffer = ReplayBufferDataStore(
-        env.observation_space, env.action_space, capacity=FLAGS.replay_buffer_capacity)
+    replay_buffer = _new_buffer(env)
+    demo_buffer = _new_buffer(env)
 
     for path in (FLAGS.demo_path or []):
         with open(path, "rb") as f:
@@ -1189,6 +1247,10 @@ def main(_, env_wrapper_fn=None, policy_output_bias_init_override=_UNSET):
     rng, sampling_rng = jax.random.split(rng)
 
     module, task = load_task_and_apply_hyperparams(FLAGS.task)
+    global _BATCH_AUGMENT_FN
+    _BATCH_AUGMENT_FN = getattr(task, "batch_augment_fn", None) if (FLAGS.learner or FLAGS.single_process) else None   # the actor never trains
+    if _BATCH_AUGMENT_FN is not None:
+        print_green(f"learner batch augmentation on: {type(_BATCH_AUGMENT_FN).__name__} {getattr(_BATCH_AUGMENT_FN, 'cfg', '')}")
 
     # Auto-save location: src/ptr/training/outputs/<task>_ckpt if --checkpoint_path
     # isn't given. Kept STABLE (no auto-timestamp postfix) across runs -- unlike
@@ -1257,6 +1319,7 @@ def main(_, env_wrapper_fn=None, policy_output_bias_init_override=_UNSET):
         "action_mode": getattr(task, "ACTION_MODE", None),
         "encoder_cls": getattr(encoder_cls, "__name__", None),
         "encoder_frozen": getattr(encoder_cls, "frozen", None),
+        "encoder_lr_scales": getattr(encoder_cls, "param_lr_scales", None),
         "encoder_warmstart_checkpoint": getattr(encoder_cls, "warmstart_checkpoint", None),
         "obs_window_len": getattr(module, "OBS_WINDOW_LEN", None),
         "discount": FLAGS.discount,
@@ -1297,8 +1360,11 @@ def main(_, env_wrapper_fn=None, policy_output_bias_init_override=_UNSET):
         train_single_process(agent, env, replay_buffer, demo_buffer, wandb_logger=wandb_logger)
 
     else:  # actor
-        data_store = QueuedDataStore(50_000)
-        intvn_data_store = QueuedDataStore(50_000)
+        # token observations are ~2.3 MB per transition (two 5-tick windows): a long queue would fill the robot PC's RAM if the learner link lags
+        # (episodes are shipped as one batch at their end, so the queue must hold a whole episode: 150-step horizon; 400 leaves margin, ~0.9 GB on the robot PC)
+        queue_len = 400 if token_obs_keys(env.observation_space) else 50_000
+        data_store = QueuedDataStore(queue_len)
+        intvn_data_store = QueuedDataStore(queue_len)
         print_green("starting actor loop")
         actor(agent, data_store, intvn_data_store, env, sampling_rng, run_config=run_config)
 

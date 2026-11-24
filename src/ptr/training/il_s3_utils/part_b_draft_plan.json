@@ -1,0 +1,18 @@
+{
+  "name": "b1",
+  "_note": "DRAFT: four vision-only policies (cameras only, NO state) on the 500 Part B demos, 1 GPU each (4 of the 8 GPUs; the other 4 stay idle). a checkpoint is kept every 50 epochs (epoch_0050.pt, ... epoch_0500.pt) plus last.pt and best.pt. Needs the cache of the demos (data/il/part_b, channel 'b', splits 400/50/50).",
+  "tasks": {
+    "b": {"channel": "b", "s3": "s3://tri-ml-datasets-uw2/ptr/yan_zhang/x1/data/b"}
+  },
+  "fixed": {"epochs": 500, "batch": 64, "lr": 0.0001, "eval_every": 25, "save_every": 50, "val_stride": 2, "workers": 8, "obs_steps": 5, "horizon": 16, "n_train_eps": 400},
+  "experiments": [
+    {"name": "b_a_scratch_attn",          "task": "b", "modality": "visiononly", "backbone": "scratch"},
+    {"name": "b_b_frozen_attn",           "task": "b", "modality": "visiononly", "backbone": "frozen"},
+    {"name": "b_c_frozen_reward_attn",    "task": "b", "modality": "visiononly", "backbone": "frozen", "attn_freeze": true,
+     "attn_init": ["rgb_left_wrist=/opt/ml/code/assets/reward_attn/holeA.pt", "rgb_right_wrist=/opt/ml/code/assets/reward_attn/holeB.pt"]},
+    {"name": "b_d_frozen_reward_attn_warm", "task": "b", "modality": "visiononly", "backbone": "frozen",
+     "attn_init": ["rgb_left_wrist=/opt/ml/code/assets/reward_attn/holeA.pt", "rgb_right_wrist=/opt/ml/code/assets/reward_attn/holeB.pt"]}
+  ],
+  "gpus_per_experiment": 1,
+  "regression": false
+}

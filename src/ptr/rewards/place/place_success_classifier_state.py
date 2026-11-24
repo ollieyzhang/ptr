@@ -20,6 +20,7 @@ from __future__ import annotations
 import sys
 from collections import deque
 from pathlib import Path
+from typing import Callable, Optional
 
 import numpy as np
 import torch
@@ -29,17 +30,20 @@ _REPO_ROOT = Path(__file__).resolve().parents[4]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.ptr.envs.mmt_online_rl_env import STATE_POSE_ROWS, ZZK_STATE_COLS, ZZK_STATE_ROWS
+from src.ptr.envs.mmt_online_rl_env import (
+    STATE_POSE_ROWS, ZZK_STATE_COLS, ZZK_STATE_ROWS, _compose_rpy_poses,
+)
 from src.ptr.rewards.base import SuccessReward
 from src.ptr.rewards.utils import finite_diff_twist, wrench_sensor_to_gripper_tip
 
-# The one trained deployment checkpoint that exists today (see
-# data/runs/<exp>_<timestamp>/{model_final.pt,scaler.pkl,config.json}, written by
-# src/ptr/utils/assembly_reward_train_eval.sh's "[2] TRAIN FINAL" mode). Pass
-# checkpoint_path=... to PlaceSuccessClassifier to use a different one.
+# The trained deployment checkpoint the place_small task uses (see
+# data/place_<size>/runs/<exp>_<timestamp>/{model_final.pt,scaler.pkl,config.json},
+# written by src/ptr/utils/assembly_reward_train_eval.sh's "[2] TRAIN FINAL" mode).
+# Keep in sync with PlaceRewardConfig.checkpoint_path in config/place_small_config.py.
+# Pass checkpoint_path=... to PlaceSuccessClassifier to use a different one.
 DEFAULT_CHECKPOINT = (
-    _REPO_ROOT / "data" / "runs" / "stateful_gru_wrench_enc_20260821_170738"
-    / "model_final.pt"
+    _REPO_ROOT / "data" / "place_small" / "runs"
+    / "stateful_gru_wrench_enc_20260910_112245" / "model_final.pt"
 )
 
 
@@ -62,6 +66,17 @@ class PlaceSuccessClassifier(SuccessReward):
             sustained-success step that is_success() trips, 0.0 otherwise.
             "dense" -- reward() returns the raw per-step success_probability()
             instead (the original behavior). See PlaceRewardConfig.reward_mode.
+        target_pose_fn: REQUIRED iff the loaded checkpoint has use_pose=True
+            (see InsertionGruPredictor.use_pose) -- a callable
+            ``status -> eef_target_T_chassis | None`` (same signature/
+            semantics as each place env's own ``_eef_target_T_chassis``,
+            e.g. mmt_online_rl_place_middle_env.py's, which env construction
+            sites pass straight through). Returns None when the Δ-correction
+            isn't valid yet (mobile-base calibration not done this episode) --
+            success_probability() then returns 0.0 for that step rather than
+            feeding a meaningless pose, same fail-safe convention as a
+            missing twist/wrench. Ignored (must stay None) for a checkpoint
+            with use_pose=False.
     """
 
     def __init__(
@@ -73,6 +88,7 @@ class PlaceSuccessClassifier(SuccessReward):
         success_window: int = 5,
         grace_period_seconds: float = 1.0,
         reward_mode: str = "sparse",
+        target_pose_fn: Optional[Callable[[dict], Optional[np.ndarray]]] = None,
     ):
         if reward_mode not in ("sparse", "dense"):
             raise ValueError(f"reward_mode must be sparse|dense, got {reward_mode!r}")
@@ -109,6 +125,7 @@ class PlaceSuccessClassifier(SuccessReward):
         # twist's pose-history state.
         self._last_twist: np.ndarray | None = None
         self._last_wrench_buf: np.ndarray | None = None
+        self._last_pose: np.ndarray | None = None
 
         self.success_prob_threshold = success_prob_threshold
         self.success_window = success_window
@@ -137,6 +154,15 @@ class PlaceSuccessClassifier(SuccessReward):
                 f"PlaceSuccessClassifier checkpoint not found: {checkpoint_path}")
         self._device = torch.device(device)
         self._predictor = InsertionGruPredictor(checkpoint_path, self._device)
+        if self._predictor.use_pose and target_pose_fn is None:
+            raise ValueError(
+                f"{checkpoint_path} was trained with use_pose=True -- "
+                "target_pose_fn must be passed.")
+        if not self._predictor.use_pose and target_pose_fn is not None:
+            raise ValueError(
+                f"{checkpoint_path} was trained with use_pose=False -- "
+                "target_pose_fn was passed but can't be used.")
+        self._target_pose_fn = target_pose_fn
 
     # -- SuccessReward interface ----------------------------------------------
     def reset(self, obs: dict | None = None) -> None:
@@ -154,6 +180,7 @@ class PlaceSuccessClassifier(SuccessReward):
         self._last_probability = 0.0
         self._last_twist = None
         self._last_wrench_buf = None
+        self._last_pose = None
         self._prob_history.clear()
         self._predictor.reset()
         self._reset_timestamp = obs.get("timestamp") if obs is not None else None
@@ -199,11 +226,15 @@ class PlaceSuccessClassifier(SuccessReward):
     def success_probability(self, obs: dict, action: dict | None = None) -> float:
         """P(placed at time t) from the pretrained StatefulGRU, fed the
         gripper-tip-frame twist + wrench window every step (see module
-        docstring). 0.0 whenever either input isn't ready yet -- the first
-        step after reset() (no previous pose for the twist diff) or if the
-        wrench buffer / gripper_tip_T_{arm}_arm_force_sensor pose is missing
-        from ``obs`` this step -- OR during the grace_period_seconds window
-        right after reset() (see PlaceRewardConfig.grace_period_seconds): the
+        docstring), PLUS the chassis-frame EEF pose (target-relative, via
+        target_pose_fn) iff this checkpoint has use_pose=True. 0.0 whenever
+        any required input isn't ready yet -- the first step after reset()
+        (no previous pose for the twist diff), the wrench buffer /
+        gripper_tip_T_{arm}_arm_force_sensor pose missing from ``obs`` this
+        step, or (use_pose checkpoints only) target_pose_fn returning None
+        because mobile-base calibration isn't valid yet this episode -- OR
+        during the grace_period_seconds window right after reset() (see
+        PlaceRewardConfig.grace_period_seconds): the
         checkpoint's training data is dominated by resetting/displacement
         frames rather than genuine placement/insertion frames, so a quiet,
         just-settled start reads as spuriously high P(success) before real
@@ -233,9 +264,20 @@ class PlaceSuccessClassifier(SuccessReward):
         self._last_twist = twist
         self._last_wrench_buf = wrench_buf
 
+        pose = None
+        pose_ready = True
+        if self._predictor.use_pose:
+            pose_ready = False
+            eef_target_T_chassis = self._target_pose_fn(obs)
+            gripper_tip_pose = self._gripper_tip_pose(obs)
+            if eef_target_T_chassis is not None and gripper_tip_pose is not None:
+                pose = _compose_rpy_poses(eef_target_T_chassis, gripper_tip_pose)
+                pose_ready = True
+        self._last_pose = pose
+
         probability = 0.0
-        if twist is not None and wrench_buf is not None:
-            probability = self._predictor.update(twist=twist, wrench=wrench_buf)
+        if twist is not None and wrench_buf is not None and pose_ready:
+            probability = self._predictor.update(twist=twist, wrench=wrench_buf, pose=pose)
 
         if (self._reset_timestamp is not None and timestamp is not None
                 and (timestamp - self._reset_timestamp) * 1e-9 < self.grace_period_seconds):

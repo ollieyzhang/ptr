@@ -15,6 +15,31 @@
 /data/
 /docs/
 /sim/
+/report/
+/images/
+
+# --- RL training outputs and kept checkpoints (large; "outputs/" in .gitignore no longer matches after the rename to rl_outputs) ---
+/src/ptr/training/rl_outputs/
+/src/ptr/training/place_rl_main_ckpts/
+
+# --- Imitation-learning part: not deployed for now (simulation-tested only, helpers untested). --------------------
+# These "-" lines must stay ABOVE the "+ /src/ptr/exps/..." rules below: rsync uses the first matching rule.
+/src/ptr/training/mmt_online_il*.py
+/src/ptr/training/il_s3_utils/
+/src/ptr/training/il_outputs/
+/src/ptr/tests/test_mmt_online_il.py
+/src/ptr/exps/il_pusht_check/
+/libs/diffusion_policy/
+
+# --- Offline experiment scripts / results: ship ONLY the python and bash scripts (some run on the robot, e.g. the
+# compliant-gain replay); every other file in exps/ (data, results, logs, figures, notes) stays offline. -------
++ /src/ptr/exps/
++ /src/ptr/exps/*.py
++ /src/ptr/exps/*.sh
++ /src/ptr/exps/**/
++ /src/ptr/exps/**/*.py
++ /src/ptr/exps/**/*.sh
+- /src/ptr/exps/**
 
 # --- Offline-only libraries (training / eval / log tooling) ------------------
 # Only list libs the ONLINE runtime does NOT import. Keep any runtime lib.
@@ -22,6 +47,11 @@
 #  lazy offline-prep import in src/ptr/rewards/utils.py.)
 /libs/insertion_detection/
 /libs/ptr_tools/
+# mmt_ansible: machine-install material (Ubuntu ISO, NVIDIA driver, kernel .deb files; ~2.7 GB), not run on the robot.
+/libs/mmt_ansible/
+# genesis_gs_sim: simulation / policy-eval project (~21 GB with its .venv and caches), not run on the robot.
+# Excluded at present (the robot disk is nearly full); remove this line to ship it later.
+/libs/genesis_gs_sim/
 
 # --- Always-junk (also covered by .gitignore; listed for standalone safety) --
 __pycache__/

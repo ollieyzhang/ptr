@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Render an MP4 of a trained checkpoint replayed over a RAW (unsegmented) demo
-episode, simulating the SAME episode/reset state machine PlaceEnv uses during
+episode, simulating the SAME episode/reset state machine PlaceSmallEnv uses during
 online-RL training/evaluation -- so this is "what we'd actually see if this
 recording had been driven through the training loop", not a labeling aid.
 
@@ -10,8 +10,8 @@ modify): that tool debounces on CLI-provided --threshold/--debounce_frames and
 never resets, so it can't reproduce two behaviors this replay needs:
   * PlaceSuccessClassifier.is_success() (place_success_classifier_state.py:
     118-146): sustained success requires `success_window` CONSECUTIVE ticks
-    with P(success) >= `success_prob_threshold` (config/place_config.py's
-    PlaceRewardConfig -- the SAME dataclass PlaceEnv builds its reward from,
+    with P(success) >= `success_prob_threshold` (config/<task>_config.py's
+    PlaceRewardConfig -- the SAME dataclass PlaceSmallEnv builds its reward from,
     read here too rather than re-exposed as new CLI flags, same convention as
     tests/1test_success_reward.py).
   * A `grace_period_seconds` window after every reset() during which the
@@ -20,10 +20,10 @@ never resets, so it can't reproduce two behaviors this replay needs:
     settling frames, so an unmasked replay reads as spuriously green right
     after a reset.
 
-On a sustained-success tick, real PlaceEnv terminates the episode and
+On a sustained-success tick, real PlaceSmallEnv terminates the episode and
 _reset_robot() runs a TWO-PHASE motion -- back off (gradually losing contact)
 then descend again to make fresh contact -- for
-PlaceResetConfig.episode_reset_wait_seconds (config/place_config.py, ~9s)
+PlaceResetConfig.episode_reset_wait_seconds (config/place_small_config.py, ~9s)
 BEFORE the next episode's first step() (and so its first reward()/
 is_success() call) ever happens; the model is never queried at all during
 that motion in real training. This script mirrors that: at a sustained-
@@ -35,7 +35,7 @@ without suppressing evaluation there the model reads the recontact at the
 bottom as a brand new sustained success, splitting one physical reset into two
 phantom episodes. Only once that window elapses does it reset the predictor's
 hidden state / probability window / grace timer and start treating ticks as a
-genuinely new episode -- mirroring PlaceEnv.reset() calling reward_fn.reset()
+genuinely new episode -- mirroring PlaceSmallEnv.reset() calling reward_fn.reset()
 only after _reset_robot() has actually finished, not at the moment of
 termination.
 
@@ -64,13 +64,14 @@ sees in production, not the manually-segmented/despiked training clips.
 
 Usage:
     python src/ptr/rewards/place/generate_reward_replay_video.py \\
-        --input data/place/episodes/2026-09-08/raw/episode_000.npz \\
-        --output-dir data/place/episodes/2026-09-08/videos_reward_replay/
+        --input data/place_small/episodes/2026-09-08/raw/episode_000.npz \\
+        --output-dir data/place_small/episodes/2026-09-08/videos_reward_replay/
     # multiple episodes, or a whole raw/ directory:
     python src/ptr/rewards/place/generate_reward_replay_video.py \\
-        --input data/place/episodes/2026-09-08/raw/ \\
-        --output-dir data/place/episodes/2026-09-08/videos_reward_replay/ \\
-        --checkpoint data/place/runs/stateful_gru_wrench_enc_20260821_170738/model_final.pt
+        --input data/place_small/episodes/2026-09-08/raw/ \\
+        --output-dir data/place_small/episodes/2026-09-08/videos_reward_replay/ \\
+        --task place_small \\
+        --checkpoint data/place_small/runs/stateful_gru_wrench_enc_20260910_112245/model_final.pt
 """
 from __future__ import annotations
 
@@ -94,9 +95,10 @@ _REPO_ROOT = Path(__file__).resolve().parents[4]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.ptr.config import place_config
+from src.ptr.config import place_large_config, place_middle_config, place_small_config
 from src.ptr.rewards.place.insertion_gru import InsertionGruPredictor
 from src.ptr.rewards.reward_render import render_frame
+from src.ptr.rewards.video_utils import open_video_writer
 
 
 @dataclasses.dataclass
@@ -141,7 +143,7 @@ def replay_with_episode_resets(
     (`reward_cfg.success_window` consecutive ticks >= success_prob_threshold,
     mirrors is_success() at place_success_classifier_state.py:118-146) starts
     a ``reset_wait_seconds``-long SUPPRESSED window -- no predictor.update()
-    calls at all, mirroring the fact that real PlaceEnv never calls
+    calls at all, mirroring the fact that real PlaceSmallEnv never calls
     reward()/is_success() while _reset_robot()'s two-phase back-off-then-
     recontact motion is running. Only once that much REAL recorded time has
     elapsed does it reset the predictor's hidden state + probability window +
@@ -189,7 +191,7 @@ def replay_with_episode_resets(
 
         if reset_until_ts is not None:
             # Suppression window just elapsed -- THIS tick is where the new
-            # episode actually starts, mirroring PlaceEnv.reset() calling
+            # episode actually starts, mirroring PlaceSmallEnv.reset() calling
             # reward_fn.reset() only once _reset_robot() has finished.
             episode_id += 1
             predictor.reset()
@@ -293,9 +295,8 @@ def generate_reward_replay_video(
 
     sample = make_frame(0)
     h, w = sample.shape[:2]
-    fourcc = cv2.VideoWriter_fourcc(*codec)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    writer = cv2.VideoWriter(str(output_path), fourcc, fps, (w, h))
+    writer = open_video_writer(output_path, fps, (w, h), fallback_codec=codec)
     if not writer.isOpened():
         logger.error(f"Failed to open video writer for {output_path}")
         return None
@@ -335,6 +336,15 @@ def _expand_inputs(tokens: List[str]) -> List[Path]:
     return episodes
 
 
+# One config per place object; --task picks which one the replay reads its reward
+# settings (checkpoint, thresholds, reset wait) from.
+PLACE_CONFIGS = {
+    "place_small": place_small_config,
+    "place_middle": place_middle_config,
+    "place_large": place_large_config,
+}
+
+
 def _parse_args():
     p = argparse.ArgumentParser(
         description="Replay a trained checkpoint over a RAW demo episode with "
@@ -342,10 +352,15 @@ def _parse_args():
                     "the same live overlay used during training/eval.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    p.add_argument("--task", default="place_small", choices=sorted(PLACE_CONFIGS),
+                   help="Which object's config to read the reward settings from "
+                        "(checkpoint, success_prob_threshold, success_window, "
+                        "grace period, reset wait): config/<task>_config.py. "
+                        "Default: place_small.")
     p.add_argument("--checkpoint", "-c", default=None,
-                   help="Path to model_final.pt. Defaults to "
-                        "place_config.DEFAULT.checkpoint_path (the same "
-                        "checkpoint PlaceEnv itself uses).")
+                   help="Path to model_final.pt. Defaults to --task's "
+                        "DEFAULT.checkpoint_path (the same checkpoint that "
+                        "task's env itself uses).")
     p.add_argument("--input", "-i", required=True, nargs="+",
                    help="One or more RAW merged episode_NNN.npz files, glob "
                         "patterns, or a directory (every *.npz inside is "
@@ -360,8 +375,8 @@ def _parse_args():
                         "success (the model is never queried during this "
                         "window, matching real training's _reset_robot() "
                         "back-off-then-recontact motion). Defaults to "
-                        "place_config.RESET_DEFAULT.episode_reset_wait_seconds "
-                        "(the SAME value PlaceEnv._reset_robot() waits, per "
+                        "--task's RESET_DEFAULT.episode_reset_wait_seconds "
+                        "(the SAME value that task's env waits, per "
                         "episode, on real hardware).")
     return p.parse_args()
 
@@ -369,6 +384,7 @@ def _parse_args():
 def main():
     args = _parse_args()
 
+    place_config = PLACE_CONFIGS[args.task]
     reward_cfg = place_config.DEFAULT
     checkpoint_path = args.checkpoint or reward_cfg.checkpoint_path
     reset_wait_seconds = (

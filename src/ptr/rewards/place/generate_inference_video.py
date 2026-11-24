@@ -40,6 +40,11 @@ from typing import List, Optional
 
 import numpy as np
 
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from src.ptr.rewards.video_utils import open_video_writer
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -137,7 +142,7 @@ def generate_inference_video(
             ``results/<episode_id>_inference.mp4``.
         fps: Frames per second.
         border_width: Thickness (px) of the coloured border.
-        codec: FourCC codec string.
+        codec: fallback cv2 FourCC, used only if ffmpeg is missing (else H.264).
         zoom: Zoom ratio (1.0 = no zoom, 2.0 = 2× zoom, etc.).
         zoom_center: ``(cx, cy)`` normalised centre of the zoom window,
             each in [0, 1].  ``(0.5, 0.5)`` = image centre.  Defaults to
@@ -220,7 +225,6 @@ def generate_inference_video(
     frame_h = H + 2 * bw
     frame_w = W + 2 * bw
 
-    fourcc = cv2.VideoWriter_fourcc(*codec)
 
     # ------------------------------------------------------------------
     # Colour constants (BGR for OpenCV)
@@ -321,7 +325,7 @@ def generate_inference_video(
 
     def write_video(path: Path, frame_indices, label: str) -> Optional[Path]:
         """Render the given frame indices into an MP4 at `path`."""
-        writer = cv2.VideoWriter(str(path), fourcc, fps, (frame_w, frame_h))
+        writer = open_video_writer(path, fps, (frame_w, frame_h), fallback_codec=codec)
         if not writer.isOpened():
             logger.error(f"Failed to open video writer for {path}")
             return None
@@ -415,12 +419,23 @@ def _parse_args():
     return p.parse_args()
 
 
-def _load_episode_arrays(path: Path):
-    """Minimal loader for offline replay: measured TCP-frame twist + RAW wrench
+def _load_episode_arrays(path: Path, predictor=None):
+    """Minimal loader for offline replay: TCP-frame twist (built the way the
+    checkpoint was trained: ``pose_diff`` or the logged field) + RAW wrench
     (the causal high-pass runs INSIDE InsertionGruPredictor, same as online) +
-    timestamps + optional ground-truth success (for the log line only)."""
+    timestamps + optional ground-truth success (for the log line only) + the
+    EEF-target-frame pose iff the checkpoint uses it (else None)."""
+    from src.ptr.rewards.place.classifier_common import (
+        pose_diff_twist, pose_in_eef_target_frame)
     data = np.load(path, allow_pickle=True)
-    twist = np.nan_to_num(data["arm_action_without_compliance_tcp"].astype(np.float32))
+    if predictor is not None and predictor.twist_source == "pose_diff":
+        twist = np.nan_to_num(pose_diff_twist(data["chassis_T_tcp"], data["timestamp"]))
+    else:
+        twist = np.nan_to_num(data["arm_action_without_compliance_tcp"].astype(np.float32))
+    pose = None
+    if predictor is not None and predictor.use_pose:
+        pose = np.nan_to_num(pose_in_eef_target_frame(
+            data, predictor.demonstrated_chassis_t_eef_target))
     wrench = np.nan_to_num(data["wrench_at_TCP"].astype(np.float32))
     timestamps = data["timestamp"].astype(np.float64)
     if timestamps.ndim == 2:
@@ -430,7 +445,7 @@ def _load_episode_arrays(path: Path):
         success = data["success"].astype(bool)
         if success.ndim == 2:
             success = success.squeeze(axis=1)
-    return twist, wrench, timestamps, success
+    return twist, wrench, timestamps, success, pose
 
 
 def run_offline_inference(
@@ -442,7 +457,7 @@ def run_offline_inference(
     ``InsertionGruPredictor.update()`` one timestep at a time. Debounces the
     threshold-crossing into ``stable_prediction`` (N consecutive frames above
     threshold), matching the original StreamingPredictor's semantics."""
-    twist, wrench, timestamps, success = _load_episode_arrays(episode_path)
+    twist, wrench, timestamps, success, pose = _load_episode_arrays(episode_path, predictor)
     T = twist.shape[0]
     logger.info(f"Loaded episode: {episode_path.stem}, {T} timesteps")
 
@@ -450,7 +465,8 @@ def run_offline_inference(
     results: List[InferenceResult] = []
     above = 0
     for t in range(T):
-        prob = predictor.update(twist=twist[t], wrench=wrench[t])
+        prob = predictor.update(twist=twist[t], wrench=wrench[t],
+                                pose=None if pose is None else pose[t])
         prediction = prob >= threshold
         above = above + 1 if prediction else 0
         stable = above >= debounce_frames

@@ -60,7 +60,7 @@ below is exactly what those emit.
 | `chassis_T_tcp` | `(T, 6)` | TCP pose `[x,y,z,roll,pitch,yaw]` | ❌ pose-free (fixture-specific) |
 | `arm_action`, `arm_action_tcp` | `(T, 6)` | **Commanded** twist — our ripper writes **zeros** (no `parts_action` in the logs) | ❌ |
 | `timestamp` | `(T,)` | Timestamps (nanoseconds) | (bookkeeping) |
-| `success` | `(T, 1)` | Per-step success label; ripper seeds **all-zero**, filled in during labeling (§4) | target |
+| `success` | `(T, 1)` | Per-step success label; ripper writes **1 while the operator held SPACE** (online labeling, §4), else 0; reviewed/corrected in stage 7 | target |
 | `rgb` | `(T, H, W, 3)` | Images — **labeling aid only**, not a model input | ❌ |
 
 > **Converged feature set:** **measured TCP twist + wrench (encoded)**, *pose-free*. This is
@@ -189,11 +189,15 @@ run from inside the `mmt_zebase` workspace. It consumes `BehaviorStatus` (200 Hz
   while the part is grasped (**gripper closed → open**). Gripper position is the reliable
   delineator for admittance/teleop-collected logs.
 - **Trims the zero-velocity tail** of each episode automatically.
-- Writes per-timestep `ep<N>_t<T>.npz` with the arrays in §2 — including a **`success = 0`
-  placeholder** (so a merged episode already has a `(T,1)` `success` array; labeling just
-  overwrites it).
-- Key parameter **`ARM_SIDE`** (`left`/`right`, default `right`) — the script **always
-  prompts** to confirm or change it, since the ripper segments on *that* arm's gripper.
+- Writes per-timestep `ep<N>_t<T>.npz` with the arrays in §2 — including a per-step
+  **`success`**: `1` on the steps where the operator **held SPACE** while logging (see
+  *Online labeling* below), `0` everywhere else (so with no key presses it is the all-zero
+  placeholder). A merged episode always has a `(T,1)` `success` array; stage 7 edits it.
+- Never trims a step labeled success, even in the still tail (the seated hold is usually
+  motionless, so a velocity-only trim would otherwise delete exactly those frames).
+- Key parameter **`ARM_SIDE`** (`left`/`right`, default `right`) — shown in the stage
+  header; press `e` at the gate to change it, since the ripper segments on *that* arm's
+  gripper.
 - The script loops over every logset in `RAW_DIR` and threads `--starting_episode` (a log
   can yield several episodes) so episode numbers never collide.
 
@@ -212,10 +216,26 @@ clips. Key parameters:
 | `VEL_THR` (`--vel-thr`) | `0.0005` m/s | Trim sustained *still* frames from each clip's ends (e.g. the resting hold-tail). `0` disables. |
 | `MIN_STILL` (`--min-still`) | `25` frames | Min length of a still run before it is trimmed (~5 s @ 5 fps). |
 
-**Stages 6–7 — Videos & labeling.** Videos (`FPS` default 5) are a labeling aid only.
-Stage 7 prints a **yellow reminder** to review those videos first, then launches the
-labeling GUI (`--x-axis frame`) over `dataset/*_clean_contact.npz`, writing the `success`
-track back **in place** (shape `(T,1)`; the loader squeezes to `(T,)`).
+**Stages 6–7 — Videos & labeling/review.** Videos (`FPS` default 5) are a review aid; with
+online labels their border is already green exactly on the held frames. Stage 7 prints a
+**yellow reminder** to review those videos first, then launches the labeling GUI
+(`--x-axis frame`) over `dataset/*_clean_contact.npz`; existing labels show as shaded
+regions, and it writes the `success` track back **in place** (shape `(T,1)`; the loader
+squeezes to `(T,)`).
+
+**Online labeling (optional, during logging).** In the mmt_zebase visualizer's **Logger**
+window tick **keyboard_labeling** (off each time the visualizer starts; the key then works
+even with the Logger window closed, but the visualizer window needs keyboard focus) and
+**hold SPACE while the part is seated** — release when it is not. The Logger window shows
+green `SUCCESS (held)` / red `failure (not held)` and the number of holds since logging
+started. The visualizer publishes key-down/key-up (`TeleopEpisodeLabelMark.success_held`),
+the logger records them, and the stage-3 ripper stamps `success=1` on the steps in between.
+Time with the key up is failure by default, so a forgotten press can never create a false
+success. Requires the mmt_zebase branch `yan-episode-labeling` (visualizer, logger and
+ripper) built on the robot. Convention (see above): hold for a **sustained** region once
+seating is visible in force/velocity, not at the gripper-open instant; the operator's
+reaction delay means the onset can lag the true seating by a few frames, which is exactly
+what the stage-7 review is for.
 
 ### What the human reads to set the label (the labeling oracle)
 

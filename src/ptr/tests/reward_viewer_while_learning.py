@@ -21,7 +21,7 @@ process -- it blocks/retries the connection either way (see
 RewardVizSubscriber.recv()).
 
 For pick, and for place in "dense" reward_mode (see
-config/place_config.py::PlaceRewardConfig.reward_mode), the published
+config/place_<size>_config.py::PlaceRewardConfig.reward_mode), the published
 "reward" IS the success probability (SuccessReward's default
 reward()==success_probability -- see rewards/base.py) -- the "P=" text/bar
 reads exactly as a probability. Place's "sparse" reward_mode instead
@@ -33,28 +33,32 @@ necessarily in [0,1]), the same display is only a rough visual, not a literal
 probability.
 
 The probability BAR's own green/red split and tick mark come from
-``--task``'s own success_prob_threshold (src/ptr/config/{pick,place}_config.py),
-NOT a fixed 0.5, matching 1test_success_reward.py's own --task convention --
-this is the one piece of task config this otherwise task-agnostic viewer
-reads directly (unlike --force_max/--torque_max above, still passed by hand)
-rather than publishing it over the wire, since it's a fixed tuning constant
-of the reward, not a value that changes tick to tick. Same edit-config-then-
-restart convention as the rest of place_config.py/pick_config.py applies here
-too: if you edit success_prob_threshold AFTER training is already running,
-restart this viewer (not just re-attach) so it re-imports the new value --
-otherwise it'll show the OLD threshold the already-running training process
+``--task``'s own success_prob_threshold (src/ptr/config/{pick,place_<size>}_config.py),
+NOT a fixed 0.5, and the force/torque BARS' full-scale values come from the same
+config's force_max/torque_max -- matching 1test_success_reward.py's own --task
+convention. These are the pieces of task config this otherwise task-agnostic
+viewer reads directly rather than publishing them over the wire, since they are
+fixed tuning constants of the task, not values that change tick to tick.
+--force_max/--torque_max remain as optional overrides of the config values. Same
+edit-config-then-restart convention as the rest of place_<size>_config.py/
+pick_config.py applies here too: if you edit any of these AFTER training is
+already running, restart this viewer (not just re-attach) so it re-imports the new
+values -- otherwise it'll show the OLD ones the already-running training process
 no longer actually uses.
 
 Usage:
-    uv run python src/ptr/tests/reward_viewer_while_learning.py
-    uv run python src/ptr/tests/reward_viewer_while_learning.py \
-        --address /tmp/my_run.sock --force_max 30 --torque_max 15 \
-        --record outputs/live_training.mp4
+    uv run python src/ptr/tests/reward_viewer_while_learning.py --task place_large
+    uv run python src/ptr/tests/reward_viewer_while_learning.py --task place_middle_cam
+    uv run python src/ptr/tests/reward_viewer_while_learning.py --task place_large \
+        --address /tmp/my_run.sock --record outputs/live_training.mp4
+    # --force_max / --torque_max override the task config's bar scales, if ever needed.
 """
 import argparse
+import types
 import signal
 import sys
 import threading
+from collections import deque
 from pathlib import Path
 
 import cv2
@@ -64,42 +68,74 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.ptr.config import pick_config, place_config
+from src.ptr.config import (
+    pick_config, place_large_cam_config, place_large_config, place_middle_cam_config, place_middle_config,
+    place_small_config)
 from src.ptr.rewards.reward_ipc import DEFAULT_ADDRESS, RewardVizSubscriber
-from src.ptr.rewards.reward_render import render_frame
+from src.ptr.rewards.reward_render import render_frame, render_fusion_dashboard
 from src.ptr.tests._common import info, ok
+
+
+DASHBOARD_WINDOW_S = 30.0   # seconds of history in the fusion dashboard's plots
+CAMERA_TITLES = {"rgb": "head", "rgb_left_wrist": "left wrist", "rgb_right_wrist": "right wrist"}
+
+# Reward-tuning config per task (success_prob_threshold is read from it).
+TASK_CONFIGS = {
+    "pick": pick_config,
+    "place_small": place_small_config,
+    "place_middle": place_middle_config,
+    "place_large": place_large_config,
+    # The live reward is the fusion model (threshold 0.85 on min over holes), not the F/T-only DEFAULT.
+    "place_large_cam": types.SimpleNamespace(DEFAULT=place_large_cam_config.FUSION_REWARD_DEFAULT),
+    # place_middle_cam: the same fusion rule (threshold 0.85 on min over holes) with whichever per-hole model
+    # FusionRewardConfig.run_dir names (the F/T-only model since 2026-11-18, or the vision + F/T one).
+    "place_middle_cam": types.SimpleNamespace(DEFAULT=place_middle_cam_config.FUSION_REWARD_DEFAULT),
+}
 
 
 def parse_args():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--task", default="place", choices=["pick", "place"],
-                   help="Which task's success_prob_threshold to read for the "
-                        "probability bar's green/red split (see "
-                        "src/ptr/config/{pick,place}_config.py) -- must match "
-                        "whichever task is actually training and publishing.")
+    p.add_argument("--task", default="place_small", choices=sorted(TASK_CONFIGS),
+                   help="Which task's config to read the success_prob_threshold (probability "
+                        "bar's green/red split) and force_max/torque_max (force/torque bar "
+                        "scales) from (see "
+                        "src/ptr/config/{pick,place_small,place_middle,place_large}_config.py) "
+                        "-- must match whichever task is actually training and publishing.")
     p.add_argument("--address", default=DEFAULT_ADDRESS,
                    help="Unix socket the training process's RewardVizPublisher is "
                         "listening on -- must match the running task's "
                         "MmtEnvConfig.render_viz_address (default matches the "
                         "shared DEFAULT_ADDRESS both sides fall back to).")
-    p.add_argument("--force_max", type=float, default=30.0,
-                   help="|F| (N) that fills the force bar. This process never "
-                        "touches the reward/task config, so there is no "
-                        "reward_cfg.force_max to read like "
-                        "1test_success_reward.py has -- pass the task's own "
-                        "value if you want the same bar scale.")
-    p.add_argument("--torque_max", type=float, default=15.0,
-                   help="|T| (N*m) that fills the torque bar -- see --force_max.")
+    p.add_argument("--force_max", type=float, default=None,
+                   help="|F| (N) that fills the force bar. Default: --task's config "
+                        "force_max (same value 1test_success_reward.py uses); pass a "
+                        "number only to override it.")
+    p.add_argument("--torque_max", type=float, default=None,
+                   help="|T| (N*m) that fills the torque bar. Default: --task's config "
+                        "torque_max; pass a number only to override it.")
     p.add_argument("--record", default=None,
                    help="Path to also save an MP4 (default: off -- on-screen only).")
     p.add_argument("--fourcc", default="mp4v", help="VideoWriter FourCC codec.")
     return p.parse_args()
 
 
+def resolve_display_params(args):
+    """(threshold, force_max, torque_max) for this viewer: all read from --task's
+    config DEFAULT (the single source of truth the task's env/reward also use),
+    except that an explicit --force_max/--torque_max overrides the config value."""
+    cfg = TASK_CONFIGS[args.task].DEFAULT
+    force_max = cfg.force_max if args.force_max is None else args.force_max
+    torque_max = cfg.torque_max if args.torque_max is None else args.torque_max
+    return cfg.success_prob_threshold, force_max, torque_max
+
+
 def main():
     args = parse_args()
-    threshold = (pick_config if args.task == "pick" else place_config).DEFAULT.success_prob_threshold
+    threshold, force_max, torque_max = resolve_display_params(args)
+    info(f"task={args.task}: success_prob_threshold={threshold}, force bar={force_max} N, "
+         f"torque bar={torque_max} N*m "
+         f"({'config' if args.force_max is None and args.torque_max is None else 'config + CLI override'})")
     info(f"Connecting to reward viz publisher at {args.address} ...")
     info("(blocks/retries until the training process's "
          "MmtOnlineRlEnv(render_reward=True) is up -- start this viewer anytime.)")
@@ -127,6 +163,8 @@ def main():
 
     window = "reward_viewer_while_learning"
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
+    # Fusion payloads (place_large_cam, place_middle_cam): history for the dashboard's rolling plots.
+    hist_t, hist_probs, hist_success = (deque(maxlen=int(DASHBOARD_WINDOW_S * 5)) for _ in range(3))
     writer = None
     n_drawn = 0
     last_timestamp = None
@@ -143,11 +181,37 @@ def main():
             if payload is not None and payload.get("timestamp") != last_timestamp:
                 last_timestamp = payload.get("timestamp")
                 rgb = payload.get("rgb")
-                if rgb is not None and getattr(rgb, "size", 0) > 0:
+                fusion = payload.get("fusion")
+                if fusion is not None:
+                    held = bool(payload.get("terminated", False))
+                    probs = np.asarray(fusion["hole_probs"], np.float64)
+                    hist_t.append(float(last_timestamp) * 1e-9)
+                    hist_probs.append(probs)
+                    hist_success.append(held)
+                    frame = render_fusion_dashboard(
+                        [(CAMERA_TITLES.get(c, c), img, roi) for c, img, roi in fusion["cams"]],
+                        hist_t, hist_probs, hist_success, fusion["hole_names"], threshold,
+                        window_s=DASHBOARD_WINDOW_S,
+                        header=("SUCCESS HELD" if held else "success not held") + "   " + "   ".join(
+                            f"{n}={p:.2f}" for n, p in zip(fusion["hole_names"], probs)),
+                        footer=f"min {probs.min():.2f}  reward {float(payload.get('reward', 0.0)):.2f}  "
+                               f"(success: min >= {threshold:.2f} for {fusion['success_window']} steps)")
+                    n_drawn += 1
+                    cv2.imshow(window, frame)
+                    if args.record is not None and writer is None:
+                        out_path = Path(args.record)
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        h, w = frame.shape[:2]
+                        writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*args.fourcc),
+                                                 5.0, (w, h))
+                        info(f"[record] -> {out_path}")
+                    if writer is not None:
+                        writer.write(frame)
+                elif rgb is not None and getattr(rgb, "size", 0) > 0:
                     frame = render_frame(
                         np.asarray(rgb), float(payload.get("reward", 0.0)),
                         bool(payload.get("terminated", False)), payload.get("wrench6"),
-                        payload.get("wrench_frame", "chassis"), args.force_max, args.torque_max,
+                        payload.get("wrench_frame", "chassis"), force_max, torque_max,
                         threshold=threshold)
                     n_drawn += 1
                     cv2.imshow(window, frame)

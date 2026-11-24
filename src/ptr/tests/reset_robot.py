@@ -39,19 +39,19 @@ actual outcome.
 Usage:
     uv run python src/ptr/tests/reset_robot.py --robot loopback --task pick --reset initial
     uv run python src/ptr/tests/reset_robot.py --robot loopback --task pick --reset episode
-    uv run python src/ptr/tests/reset_robot.py --robot tzkm0004 --task place --reset initial
-    uv run python src/ptr/tests/reset_robot.py --robot tzkm0004 --task place --reset episode --yes
+    uv run python src/ptr/tests/reset_robot.py --robot tzkm0004 --task place_small --reset initial
+    uv run python src/ptr/tests/reset_robot.py --robot tzkm0004 --task place_small --reset episode --yes
     # Base already positioned/calibrated another way (e.g. the mmt_zebase
     # visualizer's Online RL Reset UI) -- skip forcing a calibrating reset:
-    uv run python src/ptr/tests/reset_robot.py --robot tzkm0004 --task place --reset episode \
+    uv run python src/ptr/tests/reset_robot.py --robot tzkm0004 --task place_small --reset episode \
         --skip_initial_calibration --yes
 
     # Repeat the per-episode reset --iterations times in a row and report the
     # observed spread of the resulting gripper-tip pose -- use this to sanity-
-    # check a task's random-initial-configuration range (e.g. place_config.py's
+    # check a task's random-initial-configuration range (e.g. place_small_config.py's
     # PlaceResetConfig.random_target_bias_xyz_range/rpy_range) BEFORE actually
     # training with it. See --iterations below.
-    uv run python src/ptr/tests/reset_robot.py --robot tzkm0004 --task place --reset episode \
+    uv run python src/ptr/tests/reset_robot.py --robot tzkm0004 --task place_small --reset episode \
         --skip_initial_calibration --iterations 10 --yes
 
 SAFETY: "initial" drives the mobile base (and, for most tasks, the arm too);
@@ -69,12 +69,23 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.ptr.config import place_config
+from src.ptr.config import (
+    place_large_cam_config, place_large_config, place_middle_cam_config, place_middle_config,
+    place_small_config)
 from src.ptr.config.robot_config import add_robot_args, resolve_robot_params
 from src.ptr.envs.mmt_online_rl_pick_env import PickEnv
-from src.ptr.envs.mmt_online_rl_place_env import (
-    ORIENTATION_RANGE, STATE_RANGE, PlaceEnv,
+from src.ptr.envs import (
+    mmt_online_rl_place_large_cam_env as _large_cam_env,
+    mmt_online_rl_place_large_env as _large_env,
+    mmt_online_rl_place_middle_cam_env as _middle_cam_env,
+    mmt_online_rl_place_middle_env as _middle_env,
+    mmt_online_rl_place_small_env as _small_env,
 )
+from src.ptr.envs.mmt_online_rl_place_small_env import PlaceSmallEnv
+from src.ptr.envs.mmt_online_rl_place_middle_cam_env import PlaceMiddleCamEnv
+from src.ptr.envs.mmt_online_rl_place_middle_env import PlaceMiddleEnv
+from src.ptr.envs.mmt_online_rl_place_large_cam_env import PlaceLargeCamEnv
+from src.ptr.envs.mmt_online_rl_place_large_env import PlaceLargeEnv
 from src.ptr.envs.mmt_online_rl_reach_env import ReachEnv
 from src.ptr.envs.mmt_online_rl_reach_pose_env import ReachPoseEnv
 from src.ptr.tests import util
@@ -87,8 +98,21 @@ TASKS = {
     "pick": PickEnv,
     "reach": ReachEnv,
     "reach_pose": ReachPoseEnv,
-    "place": PlaceEnv,
+    "place_small": PlaceSmallEnv,
+    "place_middle": PlaceMiddleEnv,
+    "place_middle_cam": PlaceMiddleCamEnv,
+    "place_large": PlaceLargeEnv,
+    "place_large_cam": PlaceLargeCamEnv,
 }
+
+# Per-task config + env module, so the overlay ranges below come from the task being tested
+# (not always place_small's).
+_PLACE_CONFIGS = {"place_small": place_small_config, "place_middle": place_middle_config,
+                  "place_middle_cam": place_middle_cam_config,
+                  "place_large": place_large_config, "place_large_cam": place_large_cam_config}
+_PLACE_ENV_MODULES = {"place_small": _small_env, "place_middle": _middle_env,
+                      "place_middle_cam": _middle_cam_env,
+                      "place_large": _large_env, "place_large_cam": _large_cam_env}
 
 
 def confirm(args, prompt):
@@ -132,23 +156,24 @@ def parse_args():
                         "times in a row and save a plot (PNG, plus the raw CSV it was "
                         "drawn from, under tests/outputs/) of the resulting gripper-tip "
                         "x/y/yaw spread across iterations -- use this to sanity-check a "
-                        "task's random-initial-configuration range (e.g. place_config.py's "
+                        "task's random-initial-configuration range (e.g. place_small_config.py's "
                         "PlaceResetConfig.random_target_bias_xyz_range/rpy_range) BEFORE "
                         "training with it. Each reset's own sampled target-bias is also "
-                        "printed live as it happens -- see PlaceEnv._sample_target_bias.")
+                        "printed live as it happens -- see PlaceSmallEnv._sample_target_bias.")
     return p.parse_args()
 
 
 def _chassis_random_bias_range(task):
     """(xy_range_mm, yaw_range_deg) to overlay on the CHASSIS-frame row, read
-    from that task's own config -- only "place" has one today (place_config.py's
-    PlaceResetConfig); any other task gets (None, None), so
-    util.plot_initial_configuration_spread just skips that overlay. This range
-    is defined in chassis frame (see place_config.py's field comments) -- do
-    NOT reuse it for the jig-frame row, see _jig_reference_range below."""
-    if task != "place":
+    from that task's own config -- only the place tasks have one today
+    (place_{small,middle,large}_config.py's PlaceResetConfig); any other task
+    gets (None, None), so util.plot_initial_configuration_spread just skips
+    that overlay. This range is defined in chassis frame (see
+    place_small_config.py's field comments) -- do NOT reuse it for the
+    jig-frame row, see _jig_reference_range below."""
+    if not task.startswith("place"):
         return None, None
-    reset_cfg = place_config.RESET_DEFAULT
+    reset_cfg = _PLACE_CONFIGS[task].RESET_DEFAULT
     xr, yr, _ = reset_cfg.random_target_bias_xyz_range
     yaw_r = reset_cfg.random_target_bias_rpy_range[2]
     return (xr * 1000.0, yr * 1000.0), np.degrees(yaw_r)
@@ -156,7 +181,7 @@ def _chassis_random_bias_range(task):
 
 def _jig_reference_range(task):
     """(xy_range_mm, yaw_range_deg) to overlay on the JIG-frame row, centered
-    on that frame's own fixed origin -- PlaceEnv's own STATE_RANGE/
+    on that frame's own fixed origin -- PlaceSmallEnv's own STATE_RANGE/
     ORIENTATION_RANGE safety-box constants (the SAME reference
     pose_action_viewer_while_learning.py::XyYawPanel draws around that SAME
     fixed origin), NOT the chassis-frame random-bias range above: the jig/
@@ -164,9 +189,37 @@ def _jig_reference_range(task):
     amount, so that range's axis-aligned box doesn't transfer directly onto
     this differently-oriented frame's x/y axes -- see
     util.plot_initial_configuration_spread's docstring."""
-    if task != "place":
+    if not task.startswith("place"):
         return None, None
-    return (STATE_RANGE * 1000.0, STATE_RANGE * 1000.0), np.degrees(ORIENTATION_RANGE)
+    env_mod = _PLACE_ENV_MODULES[task]
+    if hasattr(env_mod, "STATE_RANGE_HI"):   # per-axis box (place_large[_cam]); STATE_RANGE is only a scale
+        half = np.minimum(-env_mod.STATE_RANGE_LO[:2], env_mod.STATE_RANGE_HI[:2]) * 1000.0
+        return (float(half[0]), float(half[1])), np.degrees(env_mod.ORIENTATION_RANGE)
+    return ((env_mod.STATE_RANGE * 1000.0, env_mod.STATE_RANGE * 1000.0),
+            np.degrees(env_mod.ORIENTATION_RANGE))
+
+
+def _report_in_safety_box(task, jig_poses):
+    """Print, per reset, the EEF-target-frame start pose (x, y, z mm, yaw deg) against the task's
+    safety box (STATE_RANGE_LO/HI, ORIENTATION_RANGE) -- including z, which the spread plot does not
+    show. Only tasks with a per-axis box (place_large[_cam]) are checked."""
+    env_mod = _PLACE_ENV_MODULES.get(task)
+    if env_mod is None or not hasattr(env_mod, "STATE_RANGE_HI") or jig_poses is None:
+        return
+    lo, hi, yaw_max = env_mod.STATE_RANGE_LO, env_mod.STATE_RANGE_HI, env_mod.ORIENTATION_RANGE
+    jp = np.asarray(jig_poses, np.float64)
+    yaw = (jp[:, 5] + np.pi) % (2 * np.pi) - np.pi   # wrap to [-pi, pi]
+    inside = np.all((jp[:, :3] >= lo) & (jp[:, :3] <= hi), axis=1) & (np.abs(yaw) <= yaw_max)
+    print(f"[reset_robot] safety box (target frame): x {lo[0]*1e3:.0f}..{hi[0]*1e3:.0f} mm, "
+          f"y {lo[1]*1e3:.0f}..{hi[1]*1e3:.0f} mm, z {lo[2]*1e3:.0f}..{hi[2]*1e3:.0f} mm, "
+          f"|yaw| <= {np.degrees(yaw_max):.0f} deg")
+    for i, (q, w, ok) in enumerate(zip(jp, yaw, inside)):
+        print(f"  reset {i:2d}: x {q[0]*1e3:7.1f}  y {q[1]*1e3:7.1f}  z {q[2]*1e3:7.1f} mm  "
+              f"yaw {np.degrees(w):6.1f} deg  {'ok' if ok else 'OUTSIDE'}")
+    print(f"[reset_robot] {int(inside.sum())}/{len(jp)} resets start inside the safety box; "
+          f"min/max  x {jp[:, 0].min()*1e3:.1f}/{jp[:, 0].max()*1e3:.1f}  "
+          f"y {jp[:, 1].min()*1e3:.1f}/{jp[:, 1].max()*1e3:.1f}  "
+          f"z {jp[:, 2].min()*1e3:.1f}/{jp[:, 2].max()*1e3:.1f} mm")
 
 
 def main():
@@ -187,10 +240,16 @@ def main():
         arm=cfg["arm"], fake_env=False,
         zzk_api_client_path=cfg["zzk_api_client_path"],
         robot_hostname=cfg["robot_hostname"], robot_port=cfg["robot_port"])
-    # PlaceEnv-only constructor kwarg -- see --skip_initial_calibration's help.
-    # Other tasks' __init__ don't accept it, so only pass it for "place".
-    if args.task == "place" and args.skip_initial_calibration:
-        env_kwargs["calibrate_on_first_reset"] = False
+    # Place-only constructor kwarg -- see --skip_initial_calibration's help.
+    # Other tasks' __init__ don't accept it, so only pass it for place tasks.
+    # The *_cam envs never calibrate per episode (they require an already-valid calibration), so
+    # they have no such kwarg and the flag is a no-op there.
+    if args.task.startswith("place") and args.skip_initial_calibration:
+        if args.task.endswith("_cam"):
+            print(f"[reset_robot] --skip_initial_calibration is a no-op for '{args.task}' "
+                  "(its episode reset requires an already-valid calibration).")
+        else:
+            env_kwargs["calibrate_on_first_reset"] = False
     env = TASKS[args.task](**env_kwargs)
     if args.reset == "initial":
         env.reset_base_to_start()
@@ -210,6 +269,7 @@ def main():
         title=f"{args.task}: episode-reset pose spread ({args.iterations} resets)",
         xy_range_mm=xy_range_mm, yaw_range_deg=yaw_range_deg,
         jig_reference_xy_mm=jig_xy_range_mm, jig_reference_yaw_deg=jig_yaw_range_deg)
+    _report_in_safety_box(args.task, jig_poses)
     print(f"[reset_robot] spread data -> {csv_path}")
     print(f"[reset_robot] spread plot -> {png_path}")
 

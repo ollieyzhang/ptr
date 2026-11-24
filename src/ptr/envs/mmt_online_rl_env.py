@@ -1819,7 +1819,7 @@ class MmtOnlineRlEnv(gym.Env):
         wrench_arr = status.get("wrench_at_gripper_tip_in_chassis")
         wrench6 = (np.asarray(wrench_arr, np.float32)[WRENCH_ARM_ROW[self.arm]]
                   if wrench_arr is not None else None)
-        self._reward_viz_publisher.publish({
+        payload = {
             "timestamp": status.get("timestamp", 0),
             "rgb": None if rgb is None or getattr(rgb, "size", 0) == 0 else np.asarray(rgb),
             "camera_key": self.cfg.render_camera_key,
@@ -1828,7 +1828,14 @@ class MmtOnlineRlEnv(gym.Env):
             "reward": self._last_reward,
             "terminated": bool(terminated),
             "arm": self.arm,
-        })
+        }
+        payload.update(self._render_payload_extras(status))
+        self._reward_viz_publisher.publish(payload)
+
+    def _render_payload_extras(self, status: dict) -> dict:
+        """TASK HOOK: extra keys merged into the live reward viewer's payload (see
+        :meth:`_maybe_publish_render_frame`). Default: none."""
+        return {}
 
     def _is_safe(self, twist: np.ndarray, status: dict | None) -> bool:
         """Safety gate: True iff the commanded motion + measured contact are within limits.
@@ -1995,3 +2002,38 @@ class MmtOnlineRlEnv(gym.Env):
         while input("Compliance gains reviewed and OK to proceed? type 'yes' to "
                    "continue: ").strip().lower() != "yes":
             pass
+
+
+def _compose_rpy_poses(a_T_b: np.ndarray, b_T_c: np.ndarray) -> np.ndarray:
+    """Full SE(3) composition of two [x,y,z,roll,pitch,yaw] poses -- returns
+    a_T_c. Never subtract/add RPY components directly (a naive per-axis op is
+    only valid for small angles and breaks at the gimbal-lock/wrap-around
+    boundaries a jig-relative pose can actually cross).
+
+    Lives here (not in a per-object-size place env module) since it's generic
+    SE(3) math with no place/object-specific state -- shared by
+    PlaceSmallEnv/PlaceMiddleEnv/PlaceLargeEnv and by
+    tests/print_target_jig_pose.py, which is object-size-agnostic itself."""
+    from scipy.spatial.transform import Rotation
+
+    a_T_b = np.asarray(a_T_b, np.float64)
+    b_T_c = np.asarray(b_T_c, np.float64)
+    r_a_b = Rotation.from_euler("xyz", a_T_b[3:6])
+    r_b_c = Rotation.from_euler("xyz", b_T_c[3:6])
+    position = a_T_b[:3] + r_a_b.apply(b_T_c[:3])
+    rotation = r_a_b * r_b_c
+    return np.concatenate([position, rotation.as_euler("xyz")]).astype(np.float32)
+
+
+def _invert_rpy_pose(pose: np.ndarray) -> np.ndarray:
+    """Inverse of a [x,y,z,roll,pitch,yaw] (fixed-RPY) pose, i.e. B_T_A from
+    A_T_B, via proper SO(3)/SE(3) inversion (never per-axis negation -- same
+    rationale as _compose_rpy_poses's docstring). See that function's
+    docstring for why this lives here rather than in a per-object-size place
+    env module."""
+    from scipy.spatial.transform import Rotation
+
+    pose = np.asarray(pose, np.float64)
+    r_inv = Rotation.from_euler("xyz", pose[3:6]).inv()
+    position_inv = -r_inv.apply(pose[:3])
+    return np.concatenate([position_inv, r_inv.as_euler("xyz")]).astype(np.float32)

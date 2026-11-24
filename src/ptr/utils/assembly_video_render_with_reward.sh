@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Use the car_assembly conda environment for the whole pipeline; deactivate on
+# exit regardless of how the script ends (success, error, or an explicit quit).
+# shellcheck disable=SC1091
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate car_assembly
+trap 'conda deactivate' EXIT
+
 # =============================================================================
 # Interactive pipeline: download a fresh demo logset and render a video of the
 # TRAINED MODEL's own predictions replayed over it, simulating the training
@@ -21,7 +28,7 @@ set -euo pipefail
 #   * Final stage instead runs generate_reward_replay_video.py: the trained
 #     checkpoint's OWN sustained-success/reset logic (success_prob_threshold,
 #     success_window, grace_period_seconds, episode_reset_wait_seconds --
-#     all read from config/place_config.py, the SAME dataclass PlaceEnv
+#     all read from config/place_small_config.py, the SAME dataclass PlaceSmallEnv
 #     itself is built from) replayed over the raw recording, rendered with
 #     rewards/reward_render.py's render_frame -- the SAME overlay
 #     tests/1test_success_reward.py --mode live and
@@ -40,31 +47,33 @@ set -euo pipefail
 # output instead of re-downloading/re-ripping (stages 1-4 can just be skipped
 # at their gate):
 #   robot:~/mmt_logs/logs/log_<DATE>*logset
-#    -> RAW_DIR      = ~/nas-1/yan/tzkm_logs/<DATE>        (logsets)
-#        -> RIP_DIR      = ~/nas-1/yan/tzkm_npzs/<DATE>    (ep*_t*.npz)
+#    -> RAW_DIR      = ~/nas-1/yan/<prefix>_logs/<DATE>       (logsets)
+#        -> RIP_DIR      = ~/nas-1/yan/<prefix>_npzs/<DATE>   (ep*_t*.npz)
 #            -> <DATA_DIR>/episodes/<DATE>/raw/            (episode_NNN.npz)   <- stage 4 out / stage 5 in
 #                -> <DATA_DIR>/episodes/<DATE>/videos_reward_replay/          <- stage 5 out
 #
 # Environment overrides (all optional):
 #   ROBOT_USER    robot SSH login                        (default "user")
+#   ROBOT_HOST    robot hostname                         (default tzkm0004)
 #   ZEBASE_ROOT   mmt_zebase workspace                   (auto-detected)
 #   BAZEL         bazel launcher                         (auto-detected: bazelisk)
-#   LOGS_ROOT     NAS root holding tzkm_logs/<DATE>      (default ~/nas-1/yan/tzkm_logs)
-#   NPZS_ROOT     NAS root holding tzkm_npzs/<DATE>      (default ~/nas-1/yan/tzkm_npzs)
+#   LOGS_ROOT     NAS root holding logsets per <DATE>     (default ~/nas-1/yan/<robot prefix>_logs)
+#   NPZS_ROOT     NAS root holding ripped npz per <DATE>  (default ~/nas-1/yan/<robot prefix>_npzs)
 #   RAW_DIR RIP_DIR VIDEO_DIR    override those derived directories
+#   DATA_DIR      per-object data root                   (default: last used, else <repo>/data/place_small)
 #   EPISODES_DIR  override the per-date episode ROOT (raw/ + videos_reward_replay/ live under it)
 #   PYTHON        python launcher                        (default python3)
 #   ARM_SIDE      arm that performs the insertion        (default right)
 #   RIPPER_TARGET bazel ripper label                     (default insertion_detection_behavior_npz_ripper)
-#   CHECKPOINT    checkpoint (.pt) to evaluate -- default: config/place_config.py's
-#                 PlaceRewardConfig.checkpoint_path (the SAME checkpoint PlaceEnv uses)
+#   CHECKPOINT    checkpoint (.pt) to evaluate -- default: config/place_small_config.py's
+#                 PlaceRewardConfig.checkpoint_path (the SAME checkpoint PlaceSmallEnv uses)
 #   FPS           reward-replay video frame rate         (default 5, matches data rate)
 #   RESET_WAIT_SECONDS  how long to suppress evaluation after a sustained success
 #                       (the model is never queried during this window, matching
 #                       real training's post-success back-off-then-recontact
-#                       reset motion) -- default: config/place_config.py's
+#                       reset motion) -- default: config/place_small_config.py's
 #                       PlaceResetConfig.episode_reset_wait_seconds (the SAME
-#                       value PlaceEnv._reset_robot() actually waits, per
+#                       value PlaceSmallEnv._reset_robot() actually waits, per
 #                       episode, on real hardware)
 # =============================================================================
 
@@ -75,8 +84,22 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 PYTHON="${PYTHON:-python3}"
 
-# Place-task artifacts are isolated from other tasks under data/place/.
-DATA_DIR="${DATA_DIR:-$PROJECT_ROOT/data/place}"
+# Place-task artifacts are isolated per object under data/place_<size>/
+# (place_small, place_large, ...). Editable in the preamble; DATA_DIR env also works.
+# Precedence: DATA_DIR env > the dir used last run (if it still exists) > place_small.
+LAST_DATA_DIR_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/ptr/last_place_data_dir"
+DATA_DIR_NOTE=""
+if [[ -z "${DATA_DIR:-}" && -f "$LAST_DATA_DIR_FILE" ]]; then
+  last_data_dir="$(<"$LAST_DATA_DIR_FILE")"
+  if [[ -d "$last_data_dir" ]]; then
+    DATA_DIR="$last_data_dir"; DATA_DIR_NOTE="   (remembered from last run)"
+  fi
+fi
+DATA_DIR="${DATA_DIR:-$PROJECT_ROOT/data/place_small}"
+save_last_data_dir() {  # remember the chosen data dir for the next run
+  mkdir -p -- "$(dirname -- "$LAST_DATA_DIR_FILE")" 2>/dev/null || return 0
+  printf '%s\n' "$DATA_DIR" > "$LAST_DATA_DIR_FILE" 2>/dev/null || true
+}
 
 # The tools each stage drives.
 SHOW_SCRIPT="$SCRIPT_DIR/show_log_list.sh"
@@ -116,7 +139,7 @@ fi
 # Shared keys (defaults; edited interactively in the preamble / per stage)
 # ---------------------------------------------------------------------------
 ROBOT_USER="${ROBOT_USER:-user}"
-ROBOT_HOST="tzkm0004"
+ROBOT_HOST="${ROBOT_HOST:-tzkm0004}"
 DATE="$(date +%F)"
 COMMENT=""
 
@@ -125,10 +148,12 @@ FPS="${FPS:-5}"
 CHECKPOINT="${CHECKPOINT:-}"
 RESET_WAIT_SECONDS="${RESET_WAIT_SECONDS:-}"
 
-# Sibling roots on the NAS: logsets live under tzkm_logs/<DATE>, ripped npz under
-# tzkm_npzs/<DATE>. Each is a per-date subfolder.
-LOGS_ROOT="${LOGS_ROOT:-$HOME/nas-1/yan/tzkm_logs}"
-NPZS_ROOT="${NPZS_ROOT:-$HOME/nas-1/yan/tzkm_npzs}"
+# Sibling roots on the NAS: logsets live under <PREFIX>_logs/<DATE>, ripped npz under
+# <PREFIX>_npzs/<DATE>, where PREFIX is the robot name without its trailing number
+# (tzkm0004 -> tzkm, tzkmc0002 -> tzkmc). Each is a per-date subfolder. They follow
+# ROBOT_HOST (recomputed in recompute_dirs) unless LOGS_ROOT / NPZS_ROOT are set.
+LOGS_ROOT_OVERRIDE="${LOGS_ROOT:-}"
+NPZS_ROOT_OVERRIDE="${NPZS_ROOT:-}"
 
 # Remember env-provided directory overrides so recompute_dirs() won't clobber them.
 RAW_DIR_OVERRIDE="${RAW_DIR:-}"
@@ -137,6 +162,9 @@ EPISODES_DIR_OVERRIDE="${EPISODES_DIR:-}"
 VIDEO_DIR_OVERRIDE="${VIDEO_DIR:-}"
 
 recompute_dirs() {
+  local robot_prefix="${ROBOT_HOST%%[0-9]*}"
+  LOGS_ROOT="${LOGS_ROOT_OVERRIDE:-$HOME/nas-1/yan/${robot_prefix}_logs}"
+  NPZS_ROOT="${NPZS_ROOT_OVERRIDE:-$HOME/nas-1/yan/${robot_prefix}_npzs}"
   RAW_DIR="${RAW_DIR_OVERRIDE:-$LOGS_ROOT/$DATE}"
   RIP_DIR="${RIP_DIR_OVERRIDE:-$NPZS_ROOT/$DATE}"
   # SAME layout as assembly_reward_demo_preprocessing.sh's raw/ -- reused, not
@@ -157,17 +185,16 @@ banner() {  # $1 = title
   echo "════════════════════════════════════════════════════════════════"
 }
 
-ask_var() {  # $1 = var name, $2 = label  (Enter keeps current value)
+ask_var() {  # $1 = var name, $2 = label  (current value pre-filled; Tab completes paths)
   local cur="${!1}" reply
-  read -r -p "    ${2} [${cur}]: " reply
-  # NOT "[[ -n "$reply" ]] && printf -v ..." -- under set -e, that idiom's own
-  # exit status is the `[[ ]]`'s when reply is blank (printf never runs),
-  # which aborts the WHOLE script the instant anyone hits Enter to keep a
-  # default (verified empirically; this bites assembly_reward_demo_preprocessing.sh's
-  # own unconditional `ask_var ARM_SIDE` call too, despite its docstring's
-  # "hit Enter seven times" claim).
-  if [[ -n "$reply" ]]; then
+  if [[ -t 0 ]]; then
+    # readline: edit the pre-filled value in place; Enter keeps it, clearing it blanks it.
+    read -e -r -i "$cur" -p "    ${2}: " reply
     printf -v "$1" '%s' "$reply"
+  else
+    read -r -p "    ${2} [${cur}]: " reply
+    # `if`, not "[[ -n ]] && printf": under set -e the latter aborts the script on blank input.
+    if [[ -n "$reply" ]]; then printf -v "$1" '%s' "$reply"; fi
   fi
 }
 
@@ -179,15 +206,92 @@ yesno() {  # $1 = prompt, $2 = default (Y/N) -> return 0 = yes
   case "$reply" in y|Y) return 0 ;; *) return 1 ;; esac
 }
 
-gate() {  # return 0 = run, 1 = skip, exit on quit
+# Parameters editable at the current stage, as "VAR|label" entries. Set it right
+# before gate / maybe_edit; pressing `e` there edits ONLY the entries you name, so
+# nothing has to be re-typed just to keep a value.
+EDIT_SPEC=()
+
+edit_params() {  # edit chosen EDIT_SPEC entries; blank line = done
+  local reply entry var label i idx val
+  while true; do
+    echo "    Parameters:"
+    i=1
+    for entry in "${EDIT_SPEC[@]}"; do
+      var="${entry%%|*}"; label="${entry#*|}"
+      printf "      [%d] %-40s %s\n" "$i" "$label" "${!var:-<blank>}"
+      i=$((i + 1))
+    done
+    local prompt="    change: 'N value', 'N=value', 'VAR=value', or 'N' to be asked; Tab completes paths (blank = done): "
+    if [[ -t 0 ]]; then read -e -r -p "$prompt" reply; else read -r -p "$prompt" reply; fi
+    [[ -z "$reply" ]] && return 0
+    var=""; val=""
+    if [[ "$reply" =~ ^([0-9]+)$ ]]; then
+      idx="${BASH_REMATCH[1]}"
+      entry="${EDIT_SPEC[$((idx - 1))]:-}"
+      if (( idx >= 1 )) && [[ -n "$entry" ]]; then ask_var "${entry%%|*}" "${entry#*|}"; continue; fi
+    elif [[ "$reply" =~ ^([0-9]+)([[:space:]]*=[[:space:]]*|[[:space:]]+)(.*)$ ]]; then
+      idx="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[3]}"
+      entry="${EDIT_SPEC[$((idx - 1))]:-}"
+      if (( idx >= 1 )) && [[ -n "$entry" ]]; then var="${entry%%|*}"; fi
+    elif [[ "$reply" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      for entry in "${EDIT_SPEC[@]}"; do
+        if [[ "${entry%%|*}" == "${BASH_REMATCH[1]}" ]]; then var="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"; fi
+      done
+    fi
+    if [[ -z "$var" ]]; then
+      echo "    (not understood, or not editable at this stage)"
+      continue
+    fi
+    if [[ "$val" == "~"* ]]; then val="$HOME${val#\~}"; fi
+    printf -v "$var" '%s' "$val"
+  done
+}
+
+maybe_edit() {  # optional edit of EDIT_SPEC before moving on (no run/skip choice)
   local reply
-  read -r -p "  -> [Enter]=run  s=skip  q=quit: " reply
-  case "$reply" in
-    ""|r|R) return 0 ;;
-    s|S)    echo "  (skipped)"; return 1 ;;
-    q|Q)    echo "  Aborted."; exit 0 ;;
-    *)      echo "  (unrecognized; running)"; return 0 ;;
-  esac
+  read -r -p "  -> [Enter]=continue  e=edit: " reply
+  case "$reply" in e|E) edit_params ;; esac
+}
+
+# VARs holding INPUT dirs the next stage needs to exist; set right before gate and
+# cleared by it. Running with one missing re-prompts (so `e` can fix it) instead of
+# letting the stage's tool fail and end the whole pipeline.
+GATE_NEEDS=()
+
+inputs_missing() {  # 0 = at least one needed dir is missing (message printed)
+  local var missing=1
+  for var in "${GATE_NEEDS[@]}"; do
+    if [[ ! -d "${!var}" ]]; then
+      echo "  ERROR: ${var} not found: ${!var}" >&2
+      missing=0
+    fi
+  done
+  return "$missing"
+}
+
+gate() {  # $1 = default action (run|skip, default run) -> 0 = run, 1 = skip; exits on quit
+  local def="${1:-run}" reply
+  while true; do
+    read -r -p "  -> [Enter]=${def}  r=run  e=edit  s=skip  q=quit: " reply
+    reply="${reply:-$def}"
+    case "$reply" in
+      run|r|R)
+        if inputs_missing; then
+          echo "  Press e to fix the path (Tab completes), or s to skip this stage." >&2
+          continue
+        fi
+        GATE_NEEDS=(); return 0 ;;
+      skip|s|S) echo "  (skipped)"; GATE_NEEDS=(); return 1 ;;
+      e|E)
+        if (( ${#EDIT_SPEC[@]} )); then
+          edit_params
+        else
+          echo "    (nothing to edit at this stage)"
+        fi ;;
+      q|Q)      echo "  Aborted."; exit 0 ;;
+      *)        echo "  (unrecognized; enter r, e, s or q)" ;;
+    esac
+  done
 }
 
 require_file() {  # warn (don't hard-fail) if a driven tool is missing
@@ -210,18 +314,19 @@ next_episode_num() {  # $1 = dir; echo (max epNNNN index in ep*_t*.npz) + 1, els
 # ---------------------------------------------------------------------------
 banner "Reward-replay video pipeline (raw demo -> trained-model prediction video)"
 echo "  PROJECT_ROOT : $PROJECT_ROOT"
-echo "  DATA_DIR     : $DATA_DIR"
+echo "  DATA_DIR     : $DATA_DIR${DATA_DIR_NOTE}"
 echo "  ZEBASE_ROOT  : $ZEBASE_ROOT"
 echo
 echo "  ROBOT_HOST   : $ROBOT_HOST   (user: $ROBOT_USER)"
 echo "  DATE         : $DATE"
 echo "  COMMENT      : ${COMMENT:-<none>}"
-if yesno "Edit robot / date / comment?" N; then
-  ask_var ROBOT_HOST "robot host"
-  ask_var DATE       "date (YYYY-MM-DD)"
-  ask_var COMMENT    "comment filter (blank = all)"
-  recompute_dirs
-fi
+EDIT_SPEC=( "DATA_DIR|data dir (data/place_small, place_large, ...)"
+            "ROBOT_HOST|robot host"
+            "DATE|date (YYYY-MM-DD)"
+            "COMMENT|comment filter (blank = all)" )
+maybe_edit
+recompute_dirs
+save_last_data_dir
 echo
 echo "  Derived directories:"
 echo "    RAW_DIR          : $RAW_DIR       (logsets)"
@@ -236,6 +341,7 @@ banner "Stage 1/5 · Show logsets on the robot"
 require_file "$SHOW_SCRIPT"
 echo "  Lists  : ${ROBOT_USER}@${ROBOT_HOST}:~/mmt_logs/logs/log_${DATE}*logset"
 echo "  Filter : DATE=${DATE}  COMMENT=${COMMENT:-<none>}"
+EDIT_SPEC=()
 if gate; then
   bash "$SHOW_SCRIPT" "$ROBOT_HOST" "$DATE" "$COMMENT" || \
     echo "  (show_log_list.sh returned non-zero; continuing)"
@@ -248,9 +354,7 @@ banner "Stage 2/5 · Download logsets"
 require_file "$DOWNLOAD_SCRIPT"
 echo "  From : ${ROBOT_USER}@${ROBOT_HOST}  (DATE=${DATE}, COMMENT=${COMMENT:-<none>})"
 echo "  Into : $RAW_DIR"
-if yesno "Edit download destination?" N; then
-  ask_var RAW_DIR "local logset dir"
-fi
+EDIT_SPEC=( "RAW_DIR|local logset dir" )
 if gate; then
   ROBOT_USER="$ROBOT_USER" ZEBASE_ROOT="$ZEBASE_ROOT" \
     bash "$DOWNLOAD_SCRIPT" "$ROBOT_HOST" "$DATE" "$COMMENT" "$RAW_DIR"
@@ -268,11 +372,10 @@ echo "  Bazel        : $BAZEL   (in $ZEBASE_ROOT)"
 echo "  Arm side     : $ARM_SIDE"
 echo "  Logsets from : $RAW_DIR/*.logset"
 echo "  npz into     : $RIP_DIR   (ep*_t*.npz)"
-ask_var ARM_SIDE "arm side that performs the insertion (left|right)"
-if yesno "Edit rip source / dest dirs?" N; then
-  ask_var RAW_DIR "logset source dir"
-  ask_var RIP_DIR "per-timestep npz dest dir"
-fi
+EDIT_SPEC=( "ARM_SIDE|arm side that does the insertion (left|right)"
+            "RAW_DIR|logset source dir"
+            "RIP_DIR|per-timestep npz dest dir" )
+GATE_NEEDS=( RAW_DIR )
 if gate; then
   mkdir -p -- "$RIP_DIR"
   if compgen -G "$RIP_DIR/ep*_t*.npz" >/dev/null && \
@@ -313,10 +416,9 @@ banner "Stage 4/5 · Merge timesteps -> episode_NNN.npz (raw, unsegmented)"
 require_file "$MERGE_SCRIPT"
 echo "  From : $RIP_DIR   (ep*_t*.npz)"
 echo "  Into : $RAW_EPISODES_DIR   (episode_NNN.npz)"
-if yesno "Edit merge source / dest?" N; then
-  ask_var RIP_DIR          "per-timestep npz source dir"
-  ask_var RAW_EPISODES_DIR "merged episode dir (raw/)"
-fi
+EDIT_SPEC=( "RIP_DIR|per-timestep npz source dir"
+            "RAW_EPISODES_DIR|merged episode dir (raw/)" )
+GATE_NEEDS=( RIP_DIR )
 if gate; then
   if ! compgen -G "$RIP_DIR/ep*_t*.npz" >/dev/null; then
     echo "  ERROR: no ep*_t*.npz files found in $RIP_DIR; run stage 3 first." >&2
@@ -332,22 +434,30 @@ fi
 # ===========================================================================
 banner "Stage 5/5 · Render reward-replay videos"
 require_file "$REWARD_VIDEO_SCRIPT"
+# The reward config (checkpoint, thresholds, reset wait) follows the data dir:
+# data/place_large -> config/place_large_config.py, etc. (place_small if unrecognized).
+REPLAY_TASK="$(basename -- "$DATA_DIR")"
+case "$REPLAY_TASK" in
+  place_small|place_middle|place_large) ;;
+  *) REPLAY_TASK="place_small" ;;
+esac
+echo "  Reward cfg   : config/${REPLAY_TASK}_config.py   (from DATA_DIR=$(basename -- "$DATA_DIR"))"
 echo "  Episodes : $RAW_EPISODES_DIR/episode_*.npz   (RAW, not *_clean_contact.npz)"
 echo "  Videos   : $VIDEO_DIR   (fps=$FPS)"
 
 if [[ -z "$CHECKPOINT" ]]; then
-  # Suggest config/place_config.py's PlaceRewardConfig.checkpoint_path -- the
-  # SAME checkpoint PlaceEnv itself is built from -- read from there (not
+  # Suggest config/<task>_config.py's PlaceRewardConfig.checkpoint_path -- the
+  # SAME checkpoint that task's env itself is built from -- read from there (not
   # hardcoded here) so it can't drift. Deliberately NOT "newest model_final.pt
   # on disk" (assembly_reward_train_eval.sh's convention, apt right after that
   # script just trained a model): DATA_DIR/runs/ also holds unrelated
   # checkpoints (e.g. contact_state_tcn_* contact-encoder warm-starts) that
   # heuristic can't tell apart from the actual place-reward checkpoint.
   SUGGESTED="$(cd "$PROJECT_ROOT" && uv run python -c \
-    "from src.ptr.config import place_config; print(place_config.DEFAULT.checkpoint_path or '')" \
+    "from src.ptr.config import ${REPLAY_TASK}_config as place_config; print(place_config.DEFAULT.checkpoint_path or '')" \
     2>/dev/null)"
   if [[ -n "$SUGGESTED" ]]; then
-    echo "  Suggested checkpoint (place_config.py's PlaceRewardConfig.checkpoint_path):"
+    echo "  Suggested checkpoint (${REPLAY_TASK}_config.py's PlaceRewardConfig.checkpoint_path):"
     echo "    $SUGGESTED"
     if yesno "Use this checkpoint?" Y; then
       CHECKPOINT="$SUGGESTED"
@@ -356,24 +466,24 @@ if [[ -z "$CHECKPOINT" ]]; then
 fi
 if [[ -z "$CHECKPOINT" ]]; then
   echo "  No checkpoint selected -- generate_reward_replay_video.py will fall back"
-  echo "  to config/place_config.py's PlaceRewardConfig.checkpoint_path default."
+  echo "  to config/${REPLAY_TASK}_config.py's PlaceRewardConfig.checkpoint_path default."
 fi
-ask_var CHECKPOINT "checkpoint .pt (blank = place_config.py default)"
 
 if [[ -n "$RESET_WAIT_SECONDS" ]]; then
   echo "  Reset wait   : ${RESET_WAIT_SECONDS}s (override -- evaluation suppressed this long"
   echo "                 after a sustained success, mirroring the real reset motion)"
 else
-  echo "  Reset wait   : (default) config/place_config.py's"
+  echo "  Reset wait   : (default) config/${REPLAY_TASK}_config.py's"
   echo "                 PlaceResetConfig.episode_reset_wait_seconds"
 fi
-if yesno "Edit video source / dest / fps / reset-wait?" N; then
-  ask_var RAW_EPISODES_DIR   "raw episode dir"
-  ask_var VIDEO_DIR          "video output dir"
-  ask_var FPS                "frames per second"
-  ask_var RESET_WAIT_SECONDS "reset-wait seconds override (blank = place_config.py default)"
-fi
+EDIT_SPEC=( "REPLAY_TASK|reward cfg object (place_small|place_middle|place_large)"
+            "CHECKPOINT|checkpoint .pt (blank = <task>_config.py default)"
+            "RAW_EPISODES_DIR|raw episode dir"
+            "VIDEO_DIR|video output dir"
+            "FPS|frames per second"
+            "RESET_WAIT_SECONDS|reset-wait seconds (blank = config default)" )
 
+GATE_NEEDS=( RAW_EPISODES_DIR )
 if gate; then
   if ! compgen -G "$RAW_EPISODES_DIR/episode_*.npz" >/dev/null; then
     echo "  ERROR: no episode_*.npz found in $RAW_EPISODES_DIR; run stage 4 first." >&2
@@ -383,6 +493,7 @@ if gate; then
   cmd=( uv run python "$REWARD_VIDEO_SCRIPT"
         --input "$RAW_EPISODES_DIR"/episode_*.npz
         --output-dir "$VIDEO_DIR"
+        --task "$REPLAY_TASK"
         --fps "$FPS" )
   # NOT "[[ -n "$VAR" ]] && cmd+=(...)" -- under set -e that idiom's own exit
   # status is the `[[ ]]`'s when VAR is blank (cmd+=() never runs), which

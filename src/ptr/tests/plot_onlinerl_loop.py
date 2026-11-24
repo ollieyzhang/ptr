@@ -77,7 +77,7 @@ Usage:
     # files in its --checkpoint_path dir (a fresh timestamped one per actor/learner
     # (re)start, see mmt_online_rl.py). --dir plots ALL of them as one continuous
     # timeline instead of just the latest phase:
-    uv run python src/ptr/tests/plot_onlinerl_loop.py --dir src/ptr/training/outputs/place_20260908v3.1
+    uv run python src/ptr/tests/plot_onlinerl_loop.py --dir src/ptr/training/outputs/place_small_20260908v3.1
 """
 import argparse
 import csv
@@ -90,6 +90,23 @@ import matplotlib
 matplotlib.use("Agg")   # headless-safe -- no display required on a robot PC
 import matplotlib.pyplot as plt
 import numpy as np
+
+# Journal style: SciencePlots `science` + `no-latex` settings (garrettj403/SciencePlots, MIT) and Paul Tol's
+# colour-blind-safe "bright" colours. Same values as report/scripts/plot_reward_radar.py.
+STYLE = {
+    "font.family": "serif", "font.serif": ["STIXGeneral", "DejaVu Serif"], "mathtext.fontset": "cm",
+    "axes.formatter.use_mathtext": True, "text.usetex": False,
+    "font.size": 8, "axes.labelsize": 8, "axes.titlesize": 8, "legend.fontsize": 7,
+    "xtick.labelsize": 7, "ytick.labelsize": 7,
+    "axes.linewidth": 0.5, "grid.linewidth": 0.4, "lines.linewidth": 1.0,
+    "xtick.direction": "in", "ytick.direction": "in", "xtick.top": True, "ytick.right": True,
+    "xtick.major.width": 0.5, "ytick.major.width": 0.5, "xtick.minor.visible": True, "ytick.minor.visible": True,
+    "xtick.minor.width": 0.4, "ytick.minor.width": 0.4,
+    "legend.frameon": False, "figure.facecolor": "white", "axes.facecolor": "white", "savefig.facecolor": "white",
+}
+matplotlib.rcParams.update(STYLE)
+C_BLUE, C_RED, C_GREEN, C_PURPLE, C_GRAY = "#4477AA", "#EE6677", "#228833", "#AA3377", "#555555"
+FIG_W = 7.2   # inches, about two journal columns
 
 _OUTPUTS_DIR = Path(__file__).resolve().parent / "outputs"
 
@@ -261,8 +278,8 @@ def _mark_interventions(ax, steps, y=1.1, height=0.04):
     ylim, so multiple calls/other markers on the same axis don't fight over it)."""
     if not steps.size:
         return
-    ax.vlines(steps, y - height / 2, y + height / 2, color="tab:red",
-             linewidth=0.6, alpha=0.7, label="intervened step")
+    ax.vlines(steps, y - height / 2, y + height / 2, color=C_RED,
+             linewidth=0.5, alpha=0.7, label="Intervened step")
 
 
 def _mark_resumes(ax, resume_steps, labeled=False):
@@ -271,8 +288,8 @@ def _mark_resumes(ax, resume_steps, labeled=False):
     this across multiple axes/calls) so N resume points don't produce N
     identical legend entries."""
     for step in resume_steps:
-        ax.axvline(step, color="black", linestyle=":", linewidth=1.2, alpha=0.7,
-                  label=("training resumed" if not labeled else None))
+        ax.axvline(step, color="black", linestyle=":", linewidth=0.8, alpha=0.7,
+                  label=("Training resumed" if not labeled else None))
         labeled = True
     return labeled
 
@@ -446,131 +463,113 @@ def _smooth(y, window):
 
 def plot(data, title, out_path, success_window=30, length_smooth=25,
         resume_steps=(), resume_episodes=()):
-    # axes[1] (intervention ratio) and axes[2] (episode length) are both
-    # indexed by EPISODE, not step -- an uneven, phase-offset unit that would
-    # misalign with axes[0]'s step axis (e.g. episode 50 lands nowhere near
-    # step 50) -- so they share x with EACH OTHER but not with axes[0].
-    fig = plt.figure(figsize=(11, 10.5))
+    """Three panels: (a) success rate vs. step, (b) per-episode intervention ratio with the same two success
+    curves vs. episode (one shared 0-1 axis, no twin axis), (c) episode length vs. episode.
+    (b) and (c) are indexed by EPISODE, so they share x with each other but not with (a)."""
+    fig = plt.figure(figsize=(FIG_W, 9.2))
     axes = [fig.add_subplot(3, 1, 1), fig.add_subplot(3, 1, 2), None]
     axes[2] = fig.add_subplot(3, 1, 3, sharex=axes[1])
     labeled = False
+    win = f"{success_window}-episode window"
 
     ax = axes[0]
     ep_steps_raw, rate_raw = _success_rate(data, success_window)
     ep_steps_auto, rate_auto = _autonomous_success_rate(data, success_window)
     if ep_steps_raw.size:
-        ax.plot(ep_steps_raw, rate_raw, color="tab:gray", linestyle="--",
-                label=f"raw success rate (trailing {success_window} episodes)")
+        ax.plot(ep_steps_raw, rate_raw, color=C_GRAY, linestyle="--", label=f"Success rate, all episodes ({win})")
     if ep_steps_auto.size:
-        ax.plot(ep_steps_auto, rate_auto, color="tab:green",
-                label=f"autonomous success rate (trailing {success_window} episodes)")
+        ax.plot(ep_steps_auto, rate_auto, color=C_GREEN, linewidth=1.3,
+                label=f"Autonomous success rate, no intervention ({win})")
     ax.set_ylim(-0.05, 1.15)
+    ax.set_yticks([0, 0.25, 0.5, 0.75, 1.0])
     _mark_interventions(ax, _intervened_steps(data))
     labeled = _mark_resumes(ax, resume_steps, labeled)
-    ax.set_ylabel("success rate")
+    ax.set_ylabel("Success rate")
+    ax.set_xlabel("Training step")
     ax.grid(True, alpha=0.3)
-    ax.legend(loc="lower right", fontsize=8)
-    ax.set_title("Success rate vs. training step\n"
-                 "(autonomous: episodes with ANY intervention count as 0, not excluded; "
-                 "red ticks at top = intervened step)")
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.30), ncol=2)
+    ax.set_title("(a) Success rate versus training step", loc="left")
 
     ax = axes[1]
     ep_ids, _, _, success, intervened, ep_intvn_ratio, ep_lengths = _episode_summary(data)
     if ep_ids.size:
-        # One POINT per episode (x = episode index, NOT step) -- deliberately
-        # UNSMOOTHED (raw per-episode value, no rolling mean), unlike success
-        # rate/episode length which show a rolling trend on purpose.
-        ax.scatter(ep_ids, ep_intvn_ratio, color="tab:red", s=14, alpha=0.8,
-                  label="intervention ratio (per episode)")
+        # per-episode intervention ratio: raw points, deliberately not smoothed
+        ax.scatter(ep_ids, ep_intvn_ratio, color=C_RED, s=5, alpha=0.7, linewidths=0,
+                   label="Intervention ratio (per episode)")
+        ax.plot(ep_ids, _rolling_mean(success, success_window), color=C_GRAY, linestyle="--",
+                label=f"Success rate, all episodes ({win})")
+        ax.plot(ep_ids, _rolling_mean(success & ~intervened, success_window), color=C_GREEN, linewidth=1.3,
+                label=f"Autonomous success rate ({win})")
     labeled = _mark_resumes(ax, resume_episodes, labeled)
-    ax.set_ylim(-0.05, 1.05)
-    ax.set_ylabel("intervention ratio")
-    ax.set_xlabel("episode")
-
-    # Success rate on a SECOND y-axis, same episode x-axis -- same two curves
-    # as axes[0] (raw/autonomous), just re-plotted vs. episode instead of step
-    # so it lines up directly against the intervention ratio right below it.
-    ax2 = ax.twinx()
-    if ep_ids.size:
-        ax2.plot(ep_ids, _rolling_mean(success, success_window), color="tab:gray",
-                 linestyle="--", linewidth=1.3,
-                 label=f"raw success rate (trailing {success_window} episodes)")
-        ax2.plot(ep_ids, _rolling_mean(success & ~intervened, success_window),
-                 color="tab:green", linewidth=1.5,
-                 label=f"autonomous success rate (trailing {success_window} episodes)")
-    ax2.set_ylim(-0.05, 1.05)
-    ax2.set_ylabel("success rate")
-
-    # No legend here -- the success-rate curves (color/style) are already
-    # explained by the first figure's legend; red=intervention ratio is
-    # self-evident from the y-axis label/color.
-    ax.set_title("Intervention ratio & success rate vs. episode\n"
-                 "(intervention ratio: fraction of each episode's OWN steps that were interventions)")
+    ax.set_ylim(-0.05, 1.15)
+    ax.set_yticks([0, 0.25, 0.5, 0.75, 1.0])
+    ax.set_ylabel("Fraction")
+    ax.set_xlabel("Episode")
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.30), ncol=2)
+    ax.set_title("(b) Intervention ratio and success rate versus episode", loc="left")
 
     ax = axes[2]
     if ep_ids.size:
-        ax.plot(ep_ids, ep_lengths, color="tab:blue", alpha=0.25, linewidth=0.8,
-                label="episode length (raw)")
-        ax.plot(ep_ids, _smooth(ep_lengths.astype(np.float64), length_smooth),
-                color="tab:blue", linewidth=1.8,
-                label=f"smoothed (moving avg, window={length_smooth})")
+        ax.plot(ep_ids, ep_lengths, color=C_BLUE, alpha=0.3, linewidth=0.6, label="Episode length")
+        ax.plot(ep_ids, _smooth(ep_lengths.astype(np.float64), length_smooth), color=C_BLUE, linewidth=1.3,
+                label=f"Moving average ({length_smooth} episodes)")
     _mark_resumes(ax, resume_episodes, labeled)
-    ax.set_ylabel("episode length (steps)")
-    ax.set_xlabel("episode")
-    ax.legend(loc="upper right", fontsize=8)
-    ax.set_title("Episode length vs. episode")
+    ax.set_ylabel("Episode length (steps)")
+    ax.set_xlabel("Episode")
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.30), ncol=2)
+    ax.set_title("(c) Episode length versus episode", loc="left")
 
-    fig.suptitle(title)
-    fig.text(0.5, 0.01,
-             f"total episodes: {ep_lengths.size}   |   "
-             f"avg steps/episode: {ep_lengths.mean():.1f}",
-             ha="center", fontsize=9, color="dimgray")
-    fig.tight_layout(rect=(0, 0.03, 1, 1))
-    fig.savefig(out_path, dpi=150)
+    fig.suptitle(title, fontsize=9)
+    fig.text(0.5, 0.005, f"Total episodes: {ep_lengths.size}; mean episode length: {ep_lengths.mean():.1f} steps. "
+             "Success = episode ended by the learned success classifier; autonomous = no intervention step in the episode.",
+             ha="center", fontsize=6.5, color=C_GRAY)
+    fig.tight_layout(rect=(0, 0.015, 1, 0.98), h_pad=2.2)
+    fig.savefig(out_path, dpi=300)
     plt.close(fig)
 
 
 def plot_learner(data, title, out_path, target_entropy=-3.0, discount=0.97,
                  resume_steps=()):
-    """SAC temperature/entropy/Q-value diagnostics vs. LEARNER step (a
-    gradient-update counter -- see load_learner_csv). Separate figure from
-    plot()'s actor-indexed one; the two step axes don't mean the same thing."""
-    fig, axes = plt.subplots(3, 1, figsize=(11, 10.5), sharex=True)
+    """SAC temperature / entropy / Q-value diagnostics vs. LEARNER step (a gradient-update counter, not the
+    actor step of plot()), so this is a separate figure."""
+    fig, axes = plt.subplots(3, 1, figsize=(FIG_W, 7.0), sharex=True)
     labeled = False
 
     ax = axes[0]
-    ax.plot(data["step"], data["temperature"], color="tab:purple")
+    ax.plot(data["step"], data["temperature"], color=C_PURPLE)
     labeled = _mark_resumes(ax, resume_steps, labeled)
     if resume_steps:
-        ax.legend(loc="best", fontsize=8)
-    ax.set_ylabel("temperature (alpha)")
-    ax.set_title("SAC temperature vs. learner step")
+        ax.legend(loc="best")
+    ax.set_ylabel(r"Temperature $\alpha$")
+    ax.grid(True, alpha=0.3)
+    ax.set_title("(a) SAC temperature", loc="left")
 
     ax = axes[1]
-    ax.plot(data["step"], data["entropy"], color="tab:orange", label="entropy")
-    ax.axhline(target_entropy, color="black", linestyle="--", linewidth=1,
-              label=f"target_entropy = {target_entropy:g}")
+    ax.plot(data["step"], data["entropy"], color=C_BLUE, label="Policy entropy")
+    ax.axhline(target_entropy, color="black", linestyle="--", linewidth=0.8, label=f"Target entropy = {target_entropy:g}")
     labeled = _mark_resumes(ax, resume_steps, labeled)
-    ax.set_ylabel("entropy")
-    ax.legend(loc="best", fontsize=8)
-    ax.set_title("Policy entropy vs. learner step")
+    ax.set_ylabel("Entropy")
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc="best")
+    ax.set_title("(b) Policy entropy", loc="left")
 
     ax = axes[2]
     ceiling = 1.0 / (1.0 - discount)
-    ax.plot(data["step"], data["predicted_qs"], color="tab:blue", label="predicted_qs")
-    ax.plot(data["step"], data["target_qs"], color="tab:cyan", linestyle="--",
-            label="target_qs", alpha=0.8)
-    ax.axhline(ceiling, color="black", linestyle=":", linewidth=1,
-              label=f"theoretical ceiling = 1/(1-discount) = {ceiling:.1f}")
+    ax.plot(data["step"], data["predicted_qs"], color=C_BLUE, label="Predicted Q")
+    ax.plot(data["step"], data["target_qs"], color=C_GREEN, linestyle="--", alpha=0.9, label="Target Q")
+    ax.axhline(ceiling, color="black", linestyle=":", linewidth=0.8, label=f"Ceiling $1/(1-\\gamma)$ = {ceiling:.1f}")
     _mark_resumes(ax, resume_steps, labeled)
     ax.set_ylabel("Q-value")
-    ax.set_xlabel("learner step")
-    ax.legend(loc="best", fontsize=8)
-    ax.set_title("Predicted vs. target Q-values vs. learner step")
+    ax.set_xlabel("Learner step (gradient updates)")
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc="best")
+    ax.set_title("(c) Predicted and target Q-values", loc="left")
 
-    fig.suptitle(title)
+    fig.suptitle(title, fontsize=9)
     fig.tight_layout()
-    fig.savefig(out_path, dpi=150)
+    fig.savefig(out_path, dpi=300)
     plt.close(fig)
 
 
@@ -591,7 +590,7 @@ def parse_args():
                         "is given.")
     p.add_argument("--dir", default=None,
                    help="A --checkpoint_path dir (e.g. src/ptr/training/outputs/"
-                        "place_20260908v3.1) holding MULTIPLE onlinerl_actor_*.csv/"
+                        "place_small_20260908v3.1) holding MULTIPLE onlinerl_actor_*.csv/"
                         "onlinerl_learner_*.csv phases from a crash-resumed run -- "
                         "loads every one, sorted by the timestamp in its filename, "
                         "concatenated into one continuous timeline (each actor "

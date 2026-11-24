@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
 Real-robot-only tool: live teleop pre-check for place's per-step safety box
-(PlaceEnv._within_state_range's +/-STATE_RANGE / +/-ORIENTATION_RANGE, defined
-in the "jig" == EEF-TARGET frame -- see mmt_online_rl_place_env.py's
+(PlaceSmallEnv._within_state_range's +/-STATE_RANGE / +/-ORIENTATION_RANGE, defined
+in the "jig" == EEF-TARGET frame -- see mmt_online_rl_place_small_env.py's
 DEMONSTRATED_CHASSIS_T_EEF_TARGET/assemble_state docstrings).
 
-Why this exists: PlaceEnv._within_state_range() zeroes the policy's twist the
+Why this exists: PlaceSmallEnv._within_state_range() zeroes the policy's twist the
 instant the predicted next-step pose leaves this box. If the arm's reset/
 teleop-confirmed starting pose is ALREADY outside it, every policy step gets
 silently zeroed from step 1 -- which just looks like "the policy isn't moving
@@ -20,8 +20,8 @@ run while a human drives the arm (SpaceMouse teleop) or alongside
 path as 1test_success_reward.py / print_target_jig_pose.py -- not a
 hand-rolled ZzkApiClient), then computes, every tick:
     eef_target_T_gripper_tip = eef_target_T_chassis * chassis_T_gripper_tip
-reusing mmt_online_rl_place_env.py's own _eef_target_T_chassis/
-_compose_rpy_poses directly (never re-derived), exactly PlaceEnv.assemble_
+reusing mmt_online_rl_place_small_env.py's own _eef_target_T_chassis/
+_compose_rpy_poses directly (never re-derived), exactly PlaceSmallEnv.assemble_
 state's own composition.
 
 Shows (OpenCV, matching pose_action_viewer_while_learning.py's toolkit/style):
@@ -57,9 +57,10 @@ if str(_REPO_ROOT) not in sys.path:
 
 from src.ptr.config.robot_config import add_robot_args, resolve_robot_params
 from src.ptr.envs.mmt_online_rl_env import (
-    STATE_POSE_ROWS, ZZK_STATE_COLS, ZZK_STATE_ROWS, MmtEnvConfig, MmtOnlineRlEnv)
-from src.ptr.envs.mmt_online_rl_place_env import (
-    ORIENTATION_RANGE, STATE_RANGE, _compose_rpy_poses, _eef_target_T_chassis)
+    STATE_POSE_ROWS, ZZK_STATE_COLS, ZZK_STATE_ROWS, MmtEnvConfig, MmtOnlineRlEnv,
+    _compose_rpy_poses)
+from src.ptr.envs.mmt_online_rl_place_small_env import (
+    ORIENTATION_RANGE, STATE_RANGE, _eef_target_T_chassis)
 from src.ptr.tests._common import info, ok
 
 # BGR (OpenCV convention), matching pose_action_viewer_while_learning.py's palette.
@@ -304,7 +305,7 @@ def main():
                 x, y, z = pose[:3]
                 roll, pitch, yaw = pose[3:6]
 
-                # Same checks as PlaceEnv._within_state_range(), on the CURRENT
+                # Same checks as PlaceSmallEnv._within_state_range(), on the CURRENT
                 # (not one-step-ahead predicted) pose -- there's no policy twist
                 # here, just a live teleop reading.
                 pos_in_range = bool(np.all(np.abs(pose[:3]) <= STATE_RANGE))

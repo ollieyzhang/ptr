@@ -61,6 +61,10 @@ checkpoints/
 *.pt
 *.pth
 *.pkl
+# Checkpoint folders kept in place_main_ckpts/ (copies of training runs, ~1 GB each task).
+# The setup notes, CSV logs, plots and meta.json next to them stay tracked.
+src/ptr/training/place_main_ckpts/**/checkpoint_*/
+src/ptr/training/place_main_ckpts/**/best_checkpoint/
 
 # ---- Recorded data: demos, labeled episodes, videos (keep the dir, ignore contents) ----
 # Anchored ("/data/*") so this only matches the top-level ptr/data/, not any folder
@@ -72,3 +76,13 @@ checkpoints/
 *.npz
 *.mp4
 *.avi
+
+# ---- robustness experiments: robot logs + merged dataset per task/gain setup (large, regenerable) ----
+# (.staging/ and .ripped_logsets are the rip script's temporary ripper output and its "already done" index)
+src/ptr/exps/robustness/**/logs/
+src/ptr/exps/robustness/**/merged/
+src/ptr/exps/robustness/**/.staging/
+src/ptr/exps/robustness/**/.ripped_logsets
+
+# ---- imitation-learning training outputs (checkpoints, caches; large, regenerable) ----
+src/ptr/training/il_outputs/

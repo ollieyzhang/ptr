@@ -14,10 +14,17 @@ set -euo pipefail
 #
 # DATE defaults to today; COMMENT defaults to empty (download every logset for
 # that date). COMMENT is a grep pattern (e.g. "success*"). OUTPUT_DIR defaults
-# to ~/nas-1/yan/tzkm_logs/<DATE> (or the OUTPUT_DIR environment variable).
+# to ~/nas-1/yan/<prefix>_logs/<DATE> (or the OUTPUT_DIR environment variable), where
+# <prefix> is ROBOT_HOST without its trailing number (tzkm0004 -> tzkm).
+#
+# After the matches are listed (numbered, with each logset's "# description"), you
+# choose which to download: Enter = all, or numbers/ranges like "1 3" or "2-4",
+# or q to cancel. LOG_SELECT answers that up front ("all" or e.g. "1,3-4"); with no
+# terminal and no LOG_SELECT everything is downloaded, as before.
 #
 # Override locations via environment:
-#   OUTPUT_DIR   local destination directory (default ~/nas-1/tzkm_logs/<DATE>)
+#   LOG_SELECT   which listed logsets to download: "all" or e.g. "1,3-4" (default: ask)
+#   OUTPUT_DIR   local destination directory (default ~/nas-1/yan/<prefix>_logs/<DATE>)
 #   ZEBASE_ROOT  mmt_zebase Bazel workspace (auto-detected if unset)
 #   ROBOT_USER   robot SSH login (default "user")
 #   BAZEL        bazel launcher (auto-detected: prefers bazelisk over old bazel)
@@ -67,7 +74,8 @@ if [[ -z "$BAZEL" ]]; then
   fi
 fi
 
-output_dir="${OUTPUT_DIR:-$HOME/nas-1/yan/tzkm_logs/${DATE}}"  # local destination (arg/env override)
+robot_prefix="${ROBOT_HOST%%[0-9]*}"   # tzkm0004 -> tzkm, tzkmc0002 -> tzkmc
+output_dir="${OUTPUT_DIR:-$HOME/nas-1/yan/${robot_prefix}_logs/${DATE}}"  # local destination (arg/env override)
 mkdir -p -- "$output_dir"
 
 echo "Searching ${SSH_TARGET} (DATE=${DATE}, COMMENT=${COMMENT:-<none>})..." >&2
@@ -92,13 +100,83 @@ fi
 echo "Found ${#logs_to_download[@]} logset(s) on $ROBOT_HOST (DATE=$DATE, COMMENT=${COMMENT:-<none>})."
 
 # display the list obtained here (before downloading)
-echo "=== Logs to download (${#logs_to_download[@]} items) ==="
 if ((${#logs_to_download[@]} == 0)); then
+  echo "=== Logs to download (0 items) ==="
   echo "(none)"
   exit 0
 fi
-printf '%s\n' "${logs_to_download[@]}"
+
+# Each logset file holds a "# description" line; fetch them in one ssh call to
+# show next to the numbers. Failure just means no descriptions are shown.
+mapfile -t log_comments < <(
+  printf '%s\n' "${logs_to_download[@]}" | ssh "$SSH_TARGET" '
+    while IFS= read -r f; do
+      printf "%s\n" "$(grep -h "^#" "$f" 2>/dev/null | head -1)"
+    done' 2>/dev/null || true
+)
+echo "=== Logsets on $ROBOT_HOST (${#logs_to_download[@]} items) ==="
+for i in "${!logs_to_download[@]}"; do
+  printf '  [%2d] %s   %s\n' "$((i + 1))" "$(basename -- "${logs_to_download[$i]}")" \
+    "${log_comments[$i]:-}"
+done
 echo "======================================"
+
+# parse_selection TEXT N: print the chosen 1-based indices (unique, ascending) for
+# TEXT like "1 3", "1,3", "2-4"; return 1 (with a message) if it is not valid.
+parse_selection() {
+  local text="${1//,/ }" n="$2" tok a b i
+  local -A seen=()
+  for tok in $text; do
+    if [[ "$tok" =~ ^[0-9]+$ ]]; then
+      a="$tok"; b="$tok"
+    elif [[ "$tok" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      a="${BASH_REMATCH[1]}"; b="${BASH_REMATCH[2]}"
+    else
+      echo "  not a number or range: '$tok'" >&2; return 1
+    fi
+    if ! (( a >= 1 && b >= a && b <= n )); then
+      echo "  out of range 1-$n: '$tok'" >&2; return 1
+    fi
+    for ((i = a; i <= b; i++)); do seen[$i]=1; done
+  done
+  if ((${#seen[@]} == 0)); then
+    echo "  nothing selected" >&2; return 1
+  fi
+  printf '%s\n' "${!seen[@]}" | sort -n
+}
+
+# Choose which of the listed logsets to download. LOG_SELECT pre-answers; with no
+# terminal and no LOG_SELECT we keep the old behavior (download all).
+LOG_SELECT="${LOG_SELECT:-}"
+choice="$LOG_SELECT"
+if [[ -z "$choice" && ! -t 0 ]]; then
+  choice="all"
+fi
+while true; do
+  if [[ -z "$choice" ]]; then
+    read -e -r -p "Download which? [Enter]=all, numbers like '1 3' or '2-4', q=cancel: " choice
+    choice="${choice:-all}"
+  fi
+  case "$choice" in
+    all|ALL|a|A) break ;;
+    q|Q) echo "Cancelled; nothing downloaded."; exit 0 ;;
+  esac
+  if indices="$(parse_selection "$choice" "${#logs_to_download[@]}")"; then
+    selected_logs=()
+    while IFS= read -r idx; do
+      selected_logs+=( "${logs_to_download[$((idx - 1))]}" )
+    done <<< "$indices"
+    logs_to_download=( "${selected_logs[@]}" )
+    break
+  fi
+  if [[ -n "$LOG_SELECT" || ! -t 0 ]]; then
+    echo "ERROR: invalid LOG_SELECT '$LOG_SELECT'." >&2
+    exit 1
+  fi
+  choice=""   # ask again
+done
+echo "Downloading ${#logs_to_download[@]} logset(s):"
+printf '  %s\n' "${logs_to_download[@]}"
 
 # rsync each matched logset into the (existing) output directory. logset_rsync's
 # destination must be a directory that exists; it copies the logset into it.

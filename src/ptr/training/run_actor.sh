@@ -105,7 +105,11 @@ trap cleanup EXIT INT TERM
 # 2. Reward viewer (background, own window) -- needs --task to pick the right
 #    success_prob_threshold for its probability bar's green/red split.
 if $DO_VIEWERS; then
-    uv run python src/ptr/tests/pose_action_viewer_while_learning.py &
+    POSE_VIEWER_TASK_ARGS=()
+    case "$TASK" in   # the pose viewer draws the task's own safety box (its --task choices)
+        place_small|place_middle|place_large|place_large_cam) POSE_VIEWER_TASK_ARGS=(--task "$TASK") ;;
+    esac
+    uv run python src/ptr/tests/pose_action_viewer_while_learning.py "${POSE_VIEWER_TASK_ARGS[@]}" &
     PIDS+=($!)
     echo "[run_actor] pose/action viewer started (pid $!)"
 

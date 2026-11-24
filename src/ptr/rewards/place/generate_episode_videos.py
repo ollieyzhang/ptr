@@ -28,10 +28,34 @@ from pathlib import Path
 import numpy as np
 import logging
 from glob import glob
+
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from src.ptr.rewards.video_utils import open_video_writer
 from typing import Optional
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s')
 logger = logging.getLogger(__name__)
+
+
+# Camera tiles, left to right (same order as clip_episode_video.py's PANELS). A key the
+# episode doesn't have is skipped, so a head-only episode keeps its single-camera video.
+CAMERA_PANELS = [("rgb_left_wrist", "left wrist"), ("rgb", "head"), ("rgb_right_wrist", "right wrist")]
+PANEL_H = 360
+
+
+def _camera_strip(data, t: int, cameras: list, cv2) -> np.ndarray:
+    """The cameras of step ``t`` side by side (BGR), each scaled to PANEL_H tall and titled."""
+    tiles = []
+    for key, title in cameras:
+        bgr = cv2.cvtColor(data[key][t], cv2.COLOR_RGB2BGR)
+        scale = PANEL_H / bgr.shape[0]
+        tile = cv2.resize(bgr, (round(bgr.shape[1] * scale), PANEL_H))
+        cv2.putText(tile, title, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                    (255, 255, 0), 2, cv2.LINE_AA)
+        tiles.append(tile)
+    return np.hstack(tiles)
 
 
 def generate_video(
@@ -41,7 +65,8 @@ def generate_video(
     show_forces: bool = True,
     show_velocity: bool = True,
     border_width: int = 16,
-    codec: str = 'mp4v'
+    codec: str = 'mp4v',
+    head_only: bool = False
 ) -> Optional[Path]:
     """
     Generate MP4 video from episode RGB data.
@@ -57,7 +82,8 @@ def generate_video(
         show_forces: Overlay force data in the info panel
         show_velocity: Overlay velocity data in the info panel
         border_width: Thickness (px) of the success-label border
-        codec: Video codec (mp4v, avc1, XVID)
+        codec: Fallback cv2 codec (mp4v, avc1, XVID), only used if ffmpeg is missing; videos are written as H.264 via ffmpeg
+        head_only: Show only the head camera (``rgb``) even if the episode has wrist cameras
 
     Returns:
         Path to generated video or None if failed
@@ -128,7 +154,12 @@ def generate_video(
     output_path = output_dir / f"{episode_path.stem}.mp4"
 
     # --- Geometry: [border] -> [info panel + RGB] -> [border] -----------------
-    h, w = rgb.shape[1], rgb.shape[2]
+    cameras = [] if head_only else [c for c in CAMERA_PANELS if c[0] in data]
+    multi_camera = len(cameras) > 1
+    if multi_camera:
+        h, w = _camera_strip(data, 0, cameras, cv2).shape[:2]
+    else:
+        h, w = rgb.shape[1], rgb.shape[2]
     bw = border_width
     overlay_height = 120 if (show_forces or show_velocity) else 40
     content_height = h + overlay_height
@@ -137,9 +168,8 @@ def generate_video(
     frame_width = content_width + 2 * bw
 
     # Initialize video writer
-    fourcc = cv2.VideoWriter_fourcc(*codec)
-    video_writer = cv2.VideoWriter(
-        str(output_path), fourcc, fps, (frame_width, frame_height)
+    video_writer = open_video_writer(
+        output_path, fps, (frame_width, frame_height), fallback_codec=codec
     )
 
     if not video_writer.isOpened():
@@ -169,9 +199,12 @@ def generate_video(
 
         # --- Info panel (the original "frame overlay") -----------------------
         # Copy RGB data (convert RGB to BGR for OpenCV), centred under the panel.
-        rgb_frame = rgb[t]
-        if rgb_frame.shape[2] == 3:
-            rgb_frame = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR)
+        if multi_camera:
+            rgb_frame = _camera_strip(data, t, cameras, cv2)
+        else:
+            rgb_frame = rgb[t]
+            if rgb_frame.shape[2] == 3:
+                rgb_frame = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR)
         x_offset = (content_width - w) // 2
         frame[overlay_height:overlay_height + h, x_offset:x_offset + w] = rgb_frame
 
@@ -308,11 +341,16 @@ def main():
         help='Disable velocity overlay'
     )
     parser.add_argument(
+        '--head-only',
+        action='store_true',
+        help='Show only the head camera even if the episodes have wrist cameras'
+    )
+    parser.add_argument(
         '--codec',
         type=str,
         default='mp4v',
         choices=['mp4v', 'avc1', 'XVID', 'MJPG'],
-        help='Video codec (default: mp4v)'
+        help='Fallback cv2 codec if ffmpeg is missing (default: mp4v); otherwise H.264'
     )
 
     args = parser.parse_args()
@@ -349,7 +387,8 @@ def main():
             show_forces=not args.no_forces,
             show_velocity=not args.no_velocity,
             border_width=args.border_width,
-            codec=args.codec
+            codec=args.codec,
+            head_only=args.head_only
         )
         if result:
             successful += 1

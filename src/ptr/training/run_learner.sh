@@ -35,6 +35,10 @@
 #   --sync_interval SEC     Log-sync interval, seconds (default: 60).
 #   --plot_interval SEC     Live-plot refresh interval, seconds (default: 60).
 #   --no_plot               Skip the live plot viewer (e.g. no display available).
+#   --gains_tag TAG         mmt_zebase git tag the learner's controller-gains check compares the
+#                            checkout with (exported as PTR_ZEBASE_GAINS_TAG; default: unset = the
+#                            task config's own tag). E.g. place_large_cam test run:
+#                            --gains_tag ptr-place_large_cam-gains-test
 #
 # Examples:
 #   # plain place run
@@ -59,6 +63,7 @@ REMOTE_REPO_ROOT="/home/user/code/ptr"
 SYNC_INTERVAL=60
 PLOT_INTERVAL=60
 DO_PLOT=true
+GAINS_TAG=""
 EXTRA_ARGS=()
 
 while [ $# -gt 0 ]; do
@@ -70,6 +75,7 @@ while [ $# -gt 0 ]; do
         --sync_interval) SYNC_INTERVAL="$2"; shift 2 ;;
         --plot_interval) PLOT_INTERVAL="$2"; shift 2 ;;
         --no_plot) DO_PLOT=false; shift ;;
+        --gains_tag) GAINS_TAG="$2"; shift 2 ;;
         --) shift; EXTRA_ARGS=("$@"); break ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
@@ -130,5 +136,9 @@ fi
 # 3. Learner training process (FOREGROUND) -- this script blocks here; Ctrl+C
 #    (or the learner exiting on its own) triggers the trap above, stopping
 #    the sync loop + plot viewer too.
+if [ -n "$GAINS_TAG" ]; then
+    export PTR_ZEBASE_GAINS_TAG="$GAINS_TAG"
+    echo "[run_learner] gains tag       -> $GAINS_TAG"
+fi
 echo "[run_learner] starting learner..."
 uv run python "$TRAIN_SCRIPT" --learner --checkpoint_path "$CKPT_REL" "${EXTRA_ARGS[@]}"
