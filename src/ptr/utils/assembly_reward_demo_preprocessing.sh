@@ -79,6 +79,8 @@ trap 'conda deactivate' EXIT
 #   RIPPER_KEEP_TAIL  1 = pass --keep_tail to the ripper    (default 0: delete the zero-velocity tail of an
 #                     episode that ends when the gripper opens; a log that ends gripper-closed is never trimmed)
 #   FORCE_THR VEL_THR MIN_STILL   stage-5 preprocess params
+#   LABEL_TASK    stage 7: task whose success-classifier crop boxes are drawn (default: the DATA_DIR folder
+#                     name, e.g. place_middle_cam; a name with no src/ptr/config/<task>_config.py draws no boxes)
 #   HOLES HOLE_NAMES HOLE_GLOB    stage-7 hole labeling: number of holes (default 2), their names
 #                     (default "A B"), and which raw episodes to label (default episode_*.npz)
 #   FPS           labeling-video frame rate              (default 5)
@@ -170,6 +172,7 @@ SEG_GLOB="${SEG_GLOB:-*_clean_contact.npz}"
 HOLES="${HOLES:-2}"                  # stage 7: number of holes on the object
 HOLE_NAMES="${HOLE_NAMES:-A B}"      # stage 7: one name per hole
 HOLE_GLOB="${HOLE_GLOB:-episode_*.npz}"   # stage 7: raw episodes to label (sidecars are holes_*.npz, never matched)
+LABEL_TASK_OVERRIDE="${LABEL_TASK:-}"     # stage 7: task for the classifier crop boxes; blank = the DATA_DIR folder name
 
 # Sibling roots on the NAS: logsets live under <PREFIX>_logs/<DATE>, ripped npz under
 # <PREFIX>_npzs/<DATE>, where PREFIX is the robot name without its trailing number
@@ -197,6 +200,7 @@ recompute_dirs() {
   RAW_EPISODES_DIR="$EPISODE_ROOT/raw"
   DATASET_DIR="$EPISODE_ROOT/dataset"
   VIDEO_DIR="${VIDEO_DIR_OVERRIDE:-$EPISODE_ROOT/videos}"
+  LABEL_TASK="${LABEL_TASK_OVERRIDE:-$(basename -- "$DATA_DIR")}"
 }
 recompute_dirs
 
@@ -590,7 +594,9 @@ echo "  success/failure -- every hole is set identically, in one pass."
 echo "  Episodes : $RAW_EPISODES_DIR/$HOLE_GLOB   (raw, full length)"
 echo "  Clips    : $DATASET_DIR/$SEG_GLOB   (success field written back here too)"
 echo "  Holes    : $HOLES  (names: $HOLE_NAMES)"
-EDIT_SPEC=( "HOLE_GLOB|raw episode glob"
+echo "  Crop boxes of task : $LABEL_TASK   (from src/ptr/config/${LABEL_TASK}_config.py; none drawn if that file is missing)"
+EDIT_SPEC=( "LABEL_TASK|task for the classifier crop boxes (place_middle_cam, place_large_cam, ...)"
+            "HOLE_GLOB|raw episode glob"
             "RAW_EPISODES_DIR|raw episode dir"
             "DATASET_DIR|dataset dir (clips)"
             "HOLES|number of holes"
@@ -599,7 +605,8 @@ GATE_NEEDS=( RAW_EPISODES_DIR DATASET_DIR )
 if gate skip; then   # default is skip: review the videos before labeling
   # shellcheck disable=SC2086  # HOLE_GLOB must expand into multiple paths; HOLE_NAMES is a list
   "$PYTHON" "$LABEL_SCRIPT" "$RAW_EPISODES_DIR"/$HOLE_GLOB \
-    --dataset-dir "$DATASET_DIR" --holes "$HOLES" --hole-names $HOLE_NAMES
+    --dataset-dir "$DATASET_DIR" --holes "$HOLES" --hole-names $HOLE_NAMES \
+    --task "$LABEL_TASK"
   # which raw episodes still have no hole labels
   unlabeled=()
   shopt -s nullglob

@@ -33,10 +33,12 @@ Usage (from the repo root):
         --dataset-dir <dir> --holes 3 --hole-names A B C
 
 Each hole's success-classifier crop box is drawn on its camera image (default: the boxes in the
-place_large_cam FUSION_REWARD_DEFAULT.run_dir config.json; --crop-dir <classifier folder> to use another
+place_large_cam FUSION_REWARD_DEFAULT.run_dir config.json; --task place_middle_cam to use that task's
+classifier boxes (assembly_reward_demo_preprocessing.sh passes it from the data folder name); --crop-dir <classifier folder> to use another
 classifier, --no-crop-boxes to hide them, --crop-roi B=x0,y0,x1,y1 to preview another box).
-Without --crop-dir, hole B is drawn with DEFAULT_CROP_ROI_OVERRIDES (the planned, larger retraining box), not the box in the classifier's config.json.
-Cameras with a crop box show only the area around the box (--full-image for the whole image).
+Without --crop-dir and with the default task (place_large_cam), hole B is drawn with DEFAULT_CROP_ROI_OVERRIDES (the planned, larger retraining box), not the box in the classifier's config.json; other tasks have no override.
+Cameras with a crop box show only the area around the box (--full-image for the whole image); for a task other than
+place_large_cam (e.g. place_middle_cam) they show exactly the cropped image the classifier sees, with no margin.
 
 Controls:
     (Buttons along the bottom mirror Success/Failure/Clear/Undo/Prev/Next/Save/Quit
@@ -114,12 +116,12 @@ DEFAULT_CROP_ROI_OVERRIDES = {"B": (1020.0, 597.0, 1260.0, 790.0)}
 ZOOM_PAD_X, ZOOM_PAD_Y = 0.75, 1.0   # view window = the crop box plus this many box widths / heights on every side
 
 
-def view_window(boxes: list, width: int, height: int) -> tuple[int, int, int, int]:
+def view_window(boxes: list, width: int, height: int, tight: bool = False) -> tuple[int, int, int, int]:
     """Source-pixel window (x0, y0, x1, y1) around a camera's crop boxes, clipped to the image: what the labeler shows
     for a camera that has crop boxes, so the area around the boxes is large on screen."""
     x0 = min(b[0] for _, b in boxes); y0 = min(b[1] for _, b in boxes)
     x1 = max(b[2] for _, b in boxes); y1 = max(b[3] for _, b in boxes)
-    pw, ph = ZOOM_PAD_X * (x1 - x0), ZOOM_PAD_Y * (y1 - y0)
+    pw, ph = (0.0, 0.0) if tight else (ZOOM_PAD_X * (x1 - x0), ZOOM_PAD_Y * (y1 - y0))   # tight = exactly the crop box
     return (int(max(0, x0 - pw)), int(max(0, y0 - ph)), int(min(width, x1 + pw)), int(min(height, y1 + ph)))
 
 
@@ -145,13 +147,14 @@ class EpisodeHoleLabeler:
 
     def __init__(self, episode_paths: list[Path], dataset_dir: Path, n_holes: int,
                  hole_names: list[str], output_dir: Optional[Path] = None,
-                 crop_boxes: Optional[dict] = None, zoom: bool = True):
+                 crop_boxes: Optional[dict] = None, zoom: bool = True, tight: bool = False):
         if len(hole_names) != n_holes or n_holes > 9:
             raise ValueError("need 1..9 holes and one name per hole")
         self.paths = episode_paths
         self.dataset_dir = dataset_dir
         self.K, self.names, self.output_dir = n_holes, hole_names, output_dir
         self.crop_boxes = crop_boxes or {}   # see load_crop_boxes; drawn on the camera panels
+        self.tight = tight                           # show exactly the crop box (no margin around it)
         self.zoom = zoom                             # show only the area around the crop boxes
         self.display_scale: dict[str, float] = {}   # displayed width / (cropped) source width, per camera
         self.view_origin: dict[str, tuple[int, int]] = {}   # source pixel at the top-left of the shown image
@@ -193,7 +196,7 @@ class EpisodeHoleLabeler:
             raw = d[key]
             ox = oy = 0
             if self.zoom and self.crop_boxes.get(key):
-                x0, y0, x1, y1 = view_window(self.crop_boxes[key], raw.shape[2], raw.shape[1])
+                x0, y0, x1, y1 = view_window(self.crop_boxes[key], raw.shape[2], raw.shape[1], self.tight)
                 raw, ox, oy = raw[:, y0:y1, x0:x1], x0, y0
             self.frames[key] = _display(raw)
             self.display_scale[key] = self.frames[key].shape[2] / raw.shape[2]
@@ -646,6 +649,9 @@ def main() -> None:
     ap.add_argument("--crop-dir", type=Path, default=None,
                     help="success-classifier folder whose config.json holds the per-hole crop boxes drawn on the images "
                          "(default: the place_large_cam FUSION_REWARD_DEFAULT.run_dir)")
+    ap.add_argument("--task", default="place_large_cam",
+                    help="task whose config (src/ptr/config/<task>_config.py FUSION_REWARD_DEFAULT) gives the classifier crop boxes "
+                         "(default place_large_cam); a task with no such config draws no boxes")
     ap.add_argument("--no-crop-boxes", action="store_true", help="do not draw the classifier crop boxes")
     ap.add_argument("--full-image", action="store_true",
                     help="show the whole camera images (default: only the area around the crop boxes, for cameras that have one)")
@@ -663,10 +669,15 @@ def main() -> None:
 
     crop_dir = None if args.no_crop_boxes else args.crop_dir
     if crop_dir is None and not args.no_crop_boxes:
-        from src.ptr.config.place_large_cam_config import FUSION_REWARD_DEFAULT
-        crop_dir = FUSION_REWARD_DEFAULT.run_dir and (_REPO_ROOT / FUSION_REWARD_DEFAULT.run_dir)
+        import importlib
+        try:
+            cfg_mod = importlib.import_module(f"src.ptr.config.{args.task}_config")
+            crop_dir = cfg_mod.FUSION_REWARD_DEFAULT.run_dir and (_REPO_ROOT / cfg_mod.FUSION_REWARD_DEFAULT.run_dir)
+            logger.info(f"crop boxes: task {args.task} -> {crop_dir}")
+        except (ImportError, AttributeError) as e:
+            logger.warning(f"crop boxes: no FUSION_REWARD_DEFAULT for task '{args.task}' ({e}) -- no boxes drawn")
     crop_boxes = load_crop_boxes(crop_dir)
-    overrides = [] if (args.crop_dir is not None or args.no_crop_boxes) else \
+    overrides = [] if (args.crop_dir is not None or args.no_crop_boxes or args.task != "place_large_cam") else \
         [(h, r) for h, r in DEFAULT_CROP_ROI_OVERRIDES.items()
          if any(n == h for lst in crop_boxes.values() for n, _ in lst)]   # skip a hole this classifier does not have
     for item in args.crop_roi:
@@ -682,7 +693,8 @@ def main() -> None:
         for cam, i in hits:
             crop_boxes[cam][i] = (hole, roi)
     labeler = EpisodeHoleLabeler(paths, args.dataset_dir, args.holes, names, args.output_dir,
-                                 crop_boxes=crop_boxes, zoom=not args.full_image)
+                                 crop_boxes=crop_boxes, zoom=not args.full_image,
+                                 tight=args.task != "place_large_cam")   # non-large tasks: show only the cropped image the classifier sees
     if args.start_from:
         labeler.load_episode(min(args.start_from, len(paths) - 1))
     labeler.run()

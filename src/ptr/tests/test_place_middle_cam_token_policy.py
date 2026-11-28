@@ -315,9 +315,9 @@ def test_pose_offset_augment_shifts_state_and_next_state_equally_and_leaves_the_
     from flax.core import freeze
     from src.ptr.config import place_middle_cam_config as cfg
     from src.ptr.envs import mmt_online_rl_place_middle_cam_env as env
-    n = cfg.POSE_CALIBRATION_NOISE_DEFAULT
-    assert (n.sigma_xy, n.sigma_yaw_deg) == (0.01, 2.5) and n.enabled
-    assert env.PlaceMiddleCamEnv.batch_augment_fn is not None and env.PlaceMiddleCamEnv.batch_augment_fn.cfg == n
+    assert not cfg.POSE_CALIBRATION_NOISE_DEFAULT.enabled and env.PlaceMiddleCamEnv.batch_augment_fn is None     # off by default since 2026-11-27 (sigma 0); the augment itself is tested with the old 1 cm / 2.5 deg
+    n = cfg.PoseCalibrationNoiseConfig(sigma_xy=0.01, sigma_yaw_deg=2.5)
+    assert n.enabled
     assert not cfg.PoseCalibrationNoiseConfig(sigma_xy=0.0, sigma_yaw_deg=0.0).enabled
     with pytest.raises(ValueError):
         cfg.PoseCalibrationNoiseConfig(sigma_xy=-0.01)
@@ -369,3 +369,25 @@ def test_sample_rlpd_applies_the_task_batch_hook():
     finally:
         train._BATCH_AUGMENT_FN = None
     assert "tag" not in train.sample_rlpd(Buf(0), Buf(1), 8)
+
+
+def test_progress_reward_telescopes_is_held_off_out_of_range_and_the_config_is_guarded(monkeypatch):
+    from src.ptr.config import place_middle_cam_config as cfg
+    from src.ptr.envs import mmt_online_rl_place_middle_cam_env as env
+    assert cfg.PROGRESS_REWARD_DEFAULT.scale == 0.0 and env._progress_reward(0.2, 0.6, False, True) == 0.0   # off by default since 2026-11-27
+    monkeypatch.setattr(cfg, "PROGRESS_REWARD_DEFAULT", dataclasses.replace(cfg.PROGRESS_REWARD_DEFAULT, scale=0.5))
+    c, g = cfg.PROGRESS_REWARD_DEFAULT.scale, cfg.PROGRESS_REWARD_DEFAULT.gamma
+    assert (c, g) == (0.5, 0.97)
+    f = env._progress_reward
+    assert f(None, 0.3, False, True) == 0.0 and f(0.3, None, False, True) == 0.0                   # no potential yet: no term
+    assert f(0.2, 0.6, False, False) == 0.0                                                         # held step (left the box): no progress term
+    assert f(0.2, 0.6, False, True) == pytest.approx(c * (g * 0.6 - 0.2))
+    assert f(0.9, 0.9, True, True) == pytest.approx(c * (g * 1.0 - 0.9))                            # success step: phi(s') = 1
+    phis = [0.0, 0.1, 0.3, 0.3, 0.7, 0.95]                                                          # discounted sum of the terms = c * (g^T * phi_T - phi_0)
+    total = sum(g ** t * f(phis[t], phis[t + 1], False, True) for t in range(len(phis) - 1))
+    assert total == pytest.approx(c * (g ** (len(phis) - 1) * phis[-1] - phis[0]))
+    stay = f(0.9, 0.9, False, True)                                                                 # staying put at high phi costs a little: no hover reward
+    assert stay == pytest.approx(-c * (1 - g) * 0.9) and stay < 0
+    for bad in (dict(scale=-1.0), dict(smooth_steps=0), dict(gamma=0.0), dict(gamma=1.5)):
+        with pytest.raises(ValueError):
+            dataclasses.replace(cfg.PROGRESS_REWARD_DEFAULT, **bad)

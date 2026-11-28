@@ -61,6 +61,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import logging
+import os
 import pickle
 import time
 from collections import deque
@@ -166,6 +167,16 @@ def _apply_alignment_bonus(reward: float, terminated: bool, state_in_range: bool
     if terminated or not state_in_range or not in_alignment_band:
         return reward
     return float(max(reward, place_config.ALIGNMENT_BAND_DEFAULT.reward))
+
+
+def _progress_reward(phi_prev: float | None, phi: float | None, terminated: bool, state_in_range: bool) -> float:
+    """Potential-based progress term ``scale * (gamma * phi(s') - phi(s))`` (ProgressRewardConfig); phi(s') = 1 on the success step. 0 when there is no previous or current potential (first step after
+    reset, no reward input yet), when the step was held for leaving the state box, or when scale is 0."""
+    cfg = place_config.PROGRESS_REWARD_DEFAULT
+    if cfg.scale <= 0.0 or phi_prev is None or phi is None or not state_in_range:
+        return 0.0
+    phi_next = 1.0 if terminated else phi
+    return float(cfg.scale * (cfg.gamma * phi_next - phi_prev))
 
 
 class FirstHoleBonus:
@@ -338,13 +349,16 @@ RESET_ARM_MOVE_PHASES = (
 
 def _arm_move_phases_for_reset(
         target_bias: tuple[float, ...] = (0.0,) * 6,
+        perform_mobile_base_calibration: bool = False,
 ) -> tuple[ArmMovePhase, ...]:
     """RESET_ARM_MOVE_PHASES with target_bias set on its "demonstration" phase (the default, all
-    zeros, leaves that phase at ArmMovePhase's own no-bias default). Never requests mobile-base
-    calibration. Returns a fresh tuple (via dataclasses.replace) rather than mutating the shared
-    module-level ArmMovePhase instances."""
+    zeros, leaves that phase at ArmMovePhase's own no-bias default). Requests mobile-base
+    calibration on that phase only when ``perform_mobile_base_calibration`` is True (2026-11-25: the
+    PTR_CALIBRATE_EVERY_EPISODE=1 option, see _reset_robot()); the default never calibrates. Returns a
+    fresh tuple (via dataclasses.replace) rather than mutating the shared module-level ArmMovePhase
+    instances."""
     return tuple(
-        dataclasses.replace(phase, target_bias=target_bias)
+        dataclasses.replace(phase, target_bias=target_bias, perform_mobile_base_calibration=perform_mobile_base_calibration)
         if phase.type == "demonstration" else phase
         for phase in RESET_ARM_MOVE_PHASES)
 
@@ -354,6 +368,8 @@ def _arm_move_phases_for_reset(
 # PlaceResetConfig.episode_reset_wait_seconds/_with_calibration's docstrings
 # in config/place_config.py for the full rationale/tuning notes.
 EPISODE_RESET_WAIT_SECONDS = place_config.RESET_DEFAULT.episode_reset_wait_seconds
+# Longer wait for a reset that also calibrates the mobile base (head sweep + localization), as in place_middle (PlaceResetConfig).
+EPISODE_RESET_WAIT_SECONDS_WITH_CALIBRATION = place_config.RESET_DEFAULT.episode_reset_wait_seconds_with_calibration
 
 # Per-(windowed)-tick feature layout (see _windowed_tick_features): twist + a
 # raw wrench window. FT_STEPS/FT_DIM mirror MmtEnvConfig's ft_steps/ft_dim
@@ -764,6 +780,32 @@ def _eef_target_T_chassis(status: dict) -> np.ndarray | None:
     eef_target_T_demonstrated_chassis = _invert_rpy_pose(DEMONSTRATED_CHASSIS_T_EEF_TARGET)
     return _compose_rpy_poses(
         eef_target_T_demonstrated_chassis, demonstrated_chassis_T_current_chassis)
+
+
+SEAT_CALIBRATION_MAX_OFFSET = 0.05   # m: a seated position farther than this from the configured target (the state box half-width) is refused as a mistake
+
+
+def seat_calibration(delta: np.ndarray, current_chassis_T_tip: np.ndarray, target_cfg: np.ndarray) -> dict:
+    """Seat calibration math (all full SE(3), see _compose_rpy_poses).
+
+        s_meas = inverse(Δ) * chassis_T_tip      the seated tip pose in the Δ-corrected demonstrated-chassis frame
+        e      = s_meas[:3] - target_cfg[:3]     error of the configured seat position (Δ error + grasp change)
+        bias   = R(Δ) e                          the same offset as a CHASSIS-frame vector
+
+    The reset hovers at Δ * (demonstrated pose) + bias_translation (the bias is pre-multiplied, chassis frame), so adding ``bias`` to the bias center moves the hover by exactly ``e``
+    in the demonstrated-chassis frame (Δ (p + e) = Δ p + R(Δ) e). The EEF target position becomes s_meas[:3], so the pose the policy sees is relative to the physical seat. Orientation of the
+    target is NOT changed (only reported): the tilt hold and the reset hover keep the configured tool axis.
+    Returns dict(seated=s_meas, offset=e, chassis_bias=bias, new_target=target with the seated xyz, rotation_diff_deg=roll, pitch, yaw of target_cfg^-1 * s_meas)."""
+    delta = np.asarray(delta, np.float64)
+    target_cfg = np.asarray(target_cfg, np.float64)
+    seated = _compose_rpy_poses(_invert_rpy_pose(delta), np.asarray(current_chassis_T_tip, np.float64)).astype(np.float64)
+    offset = seated[:3] - target_cfg[:3]
+    shifted = _compose_rpy_poses(delta, np.concatenate([offset, np.zeros(3)])).astype(np.float64)
+    chassis_bias = shifted[:3] - delta[:3]
+    new_target = target_cfg.copy()
+    new_target[:3] = seated[:3]
+    rot = _compose_rpy_poses(_invert_rpy_pose(target_cfg), seated)[3:6].astype(np.float64)
+    return dict(seated=seated, offset=offset, chassis_bias=chassis_bias, new_target=new_target, rotation_diff_deg=np.degrees(rot))
 
 
 class PlaceDistanceShapedReward(SuccessReward):
@@ -1637,6 +1679,9 @@ class PlaceMiddleCamEnv(MmtOnlineRlEnv):
         # Captured once per process/env construction, matching the rest of
         # place_config's edit-config-then-restart convention.
         self.action_config = place_config.ACTION_DEFAULT
+        self._seat_calibrated = False                    # see _calibrate_seat_target()
+        self._seat_applied = False                       # True once a real seated position replaced the target (not set for a fake env)
+        self._seat_bias_center = np.zeros(3)             # chassis-frame offset added to the reset's target-bias center
         if abs(self.action_config.fixed_downward_speed) > MAX_SPEED:
             raise ValueError(
                 "Place fixed_downward_speed exceeds MAX_SPEED: "
@@ -1708,7 +1753,7 @@ class PlaceMiddleCamEnv(MmtOnlineRlEnv):
             gripper_control="fixed",                 # contact/magnetic grasp; no gripper action
             arm=arm,
             control_hz=5.0,
-            max_traj_length=150,   # episode truncation horizon: 150 steps = 30 s at 5 Hz (2026-11-19, was 100)
+            max_traj_length=200,   # episode truncation horizon: 200 steps = 40 s at 5 Hz (2026-11-25, was 150; 2026-11-19 was 100)
             # Gripper is NOT touched by reset() at all (see _reset_robot()): the
             # operator engages it once, manually, before starting the run, and it
             # stays engaged/untouched across every episode -- arm_gripper_on_reset
@@ -1801,6 +1846,13 @@ class PlaceMiddleCamEnv(MmtOnlineRlEnv):
                 # can compose it against the live gripper-tip pose each step.
                 target_pose_fn=_eef_target_T_chassis if place_config.DEFAULT.use_pose else None,
             )
+        # Progress reward state (ProgressRewardConfig): the last phi and the window of raw min(A, B) it is averaged over.
+        self._phi_hist: deque = deque(maxlen=place_config.PROGRESS_REWARD_DEFAULT.smooth_steps)
+        self._phi_prev: float | None = None
+        if place_config.PROGRESS_REWARD_DEFAULT.scale > 0.0 and not isinstance(_classifier, PlaceFusionSuccessClassifier):
+            raise ValueError("ProgressRewardConfig.scale > 0 needs the fusion reward (FUSION_REWARD_DEFAULT.run_dir) for its per-hole scores; set scale=0 to turn it off.")
+        if place_config.PROGRESS_REWARD_DEFAULT.scale > 0.0 and place_config.FUSION_REWARD_DEFAULT.reward_mode != "sparse":
+            raise ValueError("ProgressRewardConfig is added on top of the SPARSE reward (1.0 on success, else 0); FUSION_REWARD_DEFAULT.reward_mode must be 'sparse'.")
         # First-hole bonus (FirstHoleRewardConfig): needs the per-hole scores of the fusion classifier.
         self._first_hole_classifier = _classifier
         self._first_hole_bonus: FirstHoleBonus | None = None
@@ -1945,14 +1997,78 @@ class PlaceMiddleCamEnv(MmtOnlineRlEnv):
             return None
         cfg = self.cfg
         self._require_valid_calibration()
+        seat_flag = os.environ.get("PTR_SEAT_CALIBRATION")   # "1" on / "0" off overrides the config flag
+        if (reset_cfg.seat_calibration_prompt if seat_flag not in ("0", "1") else seat_flag == "1") and not self._seat_calibrated:
+            self._calibrate_seat_target()
         target_bias = (
             target_bias_override if target_bias_override is not None
             else self._sample_target_bias())
+        # Mobile-base calibration at THIS reset (2026-11-25, eval option --calibrate_base_each_reset): PTR_CALIBRATE_EVERY_EPISODE "1" on / "0" off overrides the config flag
+        # PlaceResetConfig.calibrate_every_episode (False). Off = the old behaviour (the reset never calibrates; the operator calibrates from the visualizer).
+        cal_flag = os.environ.get("PTR_CALIBRATE_EVERY_EPISODE")
+        request_calibration = (reset_cfg.calibrate_every_episode if cal_flag not in ("0", "1") else cal_flag == "1") and not getattr(self, "fake_env", False)
+        previous_calibration_count = (self._status or {}).get("mobile_base_calibration_count", -1)
         self.reset_base_arm(
-            wait_seconds=EPISODE_RESET_WAIT_SECONDS,
-            arm_move_phases=_arm_move_phases_for_reset(target_bias))
+            wait_seconds=EPISODE_RESET_WAIT_SECONDS_WITH_CALIBRATION if request_calibration else EPISODE_RESET_WAIT_SECONDS,
+            arm_move_phases=_arm_move_phases_for_reset(target_bias, perform_mobile_base_calibration=request_calibration))
+        if request_calibration:
+            self._confirm_mobile_base_calibration(previous_calibration_count)
         time.sleep(max(0.0, cfg.reset_settle_seconds))
         return target_bias
+
+    def _confirm_mobile_base_calibration(self, previous_count: int) -> None:
+        """After a reset_base_arm() whose "demonstration" phase requested calibration (reset_base_arm() polled the status just before returning). Raises rather than continuing on a stale or failed
+        calibration: the count must have advanced and mobile_base_calibration_valid must be true (same checks as place_middle's method of this name)."""
+        status = self._status or {}
+        if status.get("mobile_base_calibration_count", previous_count) == previous_count:
+            raise RuntimeError("Mobile-base calibration was requested this reset but mobile_base_calibration_count did not advance -- check the mmt_zebase terminal / pose-estimation module.")
+        if not status.get("mobile_base_calibration_valid"):
+            raise RuntimeError("Mobile-base calibration attempt failed (mobile_base_calibration_valid=False) -- check the mmt_zebase terminal for the pose-estimation failure before retrying.")
+
+    def _calibrate_seat_target(self) -> None:
+        """Once per process, at the first reset (config flag ``seat_calibration_prompt``, default on; PTR_SEAT_CALIBRATION=0/1 overrides): the operator teleoperates the held object into the seat and types 'yes'; this reads
+        the Δ-corrected seated tip pose, then applies seat_calibration(): EEF target xyz := the seated position (in place, so every reader of DEMONSTRATED_CHASSIS_T_EEF_TARGET sees it) and
+        the chassis-frame offset is added to the reset's target-bias center. Lives in this process only; nothing is written to the config files (the values are printed)."""
+        if getattr(self, "fake_env", False):
+            print("Seat calibration skipped (no robot connection).")
+            self._seat_calibrated = True
+            return
+        while True:
+            print(
+                "\n" + "=" * 72 +
+                "\n  SEAT CALIBRATION: teleoperate the held object into the SEATED (inserted) configuration,"
+                "\n  then release the push (no extra force) and keep the arm still."
+                "\n" + "=" * 72)
+            while input("Object seated and still? type 'yes' to read the pose: ").strip().lower() != "yes":
+                pass
+            self._poll_status()
+            status = self._status or {}
+            if not status.get("mobile_base_calibration_valid", False):
+                raise RuntimeError("Seat calibration needs a valid mobile-base calibration (mobile_base_calibration_valid=False).")
+            delta = np.asarray(status.get("chassis_T_demonstrated_chassis", np.zeros(6)), np.float64)
+            result = seat_calibration(delta, self.current_ee_pose(), DEMONSTRATED_CHASSIS_T_EEF_TARGET)
+            if float(np.linalg.norm(result["offset"])) > SEAT_CALIBRATION_MAX_OFFSET:
+                print(f"The seated position is {np.linalg.norm(result['offset']) * 1000:.0f} mm from the configured target "
+                      f"(limit {SEAT_CALIBRATION_MAX_OFFSET * 1000:.0f} mm) -- not applied. Seat the object again.")
+                continue
+            break
+        old_target = DEMONSTRATED_CHASSIS_T_EEF_TARGET.copy()
+        DEMONSTRATED_CHASSIS_T_EEF_TARGET[:] = result["new_target"]
+        self._seat_bias_center = result["chassis_bias"]
+        self._seat_calibrated = True
+        self._seat_applied = True
+        e, b, rd = result["offset"], result["chassis_bias"], result["rotation_diff_deg"]
+        print(
+            "\n" + "=" * 72 +
+            "\n  SEAT CALIBRATION APPLIED (this process only; nothing written to the config):"
+            f"\n    seated tip pose, demonstrated-chassis frame: {format_floats(result['seated'][:3])} m, rpy {format_floats(np.degrees(result['seated'][3:]))} deg"
+            f"\n    configured seat target was:                 {format_floats(old_target[:3])} m"
+            f"\n    offset e (seated - configured):             {format_floats(e * 1000)} mm   (|e| = {np.linalg.norm(e) * 1000:.1f} mm)"
+            f"\n    reset target-bias center added (chassis):   {format_floats(b * 1000)} mm"
+            f"\n    new EEF target xyz:                         {format_floats(result['new_target'][:3])} m"
+            f"\n    tool orientation vs configured (not applied): roll/pitch/yaw {format_floats(rd)} deg"
+            f"\n    config line to keep it: demonstrated_chassis_t_eef_target = {tuple(round(float(v), 6) for v in result['new_target'])}"
+            "\n" + "=" * 72)
 
     def _sample_target_bias(self) -> tuple[float, ...]:
         """Sample a random bias for this reset's "demonstration" phase final
@@ -1990,13 +2106,22 @@ class PlaceMiddleCamEnv(MmtOnlineRlEnv):
         no_bias = (0.0,) * 6
         xyz_range = np.asarray(reset_cfg.random_target_bias_xyz_range, np.float64)
         rpy_range = np.asarray(reset_cfg.random_target_bias_rpy_range, np.float64)
+        # Without a seated-object calibration, the start is shifted by the fixed (x, y) offset PlaceResetConfig.no_seat_xy_bias (chassis frame, meters). With the seated check done, the target
+        # is the seated position (and _seat_bias_center is added), so this offset is not used.
+        xy_bias = np.zeros(3)
+        if not self._seat_applied:
+            xy_bias[:2] = reset_cfg.no_seat_xy_bias
         center = np.concatenate([
-            np.asarray(reset_cfg.random_target_bias_xyz_center, np.float64), np.zeros(3)])
+            np.asarray(reset_cfg.random_target_bias_xyz_center, np.float64) + self._seat_bias_center + xy_bias, np.zeros(3)])
         # The center is a FIXED offset -- here the +z hover lift of the demonstration stage (see
         # RESET_ARM_MOVE_PHASES) -- so it applies regardless of random_target_bias_reset; only the
         # random draw around it is gated by that flag.
-        random_on = reset_cfg.random_target_bias_reset and (
+        rand_flag = os.environ.get("PTR_RANDOM_RESET")   # "0" off / "1" on overrides the config flag (eval: --norandom_reset sets "0")
+        random_reset = reset_cfg.random_target_bias_reset if rand_flag not in ("0", "1") else rand_flag == "1"
+        random_on = random_reset and (
             np.any(xyz_range) or np.any(rpy_range))
+        if not random_on:
+            center[2] += reset_cfg.no_random_z_bias   # fixed start (eval --norandom_reset): extra z offset, chassis frame, negative = down
         if not random_on and not np.any(center):
             return no_bias
         enabled = _INTERVENTION_COMPONENTS[self.action_config.mode]
@@ -2243,6 +2368,8 @@ class PlaceMiddleCamEnv(MmtOnlineRlEnv):
         self._t = 0
         if self._first_hole_bonus is not None:
             self._first_hole_bonus.reset()   # the first-hole bonus can be paid again in the new episode
+        self._phi_hist.clear()   # progress reward: no potential yet after a reset
+        self._phi_prev = None
         self._prev_pose = None   # first step's twist is 0, then diffs against this
         self._prev_quat = None   # first assemble_state() this episode has no prior sign to match
         self._obs_window.clear()   # next assemble_state() pads by repeating the first tick
@@ -2279,6 +2406,15 @@ class PlaceMiddleCamEnv(MmtOnlineRlEnv):
         if TOKEN_MODE and not self.fake_env:
             flat.update(_vision_token_obs(self))
         return flat, {"target_bias": target_bias}
+
+    def _progress_potential(self) -> float | None:
+        """phi(s) of the progress reward: the mean of the last ProgressRewardConfig.smooth_steps raw min(A, B) of the success classifier (memoized per status, no extra model pass). None when the
+        reward is off, in fake_env, or the reward has no per-hole score."""
+        cfg = place_config.PROGRESS_REWARD_DEFAULT
+        if cfg.scale <= 0.0 or self.fake_env or self._status is None:
+            return None
+        self._phi_hist.append(float(self.reward_fn.success_probability(self._status)))
+        return float(np.mean(self._phi_hist))
 
     def _in_alignment_band_now(self) -> bool:
         """True iff the gripper tip, as measured in the CURRENT status (read after this step's action), is in the alignment band of the jig target (see _in_alignment_band /
@@ -2557,6 +2693,9 @@ class PlaceMiddleCamEnv(MmtOnlineRlEnv):
         reward = _apply_alignment_bonus(reward, terminated, state_in_range, in_band)
         if self._first_hole_bonus is not None and not self.fake_env and self._status is not None:
             reward = float(reward + self._first_hole_bonus.update(self._first_hole_classifier.hole_probabilities(self._status)))   # scores are memoized per status
+        phi = self._progress_potential()
+        reward = float(reward + _progress_reward(self._phi_prev, phi, terminated, state_in_range))
+        self._phi_prev = phi
         self._t += 1
         truncated = self._t >= self.cfg.max_traj_length
 

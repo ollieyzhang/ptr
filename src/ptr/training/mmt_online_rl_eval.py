@@ -87,6 +87,24 @@ flags.DEFINE_string(
     "Run identifier for output filenames (default: <task>_<timestamp>). Set by "
     "record_eval.sh so the video and this run's CSV/meta.json share one stem.")
 flags.DEFINE_boolean(
+    "random_reset", True,
+    "Randomize the start pose of every episode reset (the random target bias around the seat, as in training). "
+    "On by default; pass --norandom_reset to evaluate from the fixed seat-center start instead. Sets the "
+    "PTR_RANDOM_RESET env var before the env is made, so it is honored by tasks whose env reads it "
+    "(place_middle_cam); the task's config file is not changed.")
+flags.DEFINE_boolean(
+    "seat_calibration", True,
+    "Run the seated-object check at the first reset (you teleoperate the held object into the seat and type 'yes'; the "
+    "mobile-base correction then shifts every reset). On by default, as in training; pass --noseat_calibration to skip "
+    "it (resets then use the uncorrected center). Sets the PTR_SEAT_CALIBRATION env var before the env is made, so it is "
+    "honored by tasks whose env reads it (place_middle_cam, place_large_cam); the task's config file is not changed.")
+flags.DEFINE_boolean(
+    "calibrate_base_each_reset", False,
+    "Also run the mobile-base calibration (jig pose estimate) at the start of EVERY episode reset: the reset then runs the calibrating "
+    "demonstration move and waits longer (about 30 s), and stops with an error if the calibration count does not advance or the "
+    "calibration is invalid. Off by default: the reset never calibrates (the old behaviour; calibrate once from the visualizer). Sets the "
+    "PTR_CALIBRATE_EVERY_EPISODE env var before the env is made; honored by place_middle_cam only (other tasks ignore it, see the warning at start).")
+flags.DEFINE_boolean(
     "manual_disturbance", False,
     "After every episode reset, pause and print a prompt so you can manually "
     "add an initial position/orientation disturbance to the robot before the "
@@ -140,6 +158,19 @@ def run_eval(env_wrapper_fn=None):
     train.print_green(f"robot='{p['robot']}'  {p['robot_hostname']}:{p['robot_port']}  "
                       f"arm={p['arm']}")
 
+    if not FLAGS.seat_calibration:
+        os.environ["PTR_SEAT_CALIBRATION"] = "0"
+        train.print_green("--noseat_calibration: no seated-object check at the first reset (PTR_SEAT_CALIBRATION=0)")
+    if FLAGS.calibrate_base_each_reset:
+        if FLAGS.task != "place_middle_cam":
+            train.print_green(f"WARNING: --calibrate_base_each_reset is only implemented for place_middle_cam; task '{FLAGS.task}' ignores it")
+        os.environ["PTR_CALIBRATE_EVERY_EPISODE"] = "1"
+        train.print_green("--calibrate_base_each_reset: every episode reset also calibrates the mobile base (PTR_CALIBRATE_EVERY_EPISODE=1)")
+    else:
+        os.environ["PTR_CALIBRATE_EVERY_EPISODE"] = "0"
+    if not FLAGS.random_reset:
+        os.environ["PTR_RANDOM_RESET"] = "0"
+        train.print_green("--norandom_reset: no random start offset (PTR_RANDOM_RESET=0); resets land at the seat center")
     env = train.make_env(task, fake_env=False, arm=p["arm"],
                         zzk_api_client_path=p["zzk_api_client_path"],
                         robot_hostname=p["robot_hostname"], robot_port=p["robot_port"])
@@ -183,7 +214,7 @@ def run_eval(env_wrapper_fn=None):
             json.dump({
                 "source_script": Path(__file__).name, "task": FLAGS.task,
                 "checkpoint_path": ckpt_path, "episodes": FLAGS.episodes,
-                "deterministic": argmax, "seed": FLAGS.seed,
+                "deterministic": argmax, "seed": FLAGS.seed, "random_reset": FLAGS.random_reset, "seat_calibration": FLAGS.seat_calibration, "calibrate_base_each_reset": FLAGS.calibrate_base_each_reset,
                 "started_wall_time": t0,   # sync point for a separately-recorded video
             }, f, indent=2)
         train.print_green(f"eval log -> {csv_path}")

@@ -12,6 +12,8 @@ one episode per step, random augmented copy + one-patch grid shift of the camera
 Wrench is RAW (no high-pass), like the contact TCN. The F/T z-score is fitted on the training clip frames and saved (scaler.pkl), as the frozen contact TCN does.
 CPU only (JAX_PLATFORMS=cpu; the GPU belongs to the RL learner). Output: data/new_jig_table/place_middle_cam/rl_models/{vision_tcn_w5,joint_tcn_w5}_<time>/ and results/new_demo_check/tcn_heads_newjig.md.
 Usage (repo root): JAX_PLATFORMS=cpu CUDA_VISIBLE_DEVICES= nice -n 19 .venv/bin/python <this file> [--epochs 50] [--models vision joint] [--threads 24]
+2026-11-27: --extra-demos NAME=PATH adds demo folders (caches from middle_extra_cpu cache script); --gpu lets JAX use the GPU (offline training is allowed on it):
+    .venv/bin/python <this file> --models joint --gpu --extra-demos train_middle_20261127=data/place_middle_cam/episodes/2026-11-27 ...
 """
 import argparse
 import json
@@ -33,7 +35,8 @@ REPO = HERE.parents[6]
 sys.path.insert(0, str(REPO)); sys.path.insert(0, str(HERE))
 from attn_head import clip_mask  # noqa: E402
 from train_export_vision_ft_resnet import shift2d  # noqa: E402
-from train_newjig_cpu import HOLES, KEY, NEW_EVAL_EPS, NEW_EVAL_ROOT, eval_sets, sources, trip  # noqa: E402
+import train_newjig_cpu as _tn  # noqa: E402
+from train_newjig_cpu import HOLES, KEY, NEW_EVAL_EPS, NEW_EVAL_ROOT, eval_sets, trip  # noqa: E402
 from train_tcn_head import SHIFTS, WINDOW, metrics, windows  # noqa: E402
 from train_vision_only import ENC  # noqa: E402
 from src.ptr.envs.mmt_online_rl_place_middle_cam_env import FT_DIM, FT_STEPS, TWIST_FEAT_DIM, JointEncoder, VisionEncoder  # noqa: E402   (JointEncoder: ONE definition, shared with the policy)
@@ -42,6 +45,20 @@ from src.ptr.rewards.place.contact_state_tcn import SCALER_CLIP_VALUE, TWIST_SOU
 from src.ptr.rewards.place.vision_ft_attn_resnet import RESNET_WEIGHTS  # noqa: E402
 
 OUT = REPO / "data/new_jig_table/place_middle_cam/rl_models"
+
+# The 14 new-jig training demos of 2026-11-18 now live in training_new_jig_no_marker (the 2026-11-18 folder was renamed); --extra-demos NAME=PATH adds more demo folders (caches made by
+# middle_extra_cache_cpu.py under the same NAME), trained on in addition to the old 31 + the 14.
+_tn.NEW_ROOT = REPO / "data/place_middle_cam/episodes/training_new_jig_no_marker"
+EXTRAS: dict = {}
+_base_sources = _tn.sources
+
+
+def sources(hole):
+    out = _base_sources(hole)
+    for name, root in EXTRAS.items():
+        cache = _tn.V / HOLES[hole]["tag"] / name
+        out.append((root, cache, sorted(p.stem for p in cache.glob("episode_???.npy"))))
+    return out
 CAM_DIM, PROJ_DIM, FT_DIM_TICK = 512, 64, TWIST_FEAT_DIM + FT_STEPS * FT_DIM        # 246
 EMBED = {"vision": 30, "joint": 60}
 CHANNELS = {"vision": 32, "joint": 64}
@@ -82,9 +99,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--epochs", type=int, default=50); ap.add_argument("--seed", type=int, default=42); ap.add_argument("--threads", type=int, default=24)
     ap.add_argument("--models", nargs="+", default=["vision", "joint"], choices=["vision", "joint"])
+    ap.add_argument("--extra-demos", nargs="*", default=[], metavar="NAME=PATH", help="more demo folders (raw/ + dataset/, hole labels), cached with middle_extra_cache_cpu.py under the set name NAME")
+    ap.add_argument("--gpu", action="store_true", help="let JAX use the GPU (the ResNet layer4 feature step stays on the CPU; .venv torch is CPU-only); default: assert CPU as before")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
-    assert all(d.platform == "cpu" for d in jax.devices()), jax.devices()
+    for item in a.extra_demos:
+        n, _, pth = item.partition("="); EXTRAS[n] = Path(pth) if Path(pth).is_absolute() else REPO / pth
+    if not a.gpu:
+        assert all(d.platform == "cpu" for d in jax.devices()), jax.devices()
+    print("jax devices:", jax.devices(), flush=True)
     gap = make_gap(); stamp = time.strftime("%Y%m%d_%H%M%S")
 
     # ---- training episodes: old + new, camera features of every (augmented copy, shift), F/T features, labels, clip masks ----
@@ -171,7 +194,7 @@ def main():
             kind=kind, window=WINDOW, embed_dim=EMBED[kind], tcn_channels=CHANNELS[kind], n_cameras=2, camera_feat_dim=CAM_DIM, camera_proj_dim=PROJ_DIM,
             ft_tick_dim=FT_DIM_TICK if kind == "joint" else 0, tick_layout=("[cam A 512, cam B 512]" if kind == "vision" else "[twist 6, raw wrench 40x6 (z-scored with scaler.pkl), cam A 512, cam B 512]"),
             feature="resnet18 layer4 global average of the reward crops (hole A left wrist 224x224 crop, hole B right wrist 288x224 crop)", twist_source=TWIST_SOURCE,
-            training="previous training_all_conditions (31 episodes) + new-jig demos 2026-11-18 (14 episodes); held out: evaluation_newjig 004/006/013",
+            training="previous training_all_conditions (31 episodes) + new-jig demos 2026-11-18 (14 episodes)" + "".join(f" + {n}" for n in EXTRAS) + "; held out: evaluation_newjig 004/006/013",
             episodes=[d["name"] for d in data], epochs=a.epochs, seed=a.seed), indent=1))
         print("saved", out, flush=True)
 

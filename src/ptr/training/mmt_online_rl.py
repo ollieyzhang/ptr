@@ -650,6 +650,30 @@ def _trainer_config():
 ##############################################################################
 
 
+STOP_FILE_NAME = "STOP"
+
+
+def _stop_file_path(ckpt_path) -> Path | None:
+    """The file whose presence asks the actor to stop after the current episode (``<run folder>/STOP``, on the machine the actor runs on)."""
+    return Path(ckpt_path) / STOP_FILE_NAME if ckpt_path else None
+
+
+def _consume_stop_file(stop_path: Path | None) -> bool:
+    """True (and the file is removed, so the next start is not stopped at once) if the stop file exists."""
+    if stop_path is None or not stop_path.exists():
+        return False
+    try:
+        stop_path.unlink()
+    except OSError:
+        pass
+    return True
+
+
+def _is_resumed_run(ckpt_path) -> bool:
+    """True if this run folder already holds an actor log from an earlier session, i.e. the actor is restarting an existing run (its trained policy comes from the learner's checkpoint)."""
+    return bool(ckpt_path) and any(Path(ckpt_path).glob("onlinerl_actor_*.csv"))
+
+
 def actor(agent, data_store, intvn_data_store, env, sampling_rng, run_config=None):
     """Actor loop: act with the current policy, ship transitions, receive weights.
 
@@ -667,9 +691,23 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, run_config=Non
     tests/reset_robot.py's --iterations already uses standalone before
     training -- so the SAME random-initial-configuration sanity check can be
     re-run on the actual episodes a policy trained on, not just a pre-training
-    sample."""
+    sample.
+
+    STOP: ``touch <run folder>/STOP`` (on the actor's machine) makes the actor finish the episode in progress, ship its data, tell the learner to stop (one final save) and exit; the file is
+    removed. Start the same two commands again to resume. RESUME: if the run folder already has an actor log from an earlier session, the random-action warmup (--random_steps, a hyperparameter of
+    the task) is skipped, unless --random_steps is given explicitly on the command line."""
     csv_file = writer = None
     init_config_csv_file = init_config_writer = None
+    ckpt_dir = os.path.abspath(FLAGS.checkpoint_path) if FLAGS.checkpoint_path else None
+    stop_path = _stop_file_path(ckpt_dir)
+    if _consume_stop_file(stop_path):
+        print_green(f"removed a leftover stop file {stop_path} (from an earlier session)")
+    random_steps = FLAGS.random_steps
+    if _is_resumed_run(ckpt_dir) and not FLAGS["random_steps"].present:
+        random_steps = 0
+        print_green(f"resuming the run in {ckpt_dir}: no random-action warmup (was {FLAGS.random_steps} steps)")
+    if stop_path is not None:
+        print_green(f"to stop cleanly after the current episode: touch {stop_path}")
     if not FLAGS.no_save:
         run_id = f"{FLAGS.task}_{datetime.now():%Y%m%d_%H%M%S}"
         ckpt_path = os.path.abspath(FLAGS.checkpoint_path) if FLAGS.checkpoint_path else None
@@ -720,9 +758,10 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, run_config=Non
     running_return, total_r, n_ep, n_intvn = 0.0, 0.0, 0, 0
     log_initial_config(n_ep)
     intvn_window = deque(maxlen=100)   # trailing up-to-100-step window -> intervention rate
+    stopped_by_file = False
     pbar = tqdm.tqdm(range(FLAGS.actor_max_steps), dynamic_ncols=True)
     for step in pbar:
-        if step < FLAGS.random_steps:
+        if step < random_steps:
             action = env.action_space.sample()
         else:
             sampling_rng, key = jax.random.split(sampling_rng)
@@ -778,14 +817,20 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, run_config=Non
             client.request("send-stats", {"environment": info, "success": bool(terminated)})
             pbar.set_description(f"return: {running_return:.2f}")
             running_return = 0.0
+            if _consume_stop_file(stop_path):
+                stopped_by_file = True
+                break
             obs, _ = env.reset()
             log_initial_config(n_ep)
 
     # Reached --actor_max_steps: tell the learner to stop too (see _trainer_config's
     # "actor-done" -- otherwise the learner just keeps training on a frozen dataset
     # long after the actor has stopped collecting).
-    print_green(f"actor reached --actor_max_steps={FLAGS.actor_max_steps}; "
-                f"notifying learner to stop")
+    if stopped_by_file:
+        print_green(f"stop file found after episode {n_ep}; notifying learner to stop (one final save). Start the same commands again to resume.")
+    else:
+        print_green(f"actor reached --actor_max_steps={FLAGS.actor_max_steps}; "
+                    f"notifying learner to stop")
     client.request("actor-done", {})
     client.stop()   # stops the broadcast-listener thread (recv_network_callback spawns
                      # it non-daemon -- without this the process hangs forever, still

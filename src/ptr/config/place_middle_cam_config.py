@@ -209,7 +209,10 @@ class FusionRewardConfig:
     # (exps/.../vision_color_cue/train_newjig_cpu.py) on the previous 31 augmented all-conditions demos + 14 new-jig demos (data/place_middle_cam/episodes/2026-11-18). Held-out new-jig episodes (evaluation_newjig
     # 004, 006, 013): hole A 99.0%, hole B 90.1%, live rule (min >= 0.85 for 5 steps) trips 3-4 frames after the label, no false trips; old jig unchanged (99.5% / 98.7%). Checked live on the robot with
     # tests/1test_success_reward.py. The sparse reward needs only this success detector. To go back, swap the ``run_dir`` lines (the F/T-only and the old-jig vision + F/T models stay below).
-    run_dir: str | None = "data/new_jig_table/place_middle_cam/runs/fused_frozen_attn"
+    # 2026-11-27: fp8 = the same recipe retrained with 10 more demos that contain many false predictions (53 episodes; train_middle_extra_cpu.py). Hole A false positives are much lower live (tested on the robot); hole B
+    # false positives on unseen poses are about the same as before (F/T + vision look alike at the false poses), so a human intervenes when the success prediction is wrong. Previous model: runs/fused_frozen_attn (the line below).
+    run_dir: str | None = "data/new_jig_table/place_middle_cam/runs/fused_frozen_attn_20261127_fp8"
+    # run_dir: str | None = "data/new_jig_table/place_middle_cam/runs/fused_frozen_attn"   # the 2026-11-18 new-jig model (before the 2026-11-27 false-positive demos)
     # run_dir: str | None = "data/pooled_large_middle_ft/runs/ft_hole/stateful_gru_wrench_enc_20261110_114104"   # F/T-only (no camera), the 2026-11-18 stand-in
     # run_dir: str | None = "data/vision_color_cue/fused_frozen_attn/resnet18/middle"                          # vision + F/T of the OLD jig (fails on the new jig)
     policy_vision_run_dir: str | None = None   # no policy reads vision features from this reward yet
@@ -391,7 +394,7 @@ class PlaceResetConfig:
     # does NOT perturb x/y/z (mmt_zebase composes them separately: xyz pre-
     # multiplied ahead of the target, rpy post-multiplied in the gripper
     # tip's own local frame). All ranges are 0 now (fixed start, see the center below).
-    random_target_bias_xyz_range: tuple[float, float, float] = (0.01, 0.01, 0.0)   # +-1 cm in x and y, z fixed (2026-11-18; was +-2 cm)
+    random_target_bias_xyz_range: tuple[float, float, float] = (0.025, 0.025, 0.0)   # +-2.5 cm in x and y, z fixed (2026-11-25, to cover the measured mobile-base error; 2026-11-18 it was +-1 cm, before that +-2 cm)
     # meters, (x, y, z), CHASSIS frame: the CENTER of the draw, each axis sampled in
     # [center - r, center + r]. With the ranges above all 0 this is a FIXED start offset
     # (no randomization): every reset lands exactly here. x -0.037 (chassis x; jig y =
@@ -412,6 +415,17 @@ class PlaceResetConfig:
     # yaw randomization); roll/pitch are environment-owned (tilt hold) in "3D"/
     # "4D" mode and _sample_target_bias() masks them out regardless.
     random_target_bias_rpy_range: tuple[float, float, float] = (0.0, 0.0, math.radians(5))   # yaw (rotation about z) +-5 deg (kept 2026-11-18)
+    # Seat calibration at the first reset of an actor process (real robot only; ON by default; PTR_SEAT_CALIBRATION=0 skips it, 1 forces it). On: the actor asks the operator to teleoperate the held object into the seat,
+    # reads the Δ-corrected gripper-tip pose there, and from then on (this process only) (1) replaces the x, y, z of the EEF target (demonstrated_chassis_t_eef_target) by that seated position and (2) adds the same
+    # offset, rotated into the chassis frame, to the center of the reset's target bias -- so the reset hovers above the physical seat and the pose features read zero at it, whatever error the mobile-base pose
+    # estimation (Δ) or the grasp has this time. Same mechanism as place_large_cam (2026-11-25).
+    seat_calibration_prompt: bool = True
+    # Fixed (x, y) start offset in meters, CHASSIS frame, added to the center of the reset's target bias ONLY when no seated-object calibration is used (2026-11-25, Yan: 2 cm in x, 1 cm in y). With the seated check
+    # the target is the seated position instead and this offset is not used. Set (0.0, 0.0) for none. It also shifts the center of the random draw around it.
+    no_seat_xy_bias: tuple[float, float] = (0.02, 0.01)
+    # Extra z offset in meters, CHASSIS frame (chassis -Z = down), added to the center of the reset's target bias ONLY when the random draw is OFF (eval with --norandom_reset, PTR_RANDOM_RESET=0), so a non-randomized start sits
+    # 1 cm lower than the center of the random draw (2026-11-27, Yan). Training keeps the random draw on, so it does not see this. Set 0.0 for none.
+    no_random_z_bias: float = -0.01
 
     def __post_init__(self):
         if self.reset_mode not in ("auto", "manual"):
@@ -540,8 +554,8 @@ class PoseCalibrationNoiseConfig:
     offset from a per-episode one). z and the rest of the state are untouched (the calibration error is planar; z is the insertion depth). The reward and the stored buffer stay as recorded and the
     robot acts on the clean pose, so the policy learns that the pose is only reliable to about sigma and has to find the last centimeter from contact and vision. Applied in the learner at every
     update (a fresh draw each time), after sampling, before the update; ``sigma_xy`` 0 and ``sigma_yaw_deg`` 0 = off."""
-    sigma_xy: float = 0.01              # m, std of the x and y offset (2 sigma = 2 cm)
-    sigma_yaw_deg: float = 2.5          # deg, std of the yaw offset (2 sigma = 5 deg)
+    sigma_xy: float = 0.0               # m, std of the x and y offset (was 0.01 = 1 cm; OFF 2026-11-25, Yan: new policy trained from scratch with only the larger random start range)
+    sigma_yaw_deg: float = 0.0          # deg, std of the yaw offset (was 2.5; OFF 2026-11-25)
 
     def __post_init__(self):
         if self.sigma_xy < 0.0 or self.sigma_yaw_deg < 0.0:
@@ -553,6 +567,29 @@ class PoseCalibrationNoiseConfig:
 
 
 POSE_CALIBRATION_NOISE_DEFAULT = PoseCalibrationNoiseConfig()   # 1 cm / 2.5 deg std
+
+
+@dataclass(frozen=True)
+class ProgressRewardConfig:
+    """Potential-based progress reward from the success classifier's own per-hole scores (2026-11-19, Yan; re-added 2026-11-25 next to the first-hole bonus): phi(s) = min(A, B), the mean of its last ``smooth_steps`` raw values (the live success
+    rule uses the same min). Added to every step that is in range: ``scale`` * (``gamma`` * phi(s') - phi(s)), with phi(s') = 1 on the success step. Summed over an episode the terms telescope to
+    ``scale`` * (final phi - first phi), so the policy is paid for moving toward both holes being in and for nothing else: no stream of reward to hover on (staying put costs a small
+    ``scale`` * (1 - gamma) * phi per step). A step held for leaving the state box gets no progress term (it keeps -0.1). Added on top of the success reward, the first-hole bonus, the out-of-range penalty and the alignment band.
+    ``gamma`` must equal the learner's --discount (default 0.97). ``scale`` 0 = off. Needs the sparse fusion reward (reward 1.0 on success, else 0)."""
+    scale: float = 0.0                  # was 0.5; OFF 2026-11-25 (Yan: depends on the classifier's raw scores, which are not accurate enough; new policy, larger start range only)
+    smooth_steps: int = 3
+    gamma: float = 0.97
+
+    def __post_init__(self):
+        if self.scale < 0.0:
+            raise ValueError(f"scale must be >= 0, got {self.scale}")
+        if self.smooth_steps < 1:
+            raise ValueError(f"smooth_steps must be >= 1, got {self.smooth_steps}")
+        if not 0.0 < self.gamma <= 1.0:
+            raise ValueError(f"gamma must be in (0, 1], got {self.gamma}")
+
+
+PROGRESS_REWARD_DEFAULT = ProgressRewardConfig()   # scale 0.5, mean of the last 3 min(A, B), gamma 0.97
 
 
 @dataclass(frozen=True)
