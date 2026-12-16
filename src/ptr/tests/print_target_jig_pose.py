@@ -3,7 +3,7 @@
 Print the gripper-tip end-effector pose corrected into the DEMONSTRATED-
 CHASSIS frame -- for capturing a candidate "target jig-pose" live, for online
 debugging. Builds a real (fake_env=False) MmtOnlineRlEnv -- same receive_status()
-path 1test_success_reward.py exercises on the real robot -- with
+path as on the real robot -- with
 enable_compliance=False (this script never sends a command, so the compliance-
 gains confirmation prompt doesn't apply) and no reward_fn (pose-only, no
 success-reward needed). Reads one receive_status() snapshot, or polls
@@ -140,7 +140,7 @@ def main():
     info(f"Connecting to robot='{cfg['robot']}' arm='{cfg['arm']}' at "
          f"{cfg['robot_hostname']}:{cfg['robot_port']} ...")
 
-    # Same receive_status() path as 1test_success_reward.py (confirmed working on
+    # Same receive_status() path as on the real robot (confirmed working on
     # the real robot for the place task) -- MmtOnlineRlEnv._connect_zzk, not a
     # standalone ZzkApiClient built by hand. enable_compliance=False skips the
     # compliance-gains confirmation prompt (this script never sends a command,

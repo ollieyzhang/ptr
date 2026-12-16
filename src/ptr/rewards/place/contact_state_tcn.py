@@ -6,11 +6,11 @@ deployed success/reward classifier -- keep using that for reward), this model
 has a FIXED receptive field over OBS_WINDOW_LEN consecutive ticks of [measured
 TCP twist, RAW wrench window] and outputs a single low-dimensional "contact
 state" embedding for the CURRENT tick. That fixed-horizon shape is what makes
-it reusable as an RL policy/critic input (see envs/mmt_online_rl_place_env.py
+it reusable as an RL policy/critic input (see envs/mmt_online_rl_place_small_env.py
 and training/mmt_online_rl.py's encoder_cls plumbing): no per-episode hidden
 state to carry through the online-RL replay buffer, same sliding-window
 convention (left-pad by repeating the first tick) already used by
-PlaceEnv.assemble_state.
+PlaceSmallEnv.assemble_state.
 
 Architecture, ported/downsized from libs/insertion_detection/models/tcn.py
 (Bai et al. 2018 causal dilated TCN) + models/wrench_encoder.py:
@@ -28,7 +28,7 @@ See causal_highpass_wrench's docstring in classifier_common.py.
 
 Sliding-window (not full-episode BPTT) training: every tick of every episode
 becomes one training example, its window built the same way
-PlaceEnv.assemble_state pads the start of an episode -- this gives far more
+PlaceSmallEnv.assemble_state pads the start of an episode -- this gives far more
 i.i.d. training examples than the GRU's one-sequence-per-episode scheme,
 which matters given the limited number of labeled demo episodes.
 """
@@ -239,7 +239,8 @@ class ContactStateTCN(nn.Module):
         return self.classifier_head(self.embed(x)).squeeze(-1)
 
 
-def _build_model(input_dim: int, window: int = OBS_WINDOW_LEN) -> ContactStateTCN:
+def _build_model(input_dim: int, window: int = OBS_WINDOW_LEN,
+                 embed_dim: int = CONTACT_EMBED_DIM) -> ContactStateTCN:
     wrench_encoder = WrenchEncoder(
         samples_per_step=WRENCH_SAMPLES_PER_STEP, n_axes=N_WRENCH_AXES,
         embed_dim=WRENCH_EMBED_DIM, hidden_channels=WRENCH_HIDDEN_CHANNELS,
@@ -250,10 +251,10 @@ def _build_model(input_dim: int, window: int = OBS_WINDOW_LEN) -> ContactStateTC
         wrench_start_idx=TWIST_DIM, wrench_raw_dim=WRENCH_SAMPLES_PER_STEP * N_WRENCH_AXES,
         n_wrench_axes=N_WRENCH_AXES, wrench_samples_per_step=WRENCH_SAMPLES_PER_STEP,
         num_channels=tcn_cfg["num_channels"], kernel_size=tcn_cfg["kernel_size"],
-        dilation_base=tcn_cfg["dilation_base"], dropout=TCN_DROPOUT, embed_dim=CONTACT_EMBED_DIM)
+        dilation_base=tcn_cfg["dilation_base"], dropout=TCN_DROPOUT, embed_dim=embed_dim)
 
 
-def _converged_config(window: int = OBS_WINDOW_LEN) -> dict:
+def _converged_config(window: int = OBS_WINDOW_LEN, embed_dim: int = CONTACT_EMBED_DIM) -> dict:
     tcn_cfg = _tcn_config_for_window(window)
     return {
         "data": {
@@ -267,7 +268,7 @@ def _converged_config(window: int = OBS_WINDOW_LEN) -> dict:
             "tcn": {
                 "num_channels": tcn_cfg["num_channels"], "kernel_size": tcn_cfg["kernel_size"],
                 "dilation_base": tcn_cfg["dilation_base"], "dropout": TCN_DROPOUT,
-                "receptive_field": tcn_cfg["receptive_field"], "embed_dim": CONTACT_EMBED_DIM,
+                "receptive_field": tcn_cfg["receptive_field"], "embed_dim": embed_dim,
             },
             "wrench_encoder": {
                 "embed_dim": WRENCH_EMBED_DIM, "hidden_channels": WRENCH_HIDDEN_CHANNELS,
@@ -285,7 +286,7 @@ def _windowed_examples(episodes: list[dict], window: int = OBS_WINDOW_LEN
     """Every tick of every episode -> one (window, feature_dim) example, its
     label taken at the window's last tick. Left-pads the start of each episode
     by repeating its first tick -- the SAME convention
-    PlaceEnv.assemble_state uses for the live sliding window, so a model
+    PlaceSmallEnv.assemble_state uses for the live sliding window, so a model
     trained this way sees the same tick-0 behavior it will see online.
     Returns (windows (N, window, D), labels (N,), group per example)."""
     all_windows, all_labels, all_groups = [], [], []
@@ -334,6 +335,7 @@ def train_contact_state_tcn(
     patience: Optional[int] = DEFAULT_PATIENCE,
     seed: Optional[int] = DEFAULT_SEED,
     device: torch.device = torch.device("cpu"),
+    embed_dim: int = CONTACT_EMBED_DIM,
 ) -> tuple[ContactStateTCN, dict]:
     """Ordinary minibatch training over i.i.d. windows (not per-episode BPTT --
     see module docstring for why the fixed horizon makes this possible). The
@@ -341,7 +343,7 @@ def train_contact_state_tcn(
     (axis 1), so it always covers whatever horizon the caller windowed to."""
     if seed is not None:
         torch.manual_seed(seed)
-    model = _build_model(input_dim, window=train_windows.shape[1]).to(device)
+    model = _build_model(input_dim, window=train_windows.shape[1], embed_dim=embed_dim).to(device)
 
     train_loader = DataLoader(_WindowDataset(train_windows, train_labels),
                                batch_size=batch_size, shuffle=True)
@@ -538,6 +540,7 @@ def train_final(data_dir: str | Path, output_dir: str | Path,
                  holdout_seg_glob: str = "*_clean_contact.npz",
                  holdout_gru_pseudo_label_checkpoint: str | Path | None = None,
                  window: int = OBS_WINDOW_LEN,
+                 embed_dim: int = CONTACT_EMBED_DIM,
                  **train_kwargs) -> Path:
     """Train ONE ContactStateTCN on ALL episodes in data_dir (no hold-out) for
     deployment/RL-warm-start use. If holdout_data_dir is given, also reports
@@ -561,14 +564,14 @@ def train_final(data_dir: str | Path, output_dir: str | Path,
     # insertion_gru.py's train_final. holdout_data_dir (if given) is the
     # honest check.
     model, _ = train_contact_state_tcn(
-        windows, labels, windows, labels, input_dim=input_dim, **train_kwargs)
+        windows, labels, windows, labels, input_dim=input_dim, embed_dim=embed_dim, **train_kwargs)
 
     run_dir = Path(output_dir) / f"{EXPERIMENT_NAME}_{timestamp()}"
     run_dir.mkdir(parents=True, exist_ok=True)
     torch.save({"model_state_dict": model.state_dict(), "input_dim": input_dim},
                run_dir / "model_final.pt")
     scaler.save(run_dir / "scaler.pkl")
-    config = _converged_config(window=window)
+    config = _converged_config(window=window, embed_dim=embed_dim)
     for arg_name, config_name in (
         ("epochs", "epochs"), ("lr", "learning_rate"),
         ("weight_decay", "weight_decay"), ("grad_clip", "grad_clip"),
@@ -626,6 +629,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=DEFAULT_LR)
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--embed-dim", type=int, default=CONTACT_EMBED_DIM,
+                         help="Size of the contact-state embedding (the RL policy's contact input). "
+                              "The Flax encoder in the place env must be built with the same value.")
     parser.add_argument("--window", type=int, default=OBS_WINDOW_LEN,
                          help="Horizon: number of consecutive ticks the TCN sees "
                               "(its receptive field is sized to cover it).")
@@ -635,7 +641,7 @@ def _parse_args() -> argparse.Namespace:
 def main() -> None:
     args = _parse_args()
     train_kwargs = dict(epochs=args.epochs, lr=args.lr, batch_size=args.batch_size,
-                        seed=args.seed, window=args.window)
+                        seed=args.seed, window=args.window, embed_dim=args.embed_dim)
     if args.train_final:
         train_final(args.data_dir, args.output_dir, seg_glob=args.seg_glob,
                      holdout_data_dir=args.holdout_data_dir,

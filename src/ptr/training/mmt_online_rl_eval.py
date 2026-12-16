@@ -103,7 +103,7 @@ flags.DEFINE_boolean(
     "Also run the mobile-base calibration (jig pose estimate) at the start of EVERY episode reset: the reset then runs the calibrating "
     "demonstration move and waits longer (about 30 s), and stops with an error if the calibration count does not advance or the "
     "calibration is invalid. Off by default: the reset never calibrates (the old behaviour; calibrate once from the visualizer). Sets the "
-    "PTR_CALIBRATE_EVERY_EPISODE env var before the env is made; honored by place_middle_cam only (other tasks ignore it, see the warning at start).")
+    "PTR_CALIBRATE_EVERY_EPISODE env var before the env is made; honored by place_middle_cam and place_small (other tasks ignore it, see the warning at start).")
 flags.DEFINE_boolean(
     "manual_disturbance", False,
     "After every episode reset, pause and print a prompt so you can manually "
@@ -113,12 +113,12 @@ flags.DEFINE_boolean(
     "enable this prompt.")
 
 
-def _reset_episode(env):
+def _reset_episode(env, target_bias=None):
     """env.reset() + (if --manual_disturbance) a blocking prompt so a manual
     initial position/orientation disturbance can be applied before the
     episode's rollout starts -- same confirm-before-proceeding pattern as
-    PlaceEnv's own teleop-TCP/compliance and F/T-tare checks."""
-    obs, _ = env.reset()
+    PlaceSmallEnv's own teleop-TCP/compliance and F/T-tare checks."""
+    obs, _ = env.reset(options=None if target_bias is None else {"target_bias": target_bias})
     if FLAGS.manual_disturbance:
         print(
             "\n" + "=" * 72 +
@@ -162,8 +162,8 @@ def run_eval(env_wrapper_fn=None):
         os.environ["PTR_SEAT_CALIBRATION"] = "0"
         train.print_green("--noseat_calibration: no seated-object check at the first reset (PTR_SEAT_CALIBRATION=0)")
     if FLAGS.calibrate_base_each_reset:
-        if FLAGS.task != "place_middle_cam":
-            train.print_green(f"WARNING: --calibrate_base_each_reset is only implemented for place_middle_cam; task '{FLAGS.task}' ignores it")
+        if FLAGS.task not in ("place_middle_cam", "place_small"):
+            train.print_green(f"WARNING: --calibrate_base_each_reset is only implemented for place_middle_cam and place_small; task '{FLAGS.task}' ignores it")
         os.environ["PTR_CALIBRATE_EVERY_EPISODE"] = "1"
         train.print_green("--calibrate_base_each_reset: every episode reset also calibrates the mobile base (PTR_CALIBRATE_EVERY_EPISODE=1)")
     else:
@@ -223,8 +223,8 @@ def run_eval(env_wrapper_fn=None):
     info(f"started_wall_time = {t0:.3f}  <- note this down (or the meta.json above) to "
          f"sync a separately recorded video against this run")
 
-    # Same confirm-before-proceeding pattern as PlaceEnv's own teleop-TCP/
-    # compliance and F/T-tare checks (mmt_online_rl_place_env.py) -- this
+    # Same confirm-before-proceeding pattern as PlaceSmallEnv's own teleop-TCP/
+    # compliance and F/T-tare checks (mmt_online_rl_place_small_env.py) -- this
     # script's own CSV only logs reward/success, not video/telemetry, so
     # without this the loopback UI's own recording is easy to forget to
     # switch on before an eval run you actually want to review afterward.
@@ -238,11 +238,11 @@ def run_eval(env_wrapper_fn=None):
     while input("Loopback UI logging enabled? type 'yes' to continue: ").strip().lower() != "yes":
         pass
 
-    obs = _reset_episode(env)
+    obs = _reset_episode(env, None)
     n_success = 0
     for ep in range(FLAGS.episodes):
         if ep > 0:
-            obs = _reset_episode(env)
+            obs = _reset_episode(env, None)
         ep_return, ep_len, success = 0.0, 0, False
         for t in range(env.cfg.max_traj_length + 1):   # env truncates by max_traj_length itself
             key, sk = jax.random.split(key)

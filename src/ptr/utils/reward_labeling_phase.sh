@@ -19,7 +19,7 @@ set -euo pipefail
 #      src/ptr/utils/assembly_reward_demo_preprocessing.sh, retrain the classifier with
 #      src/ptr/utils/assembly_reward_train_eval.sh ([2] train-final), point
 #      config/place_<size>_config.py at the new checkpoint, evaluate it on the robot
-#      (reward viewer / 1test_success_reward.py), and repeat this phase if the
+#      (reward viewer), and repeat this phase if the
 #      classifier is still not stable. THEN start the real run from an empty buffer.
 #   The buffers saved here hold the OLD classifier's rewards: do not train a policy on them.
 #

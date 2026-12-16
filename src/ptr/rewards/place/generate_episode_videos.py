@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """
 Generate MP4 videos from episode RGB data with a success-label border + info panel
-(ported from libs/insertion_detection/scripts/generate_episode_videos.py, verbatim
--- this file has no dependency on that submodule to begin with).
+(ported verbatim from an earlier standalone script).
 
 Combines two overlays:
   * a thick coloured BORDER (outline) around the whole frame, whose colour

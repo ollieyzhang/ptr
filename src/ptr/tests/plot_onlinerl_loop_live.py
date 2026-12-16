@@ -108,7 +108,15 @@ def _compose(actor_png, learner_png, run_name, updated_at):
     if learner_img is None:
         learner_img = _placeholder(ref_shape, "learner")
 
-    frame = np.hstack([actor_img, learner_img])
+    # The two figures may have different heights (plot_onlinerl_loop.py restyle):
+    # scale both to the smaller height so hstack works.
+    h_common = min(actor_img.shape[0], learner_img.shape[0])
+    def _fit(img):
+        if img.shape[0] == h_common:
+            return img
+        w_new = int(round(img.shape[1] * h_common / img.shape[0]))
+        return cv2.resize(img, (w_new, h_common), interpolation=cv2.INTER_AREA)
+    frame = np.hstack([_fit(actor_img), _fit(learner_img)])
     banner = np.full((36, frame.shape[1], 3), BG_BGR, dtype=np.uint8)
     _draw_text(banner, f"{run_name}  --  updated {updated_at}", (10, 25), 0.6, WHITE_BGR)
     return np.vstack([banner, frame])
@@ -133,9 +141,12 @@ def main():
         while True:
             now = time.time()
             if now - last_refresh >= args.interval:
-                _refresh_plots(run_dir)
-                frame = _compose(actor_png, learner_png, run_dir.name, time.strftime("%H:%M:%S"))
                 last_refresh = now
+                try:
+                    _refresh_plots(run_dir)
+                    frame = _compose(actor_png, learner_png, run_dir.name, time.strftime("%H:%M:%S"))
+                except Exception as e:   # never let one bad cycle (half-written PNG, ...) kill the viewer
+                    print(f"[live] refresh failed this cycle, keeping last frame: {e!r}")
 
             if frame is not None:
                 cv2.imshow(window, frame)

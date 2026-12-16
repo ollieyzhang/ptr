@@ -430,18 +430,38 @@ if gate; then
     echo "  No *.logset found in $RAW_DIR — did stage 2 run?"
   else
     echo "  Ripping ${#logsets[@]} logset(s) from inside $ZEBASE_ROOT ..."
+    bad_logsets=()
     for logset in "${logsets[@]}"; do
       data_log="${logset%.logset}"   # strip .logset -> log_*.mmt base
       ep=$(next_episode_num "$RIP_DIR")
       echo "  -> $(basename "$data_log")  (starting_episode=$ep)"
-      ( cd "$ZEBASE_ROOT" && \
+      # Rip into a scratch dir and keep the result only if the ripper succeeds: a bad log (truncated .data, incomplete
+      # auxiliary_data) makes the ripper abort after writing a few steps, and those would become a bogus short episode.
+      # RIP_SKIP_BAD=0 stops at the first failure instead of skipping the logset.
+      tmp_rip="$RIP_DIR/.rip_tmp"; rm -rf -- "$tmp_rip"; mkdir -p -- "$tmp_rip"
+      if ( cd "$ZEBASE_ROOT" && \
         "$BAZEL" run "$RIPPER_LABEL" -- \
-          --output_dir "$RIP_DIR" \
+          --output_dir "$tmp_rip" \
           --arm_side "$ARM_SIDE" \
           --starting_episode "$ep" \
           ${RIPPER_EXTRA_ARGS[@]+"${RIPPER_EXTRA_ARGS[@]}"} \
-          "$data_log" )
+          "$data_log" ); then
+        mv -- "$tmp_rip"/ep*_t*.npz "$RIP_DIR"/ 2>/dev/null || true
+      else
+        rm -rf -- "$tmp_rip"
+        if [[ "${RIP_SKIP_BAD:-1}" == "1" ]]; then
+          echo "  !! SKIPPED $(basename "$data_log"): the ripper failed on it (bad or incomplete log); nothing from it was kept." >&2
+          bad_logsets+=( "$(basename "$data_log")" )
+          continue
+        fi
+        exit 1
+      fi
+      rm -rf -- "$tmp_rip"
     done
+    if (( ${#bad_logsets[@]} > 0 )); then
+      echo "  ${#bad_logsets[@]} logset(s) skipped (ripper failed):" >&2
+      printf '    %s\n' "${bad_logsets[@]}" >&2
+    fi
     if ! compgen -G "$RIP_DIR/ep*_t*.npz" >/dev/null; then
       echo "  ERROR: the ripper produced no timestep NPZ files." >&2
       echo "  Check the selected ARM_SIDE and confirm the gripper closes below" >&2

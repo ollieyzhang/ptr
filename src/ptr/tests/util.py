@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Plotting/reporting utilities for src/ptr/tests/ diagnostic scripts.
 
-Currently just the episode-reset "initial configuration" spread plot (see
-reset_robot.py's --iterations, backed by _common.py::collect_reset_poses) --
-kept in its own module (not inline in reset_robot.py, not merged into
+Currently just the episode-reset "initial configuration" spread plot (a
+reset-pose sanity check, backed by _common.py::collect_reset_poses) --
+kept in its own module (not merged into
 _common.py) so it can be reused by any other script/notebook that wants to
 visualize a set of already-collected gripper-tip poses -- e.g. re-plotting a
 CSV this module already wrote, without re-running anything on the robot.
@@ -26,7 +26,7 @@ def save_pose_csv(poses, out_path, *, jig_poses=None):
 
     ``jig_poses`` (optional, same shape/units): the SAME poses expressed in
     the demonstrated/"jig" (EEF-TARGET) frame instead -- see
-    ``PlaceEnv.current_ee_pose_eef_target_frame()`` -- adds
+    ``PlaceSmallEnv.current_ee_pose_eef_target_frame()`` -- adds
     ``jig_x_mm``/``jig_y_mm``/``jig_yaw_deg`` columns alongside the chassis-
     frame ones, row-aligned by iteration."""
     poses = np.asarray(poses, np.float64)
@@ -167,14 +167,14 @@ def plot_initial_configuration_spread(poses, out_path, *, jig_poses=None, title=
 
     ``jig_poses`` (optional, same shape/units): the SAME poses expressed in
     the demonstrated/"jig" (EEF-TARGET) frame instead (see
-    ``PlaceEnv.current_ee_pose_eef_target_frame()``) -- adds a SECOND row of
+    ``PlaceSmallEnv.current_ee_pose_eef_target_frame()``) -- adds a SECOND row of
     panels below the chassis-frame one, following
     ``pose_action_viewer_while_learning.py::XyYawPanel``'s convention for that
     SAME frame: centered on the frame's own FIXED origin/0-yaw (NOT this run's
     mean -- an off-center cluster is a real signal worth seeing, not
     something to hide by re-centering), with ``jig_reference_xy_mm``/
     ``jig_reference_yaw_deg`` (that viewer's own ``--state_range``/
-    ``--orientation_range``, i.e. ``PlaceEnv.STATE_RANGE``/``ORIENTATION_
+    ``--orientation_range``, i.e. ``PlaceSmallEnv.STATE_RANGE``/``ORIENTATION_
     RANGE`` converted by the caller) drawn as the reference box/band around
     that fixed origin.
 

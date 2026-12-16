@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """
 Plot an online-RL actor CSV: autonomous success rate and intervention ratio over
-training. Works on either 4test_onlinerl_loop.py's ``onlinerl_loop_*.csv`` or
-mmt_online_rl.py's ``onlinerl_actor_*.csv`` -- both share the columns this reads:
+training. Works on mmt_online_rl.py's ``onlinerl_actor_*.csv`` (and any CSV with the columns this reads):
 ``step, wall_time, reward, r_step, n_ep, intvn_per_100, route, terminated,
 truncated``.
 
@@ -65,7 +64,6 @@ error (older/other CSV formats without ``update_metrics_json`` won't have one).
 
 Saved as PNGs next to their source CSVs, not shown interactively -- must work
 headless on a robot PC with no display (see ``matplotlib.use("Agg")`` below).
-Mirrors ``plot_success_reward.py``'s structure.
 
 Usage:
     uv run python src/ptr/tests/plot_onlinerl_loop.py                       # latest CSV
@@ -86,6 +84,8 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+import textwrap
+
 import matplotlib
 matplotlib.use("Agg")   # headless-safe -- no display required on a robot PC
 import matplotlib.pyplot as plt
@@ -96,8 +96,8 @@ import numpy as np
 STYLE = {
     "font.family": "serif", "font.serif": ["STIXGeneral", "DejaVu Serif"], "mathtext.fontset": "cm",
     "axes.formatter.use_mathtext": True, "text.usetex": False,
-    "font.size": 8, "axes.labelsize": 8, "axes.titlesize": 8, "legend.fontsize": 7,
-    "xtick.labelsize": 7, "ytick.labelsize": 7,
+    "font.size": 16, "axes.labelsize": 16, "axes.titlesize": 16, "legend.fontsize": 14,   # doubled (was 8/8/8/7) for slides
+    "xtick.labelsize": 14, "ytick.labelsize": 14,
     "axes.linewidth": 0.5, "grid.linewidth": 0.4, "lines.linewidth": 1.0,
     "xtick.direction": "in", "ytick.direction": "in", "xtick.top": True, "ytick.right": True,
     "xtick.major.width": 0.5, "ytick.major.width": 0.5, "xtick.minor.visible": True, "ytick.minor.visible": True,
@@ -109,6 +109,12 @@ C_BLUE, C_RED, C_GREEN, C_PURPLE, C_GRAY = "#4477AA", "#EE6677", "#228833", "#AA
 FIG_W = 7.2   # inches, about two journal columns
 
 _OUTPUTS_DIR = Path(__file__).resolve().parent / "outputs"
+
+
+def _task_name(run_dir_name):
+    """Figure titles show the task only (e.g. place_middle_cam), not the whole run-folder name."""
+    m = re.match(r"place_(?:small|middle|large)(?:_cam)?", run_dir_name)
+    return m.group(0) if m else run_dir_name
 
 
 def _to_bool(s):
@@ -466,7 +472,7 @@ def plot(data, title, out_path, success_window=30, length_smooth=25,
     """Three panels: (a) success rate vs. step, (b) per-episode intervention ratio with the same two success
     curves vs. episode (one shared 0-1 axis, no twin axis), (c) episode length vs. episode.
     (b) and (c) are indexed by EPISODE, so they share x with each other but not with (a)."""
-    fig = plt.figure(figsize=(FIG_W, 9.2))
+    fig = plt.figure(figsize=(FIG_W, 11.0))
     axes = [fig.add_subplot(3, 1, 1), fig.add_subplot(3, 1, 2), None]
     axes[2] = fig.add_subplot(3, 1, 3, sharex=axes[1])
     labeled = False
@@ -476,10 +482,10 @@ def plot(data, title, out_path, success_window=30, length_smooth=25,
     ep_steps_raw, rate_raw = _success_rate(data, success_window)
     ep_steps_auto, rate_auto = _autonomous_success_rate(data, success_window)
     if ep_steps_raw.size:
-        ax.plot(ep_steps_raw, rate_raw, color=C_GRAY, linestyle="--", label=f"Success rate, all episodes ({win})")
+        ax.plot(ep_steps_raw, rate_raw, color=C_GRAY, linestyle="--", label="Success rate (all)")
     if ep_steps_auto.size:
         ax.plot(ep_steps_auto, rate_auto, color=C_GREEN, linewidth=1.3,
-                label=f"Autonomous success rate, no intervention ({win})")
+                label="Autonomous success rate")
     ax.set_ylim(-0.05, 1.15)
     ax.set_yticks([0, 0.25, 0.5, 0.75, 1.0])
     _mark_interventions(ax, _intervened_steps(data))
@@ -487,7 +493,7 @@ def plot(data, title, out_path, success_window=30, length_smooth=25,
     ax.set_ylabel("Success rate")
     ax.set_xlabel("Training step")
     ax.grid(True, alpha=0.3)
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.30), ncol=2)
+    ax.legend(loc="lower right", frameon=True, facecolor="white", edgecolor="none", framealpha=0.85)
     ax.set_title("(a) Success rate versus training step", loc="left")
 
     ax = axes[1]
@@ -495,37 +501,38 @@ def plot(data, title, out_path, success_window=30, length_smooth=25,
     if ep_ids.size:
         # per-episode intervention ratio: raw points, deliberately not smoothed
         ax.scatter(ep_ids, ep_intvn_ratio, color=C_RED, s=5, alpha=0.7, linewidths=0,
-                   label="Intervention ratio (per episode)")
+                   label="Intervention ratio")
         ax.plot(ep_ids, _rolling_mean(success, success_window), color=C_GRAY, linestyle="--",
-                label=f"Success rate, all episodes ({win})")
+                label="Success rate (all)")
         ax.plot(ep_ids, _rolling_mean(success & ~intervened, success_window), color=C_GREEN, linewidth=1.3,
-                label=f"Autonomous success rate ({win})")
+                label="Autonomous success rate")
     labeled = _mark_resumes(ax, resume_episodes, labeled)
     ax.set_ylim(-0.05, 1.15)
     ax.set_yticks([0, 0.25, 0.5, 0.75, 1.0])
     ax.set_ylabel("Fraction")
     ax.set_xlabel("Episode")
     ax.grid(True, alpha=0.3)
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.30), ncol=2)
+    ax.legend(loc="center right", bbox_to_anchor=(1.0, 0.42), frameon=True, facecolor="white", edgecolor="none", framealpha=0.85)
     ax.set_title("(b) Intervention ratio and success rate versus episode", loc="left")
 
     ax = axes[2]
     if ep_ids.size:
         ax.plot(ep_ids, ep_lengths, color=C_BLUE, alpha=0.3, linewidth=0.6, label="Episode length")
         ax.plot(ep_ids, _smooth(ep_lengths.astype(np.float64), length_smooth), color=C_BLUE, linewidth=1.3,
-                label=f"Moving average ({length_smooth} episodes)")
+                label="Moving average")
     _mark_resumes(ax, resume_episodes, labeled)
     ax.set_ylabel("Episode length (steps)")
     ax.set_xlabel("Episode")
     ax.grid(True, alpha=0.3)
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.30), ncol=2)
+    ax.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="none", framealpha=0.85)
     ax.set_title("(c) Episode length versus episode", loc="left")
 
-    fig.suptitle(title, fontsize=9)
-    fig.text(0.5, 0.005, f"Total episodes: {ep_lengths.size}; mean episode length: {ep_lengths.mean():.1f} steps. "
-             "Success = episode ended by the learned success classifier; autonomous = no intervention step in the episode.",
-             ha="center", fontsize=6.5, color=C_GRAY)
-    fig.tight_layout(rect=(0, 0.015, 1, 0.98), h_pad=2.2)
+    fig.suptitle(title, fontsize=18)
+    note = (f"Total episodes: {ep_lengths.size}; mean episode length: {ep_lengths.mean():.1f} steps. Rolling windows: {win} for success rates, "
+            f"{length_smooth} episodes for the moving average. Success = episode ended by the learned success classifier; "
+            "autonomous = no intervention step in the episode.")
+    fig.text(0.5, 0.004, textwrap.fill(note, 72), ha="center", va="bottom", fontsize=13, color=C_GRAY)
+    fig.subplots_adjust(left=0.17, right=0.97, top=0.93, bottom=0.12, hspace=0.62)
     fig.savefig(out_path, dpi=300)
     plt.close(fig)
 
@@ -567,8 +574,8 @@ def plot_learner(data, title, out_path, target_entropy=-3.0, discount=0.97,
     ax.legend(loc="best")
     ax.set_title("(c) Predicted and target Q-values", loc="left")
 
-    fig.suptitle(title, fontsize=9)
-    fig.tight_layout()
+    fig.suptitle(title, fontsize=18)
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
     fig.savefig(out_path, dpi=300)
     plt.close(fig)
 
@@ -577,7 +584,7 @@ def find_latest_csv():
     matches = sorted(_OUTPUTS_DIR.glob("onlinerl_loop_*.csv"), key=lambda p: p.stat().st_mtime)
     if not matches:
         raise SystemExit(f"No onlinerl_loop_*.csv found in {_OUTPUTS_DIR}. "
-                         f"Run 4test_onlinerl_loop.py first.")
+                         f"Run training/mmt_online_rl.py first.")
     return matches[-1]
 
 
@@ -638,7 +645,7 @@ def main():
             raise SystemExit(f"No onlinerl_actor_*.csv found in {run_dir}.")
         data, resume_steps, resume_episodes = load_csv_sequence(actor_paths)
         n = len(actor_paths)
-        title = f"{run_dir.name} (actor, {n} phase{'s' if n != 1 else ''})"
+        title = f"{_task_name(run_dir.name)} (actor, {n} phase{'s' if n != 1 else ''})"
         out_path = run_dir / f"{run_dir.name}_actor_combined.png"
         plot(data, title, out_path, success_window=args.success_window,
              length_smooth=args.length_smooth, resume_steps=resume_steps,
@@ -660,7 +667,7 @@ def main():
             ldata, lresume = load_learner_csv_sequence(learner_paths)
             m = len(learner_paths)
             lout_path = run_dir / f"{run_dir.name}_learner_combined.png"
-            plot_learner(ldata, f"{run_dir.name} (learner, {m} phase{'s' if m != 1 else ''})",
+            plot_learner(ldata, f"{_task_name(run_dir.name)} (learner, {m} phase{'s' if m != 1 else ''})",
                         lout_path, target_entropy=args.target_entropy,
                         discount=args.discount, resume_steps=lresume)
             print(f"[plot] {m} learner CSV(s) in {run_dir} -> {lout_path}")

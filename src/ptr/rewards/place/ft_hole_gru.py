@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Live predictor of the F/T-only PER-HOLE StatefulGRU (twist + wrench, no pose, no camera): the model trained by ``insertion_gru.py --train-final --per-hole-labels`` (config.json has data.per_hole_labels, two
-outputs A, B). Has the interface of ``AttnFtResnetPredictor`` that ``PlaceFusionSuccessClassifier`` drives, so the same live reward (min over holes held 5 steps, mean as reward) and the fusion dashboard of
-tests/1test_success_reward.py work with it. The cameras are only DISPLAYED (full frames); the model never reads them, so lighting and camera position cannot change its output.
+outputs A, B). Has the interface of ``AttnFtResnetPredictor`` that ``PlaceFusionSuccessClassifier`` drives, so the same live reward (min over holes held 5 steps, mean as reward) and the fusion dashboard work with it. The cameras are only DISPLAYED (full frames); the model never reads them, so lighting and camera position cannot change its output.
 
 Per step: wrench high-pass (causal EMA, alpha from the run's config), z-scored [twist(6), wrench(40 x 6)] with the run's scaler, one GRU step, sigmoid of the two logits (no smoothing, like the offline scoring).
 """

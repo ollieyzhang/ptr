@@ -2,20 +2,19 @@
 """PlaceMiddleCamEnv — MmtOnlineRlEnv for the placing task of the MIDDLE object on tzkmc0003.
 
 Sed copy of mmt_online_rl_place_large_cam_env.py (2026-11-16) reading config/place_middle_cam_config.py instead, made so
-tests/task_gain_eval.py can drive step() on the middle object. Reset values (posture, demonstration, state range) are the
-middle config's existing ones and have NOT been re-captured on tzkmc0003, so reset() is untested here; the gain test never calls it.
+step() can be driven on the middle object. Reset values (posture, demonstration, state range) are the
+middle config's existing ones and have NOT been re-captured on tzkmc0003, so reset() is untested here.
 Original header follows (it describes the large object).
 
 
-Copy of mmt_online_rl_place_large_env.py (tzkm0004) reading config/place_middle_cam_config.py, with a
+Variant of the tzkm0004 place_large env reading config/place_middle_cam_config.py, with a
 different per-episode ARM-ONLY reset: a 4-stage sequence (see RESET_ARM_MOVE_PHASES) that assumes
 the mobile-base calibration is ALREADY valid (done once, from the visualizer UI or after
 reset_base_to_start()) and never recalibrates -- _reset_robot() refuses to run otherwise.
 
-Mirrors PickEnv's structure (envs/mmt_online_rl_pick_env.py) 1:1 -- self-contained
+Self-contained
 env config + reward + state/action assembly, safety checks (state-range zero-out,
-force/torque latch), and an F/T tare gate at construction -- so the two tasks stay
-structurally consistent. The reward
+force/torque latch), and an F/T tare gate at construction. The reward
 (rewards/place/place_success_classifier_state.py::PlaceSuccessClassifier) forwards
 gripper-tip-frame twist + wrench through a pretrained StatefulGRU (see
 rewards/place/insertion_gru.py, self-contained -- no libs/insertion_detection
@@ -120,7 +119,7 @@ STATE_RANGE_HI = np.array(place_config.STATE_RANGE_DEFAULT.position_hi, np.float
 
 # Max allowed rotation (radians, per axis of the relative rotation vector) away
 # from the construction-time EE orientation -- see _within_state_range(). Unlike
-# STATE_RANGE, this has no PickEnv equivalent (pick doesn't bound orientation);
+# STATE_RANGE, this is specific to place (the pick task doesn't bound orientation);
 # place needs it because insertion motion can meaningfully reorient the tool.
 # 0.15*pi (~30deg) is a orientation margin, comfortably short of a half turn.
 ORIENTATION_RANGE = place_config.STATE_RANGE_DEFAULT.orientation_range
@@ -290,10 +289,9 @@ _INTERVENTION_COMPONENTS = {
 
 # --- Reset frames/object/demonstration -- see PlaceMiddleCamEnv.reset_base_to_start()
 #     (ONE-TIME base positioning) and _reset_robot() (per-episode, arm-only). ---
-# Two-stage one-time base positioning, identical to ReachPoseEnv's per-episode
-# version (see mmt_online_rl_reach_pose_env.py::ReachPoseEnv._reset_robot(),
-# this task's curriculum predecessor) -- duplicated here rather than shared
-# (see that module's docstring on being copied rather than sharing code).
+# Two-stage one-time base positioning, identical to the per-episode
+# version of this task's curriculum predecessor -- duplicated here
+# rather than shared.
 # Values are place_small_config.py::PlaceResetConfig's source of truth.
 RESET_APPROACH_BASE_FRAME = place_config.RESET_DEFAULT.reset_approach_base_frame
 RESET_FINAL_BASE_FRAME = place_config.RESET_DEFAULT.reset_final_base_frame
@@ -493,7 +491,7 @@ def state_layout(mode: str) -> dict[str, tuple[int, int]]:
     return layout
 
 # Per-axis contact force/torque safety limit (N / N*m) -- PLACEHOLDER values, copied
-# from PickEnv, not yet derived from the ATI transducer's actual rated range or
+# from the pick task, not yet derived from the ATI transducer's actual rated range or
 # retuned for place's contact profile. Componentwise (|Fx|,|Fy|,|Fz| and
 # |Tx|,|Ty|,|Tz| each independently), NOT a combined norm: trips on a large reading
 # on a single axis even if the others are small. See
@@ -1586,7 +1584,7 @@ class PlaceMiddleCamEnv(MmtOnlineRlEnv):
 
     # RL hyperparameters — override the training script's built-in flag defaults;
     # explicit CLI flags still win. (hil-serl DefaultTrainingConfig values, except
-    # training_starts -- raised from PickEnv's copied 100 since place's contact-rich
+    # training_starts -- raised from the copied pick-task value of 100 since place's contact-rich
     # state needs more warmup transitions before the critic has anything meaningful
     # to learn from; critic_ensemble_size=10 with REDQ-style subsampling
     # (critic_subsample_size=2) -- the OPPOSITE choice from reach_pose, which found
@@ -1807,8 +1805,7 @@ class PlaceMiddleCamEnv(MmtOnlineRlEnv):
         )
         # Pretrained StatefulGRU insertion-detection classifier -- see
         # rewards/place/place_success_classifier_state.py. All tuning lives in
-        # src/ptr/config/place_config.py -- the SAME dataclass
-        # tests/1test_success_reward.py builds its reward from. Optionally
+        # src/ptr/config/place_config.py. Optionally
         # wrapped in PlaceDistanceShapedReward (see that class's own
         # docstring) -- opt-in per place_config.DEFAULT.use_distance_shaping,
         # off by default (reward_fn is then just the classifier, unchanged).
@@ -1973,7 +1970,7 @@ class PlaceMiddleCamEnv(MmtOnlineRlEnv):
         The object is assumed already grasped (magnet ON) BEFORE the run starts
         (the operator engages it once, manually) and stays engaged/untouched
         across every episode, so there is nothing for reset() to do to the
-        gripper under either mode -- unlike PickEnv._reset_robot(), which
+        gripper under either mode -- unlike the pick task's reset, which
         releases/re-engages every episode because pick drops and re-grasps a
         fresh object each time.
 
@@ -1986,7 +1983,7 @@ class PlaceMiddleCamEnv(MmtOnlineRlEnv):
         own ``options={"target_bias": ...}``, see that method) replay the
         EXACT same randomized initial configuration on a later reset, e.g. to
         run two different policies from the same start for a paired A/B
-        comparison (see ``mmt_online_rl_residual_compare_eval.py``). Returns the
+        comparison Returns the
         target_bias actually used (``None`` under ``reset_mode == "manual"``,
         which has no bias concept at all) so a caller can capture ONE
         randomly-sampled reset's bias and feed it back in as the override on
@@ -2363,7 +2360,7 @@ class PlaceMiddleCamEnv(MmtOnlineRlEnv):
         used this reset is returned in ``info["target_bias"]`` (``None`` in
         fake_env mode, or under ``reset_mode == "manual"``), so a caller can
         capture one reset's randomly-sampled bias and pass it back in as the
-        override on a later reset -- see ``mmt_online_rl_residual_compare_eval.py``."""
+        override on a later reset"""
         self._gym_reset_seed(seed)
         self._t = 0
         if self._first_hole_bonus is not None:
@@ -2596,7 +2593,7 @@ class PlaceMiddleCamEnv(MmtOnlineRlEnv):
         :meth:`_maybe_publish_pose_action_frame`'s own diagnostics-only
         fallback to the raw chassis-frame pose, callers here get an explicit
         ``None`` rather than a silently-wrong pose, since this is meant for
-        offline analysis (e.g. ``tests/reset_robot.py``'s ``--iterations``),
+        offline analysis (e.g. iterated resets),
         not a live viewer that would rather show something than nothing."""
         if self._status is None:
             return None
@@ -2709,8 +2706,7 @@ class PlaceMiddleCamEnv(MmtOnlineRlEnv):
                 info["safety_reason"] = self._safety_reason
         # Soft, non-latching trip (see _within_state_range) -- this step's twist was
         # zeroed but the policy resumes next step, unlike expert_control above. Surfaced
-        # separately since it's a different (and today easy-to-miss -- see
-        # tests/4test_onlinerl_loop.py's loud-print handling) condition from the hard latch.
+        # separately since it's a different (and today easy-to-miss) condition from the hard latch.
         if not state_in_range:
             info["state_range_triggered"] = True
         # Server-side intervention: teleop is arbitrated by the ZZK server. When the

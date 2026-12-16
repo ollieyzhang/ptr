@@ -2,9 +2,7 @@
 """
 Live reward viewer for ONLINE RL TRAINING, running in its OWN process.
 
-Companion to ``1test_success_reward.py`` (manual-teleop reward debugging --
-still the right tool for that, see its own docstring): THIS script instead
-watches the reward tests/4test_onlinerl_loop.py or training/mmt_online_rl.py's
+THIS script watches the reward training/mmt_online_rl.py's
 actor is ACTUALLY stepping and receiving, live, while training runs. It has
 NO robot/ZZK connection of its own and NEVER recomputes the reward -- it only
 draws whatever ``MmtOnlineRlEnv`` already computed and published this tick
@@ -20,36 +18,32 @@ debugging). This viewer can be started before, during, or after the training
 process -- it blocks/retries the connection either way (see
 RewardVizSubscriber.recv()).
 
-For pick, and for place in "dense" reward_mode (see
-config/place_<size>_config.py::PlaceRewardConfig.reward_mode), the published
+For place in "dense" reward_mode (see
+config/place_small_config.py::PlaceRewardConfig.reward_mode), the published
 "reward" IS the success probability (SuccessReward's default
 reward()==success_probability -- see rewards/base.py) -- the "P=" text/bar
 reads exactly as a probability. Place's "sparse" reward_mode instead
 publishes 1.0/0.0 (see PlaceSuccessClassifier.reward()), so the same field
 there is a sparse indicator, not a probability -- the bar/tick still render
-(clipped to [0,1] either way), just with a degenerate 0-or-1 fill. For reach
-(GoalRegionReward overrides reward() with a distance-shaped value not
-necessarily in [0,1]), the same display is only a rough visual, not a literal
-probability.
+(clipped to [0,1] either way), just with a degenerate 0-or-1 fill.
 
 The probability BAR's own green/red split and tick mark come from
-``--task``'s own success_prob_threshold (src/ptr/config/{pick,place_<size>}_config.py),
+``--task``'s own success_prob_threshold (src/ptr/config/place_{small,middle_cam,large_cam}_config.py),
 NOT a fixed 0.5, and the force/torque BARS' full-scale values come from the same
-config's force_max/torque_max -- matching 1test_success_reward.py's own --task
-convention. These are the pieces of task config this otherwise task-agnostic
+config's force_max/torque_max. These are the pieces of task config this otherwise task-agnostic
 viewer reads directly rather than publishing them over the wire, since they are
 fixed tuning constants of the task, not values that change tick to tick.
 --force_max/--torque_max remain as optional overrides of the config values. Same
-edit-config-then-restart convention as the rest of place_<size>_config.py/
-pick_config.py applies here too: if you edit any of these AFTER training is
+edit-config-then-restart convention as the rest of place_<size>_config.py
+applies here too: if you edit any of these AFTER training is
 already running, restart this viewer (not just re-attach) so it re-imports the new
 values -- otherwise it'll show the OLD ones the already-running training process
 no longer actually uses.
 
 Usage:
-    uv run python src/ptr/tests/reward_viewer_while_learning.py --task place_large
+    uv run python src/ptr/tests/reward_viewer_while_learning.py --task place_large_cam
     uv run python src/ptr/tests/reward_viewer_while_learning.py --task place_middle_cam
-    uv run python src/ptr/tests/reward_viewer_while_learning.py --task place_large \
+    uv run python src/ptr/tests/reward_viewer_while_learning.py --task place_large_cam \
         --address /tmp/my_run.sock --record outputs/live_training.mp4
     # --force_max / --torque_max override the task config's bar scales, if ever needed.
 """
@@ -68,9 +62,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.ptr.config import (
-    pick_config, place_large_cam_config, place_large_config, place_middle_cam_config, place_middle_config,
-    place_small_config)
+from src.ptr.config import place_large_cam_config, place_middle_cam_config, place_small_config
 from src.ptr.rewards.reward_ipc import DEFAULT_ADDRESS, RewardVizSubscriber
 from src.ptr.rewards.reward_render import render_frame, render_fusion_dashboard
 from src.ptr.tests._common import info, ok
@@ -81,10 +73,7 @@ CAMERA_TITLES = {"rgb": "head", "rgb_left_wrist": "left wrist", "rgb_right_wrist
 
 # Reward-tuning config per task (success_prob_threshold is read from it).
 TASK_CONFIGS = {
-    "pick": pick_config,
     "place_small": place_small_config,
-    "place_middle": place_middle_config,
-    "place_large": place_large_config,
     # The live reward is the fusion model (threshold 0.85 on min over holes), not the F/T-only DEFAULT.
     "place_large_cam": types.SimpleNamespace(DEFAULT=place_large_cam_config.FUSION_REWARD_DEFAULT),
     # place_middle_cam: the same fusion rule (threshold 0.85 on min over holes) with whichever per-hole model
@@ -100,7 +89,7 @@ def parse_args():
                    help="Which task's config to read the success_prob_threshold (probability "
                         "bar's green/red split) and force_max/torque_max (force/torque bar "
                         "scales) from (see "
-                        "src/ptr/config/{pick,place_small,place_middle,place_large}_config.py) "
+                        "src/ptr/config/place_{small,middle_cam,large_cam}_config.py) "
                         "-- must match whichever task is actually training and publishing.")
     p.add_argument("--address", default=DEFAULT_ADDRESS,
                    help="Unix socket the training process's RewardVizPublisher is "
@@ -109,7 +98,7 @@ def parse_args():
                         "shared DEFAULT_ADDRESS both sides fall back to).")
     p.add_argument("--force_max", type=float, default=None,
                    help="|F| (N) that fills the force bar. Default: --task's config "
-                        "force_max (same value 1test_success_reward.py uses); pass a "
+                        "force_max; pass a "
                         "number only to override it.")
     p.add_argument("--torque_max", type=float, default=None,
                    help="|T| (N*m) that fills the torque bar. Default: --task's config "

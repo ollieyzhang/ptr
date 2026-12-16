@@ -10,7 +10,7 @@
 # you need to run, on the robot PC, to watch an eval rollout live.
 #
 # Pose/action publishing (visualize_pose_action) and reward publishing
-# (--visualize_reward) are BOTH ON by default in PlaceEnv/make_env -- the two
+# (--visualize_reward) are BOTH ON by default in PlaceSmallEnv/make_env -- the two
 # viewers just need to be running to show them; no extra flags required.
 #
 # On exit (Ctrl+C, or the eval process finishing on its own after
@@ -101,7 +101,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # 1. Pose/action viewer (background, own window) -- place-only today (see its
-#    own docstring: hardcoded default address matches PlaceEnv specifically).
+#    own docstring: hardcoded default address matches PlaceSmallEnv specifically).
 # 2. Reward viewer (background, own window) -- needs --task to pick the right
 #    success_prob_threshold for its probability bar's green/red split.
 if $DO_VIEWERS; then

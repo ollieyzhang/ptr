@@ -86,3 +86,9 @@ src/ptr/exps/robustness/**/.ripped_logsets
 
 # ---- imitation-learning training outputs (checkpoints, caches; large, regenerable) ----
 src/ptr/training/il_outputs/
+
+# ---- local-only folders under libs/ (not part of the release) ----
+/libs/insertion_detection/
+/libs/genesis_gs_sim/
+/libs/mmt_ansible/
+/libs/ptr_tools/

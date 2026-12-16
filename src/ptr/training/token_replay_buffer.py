@@ -15,7 +15,7 @@ Sampling reuses a few output buffers (see ``_gather_buffer``): the arrays of a b
 Memory: ``frame_capacity = capacity * frame_overhead + stack + 2`` ticks. With frame_overhead 1.15, a transition ring of 25k and ~229 kB per tick (fp16, 196 + 252 tokens x 256) that is about 6.6 GB.
 
 Interface: like ReplayBufferDataStore (insert / sample / get_iterator / len / _lock / _capacity / _size / _insert_index), plus ``snapshot()`` / ``load_snapshot()`` (used by mmt_online_rl.save_buffer / restore_buffer).
-Transition dict: observations / next_observations = {"state": ..., token_key: (stack, *frame_shape), ...}, actions, rewards, masks, dones. Tests: tests/test_token_replay_buffer.py.
+Transition dict: observations / next_observations = {"state": ..., token_key: (stack, *frame_shape), ...}, actions, rewards, masks, dones.
 """
 from __future__ import annotations
 

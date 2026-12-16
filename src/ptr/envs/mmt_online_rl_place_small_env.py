@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """PlaceSmallEnv — MmtOnlineRlEnv specialized for the placing task.
 
-Mirrors PickEnv's structure (envs/mmt_online_rl_pick_env.py) 1:1 -- self-contained
+Self-contained
 env config + reward + state/action assembly, safety checks (state-range zero-out,
-force/torque latch), and an F/T tare gate at construction -- so the two tasks stay
-structurally consistent. The reward
+force/torque latch), and an F/T tare gate at construction. The reward
 (rewards/place/place_success_classifier_state.py::PlaceSuccessClassifier) forwards
 gripper-tip-frame twist + wrench through a pretrained StatefulGRU (see
 rewards/place/insertion_gru.py, self-contained -- no libs/insertion_detection
@@ -49,8 +48,11 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
+import pickle
 import time
 from collections import deque
+from pathlib import Path
 from typing import ClassVar
 
 import flax.linen as nn
@@ -66,15 +68,19 @@ from src.ptr.envs.mmt_online_rl_env import (
     ArmMovePhase, MmtEnvConfig, MmtOnlineRlEnv, STATE_POSE_ROWS, ZZK_STATE_COLS,
     ZZK_STATE_ROWS, format_floats, _compose_rpy_poses, _invert_rpy_pose,
 )
+from src.ptr.envs.seat_pose_reset import SEAT_RESET_UP_METERS, reset_to_seat_pose, seat_pose_reset_enabled, seat_start_pose  # noqa: F401  (the last two names are used by the tests)
 from src.ptr.rewards.base import SuccessReward
 from src.ptr.rewards import reward_ipc as _reward_ipc
 from src.ptr.rewards.place.contact_state_tcn import (
     CONTACT_EMBED_DIM, N_WRENCH_AXES, TWIST_DIM, WRENCH_EMBED_DIM,
     WRENCH_HIDDEN_CHANNELS, WRENCH_KERNEL_SIZE, WRENCH_POOL,
-    WRENCH_SAMPLES_PER_STEP, OBS_WINDOW_LEN, _tcn_config_for_window,
+    WRENCH_SAMPLES_PER_STEP, _tcn_config_for_window,
 )
 from src.ptr.rewards.place.place_success_classifier_state import PlaceSuccessClassifier
 from src.ptr.rewards.utils import wrench_sensor_to_gripper_tip
+
+# Number of control ticks in the contact window (the TCN's horizon): set by place_small_config.ENCODER_DEFAULT.obs_window_len -- 20 since 2026-12-01 (the v9 setup used 5).
+OBS_WINDOW_LEN = place_config.ENCODER_DEFAULT.obs_window_len
 
 # active_command_source / executed_parts_reference_motions[i]["source"] enum, per
 # zzk_api_client.py::_extract_executed_parts_reference_motions (0=unknown, 1=policy).
@@ -90,17 +96,17 @@ TELEOP_SOURCE = 2
 # latch is disabled -- see workspace_lo/hi=None in PlaceSmallEnv.__init__'s
 # MmtEnvConfig).
 # From config/place_small_config.py::STATE_RANGE_DEFAULT (single source of truth, also read
-# by the live viewers). This env's _within_state_range() checks a symmetric, equal-per-axis
-# cube (|p| <= STATE_RANGE), so fail fast if the config ever asks for anything else.
+# by the live viewers). _within_state_range() checks the per-axis box lo <= p <= hi (since 2026-12-01
+# not necessarily a symmetric cube: z reaches 8 cm above the seat and 2 cm below it).
 _STATE_RANGE_CFG = place_config.STATE_RANGE_DEFAULT
-assert (len(set(_STATE_RANGE_CFG.position_hi)) == 1
-        and np.allclose(_STATE_RANGE_CFG.position_lo, -np.asarray(_STATE_RANGE_CFG.position_hi))), (
-    "place_small's env only supports a symmetric, equal-per-axis STATE_RANGE_DEFAULT")
+STATE_RANGE_LO = np.asarray(_STATE_RANGE_CFG.position_lo, np.float32)
+STATE_RANGE_HI = np.asarray(_STATE_RANGE_CFG.position_hi, np.float32)
+# One scalar scale for the optional distance-shaped reward (PlaceDistanceShapedReward, off by default): the x half-width, as before.
 STATE_RANGE = float(_STATE_RANGE_CFG.position_hi[0])
 
 # Max allowed rotation (radians, per axis of the relative rotation vector) away
 # from the construction-time EE orientation -- see _within_state_range(). Unlike
-# STATE_RANGE, this has no PickEnv equivalent (pick doesn't bound orientation);
+# STATE_RANGE, this is specific to place (the pick task doesn't bound orientation);
 # place needs it because insertion motion can meaningfully reorient the tool.
 # 0.15*pi (~30deg) is a orientation margin, comfortably short of a half turn.
 ORIENTATION_RANGE = _STATE_RANGE_CFG.orientation_range
@@ -199,16 +205,15 @@ _INTERVENTION_COMPONENTS = {
 # module's own value exactly (this env's assemble_state and PlaceStateEncoder
 # below implement the same fixed-horizon [twist, wrench] windowing that
 # module's offline pretraining used, and PlaceStateEncoder warm-starts from
-# its checkpoint). Fixed at 5 via a grouped-LOEO + train_final sweep over
-# 5/10/15/20: no real accuracy gain from a longer window (differences were
-# within fold-to-fold noise), so kept at the simplest option.
+# its checkpoint). The window length is place_config.ENCODER_DEFAULT.obs_window_len (the v9 setup
+# used 5, fixed via a grouped-LOEO + train_final sweep over 5/10/15/20 with no clear accuracy gain
+# from a longer window; 20 since 2026-12-01 with a larger, online-trained encoder).
 
 # --- Reset frames/object/demonstration -- see PlaceSmallEnv.reset_base_to_start()
 #     (ONE-TIME base positioning) and _reset_robot() (per-episode, arm-only). ---
-# Two-stage one-time base positioning, identical to ReachPoseEnv's per-episode
-# version (see mmt_online_rl_reach_pose_env.py::ReachPoseEnv._reset_robot(),
-# this task's curriculum predecessor) -- duplicated here rather than shared
-# (see that module's docstring on being copied rather than sharing code).
+# Two-stage one-time base positioning, identical to the per-episode
+# version of this task's curriculum predecessor -- duplicated here
+# rather than shared.
 # Values are place_small_config.py::PlaceResetConfig's source of truth.
 RESET_APPROACH_BASE_FRAME = place_config.RESET_DEFAULT.reset_approach_base_frame
 RESET_FINAL_BASE_FRAME = place_config.RESET_DEFAULT.reset_final_base_frame
@@ -232,7 +237,8 @@ NUM_FINAL_APPROACH_ATTEMPTS = 3
 # (see module docstring: engaged manually once, before training starts).
 # Attached to the gripper tip for the duration of each episode's arm-move
 # reset (see MmtOnlineRlEnv.reset_base_arm()'s grasped_object_name mechanism),
-# so its own voxels aren't treated as an obstacle by the "planned" phase below.
+# so its own voxels aren't treated as an obstacle by the planner (reset_base_to_start()'s planned move; the per-episode
+# reset has no planned move any more).
 # Value is place_small_config.py::PlaceResetConfig's source of truth.
 GRASPED_OBJECT_NAME = place_config.RESET_DEFAULT.grasped_object_name
 
@@ -245,37 +251,32 @@ DEMONSTRATION_NAME = place_config.RESET_DEFAULT.demonstration_name
 # Per-episode arm-only reset sequence -- see MmtOnlineRlEnv.reset_base_arm()'s
 # arm_move_phases mechanism (mmt_zebase's PtrTaskOnlineRl task). Two variants,
 # selected by _arm_move_phases_for_reset() based on whether THIS reset
-# requests mobile-base calibration (see PlaceSmallEnv._base_calibration_pending /
-# PlaceResetConfig.calibrate_every_episode) -- calibration needs a known,
-# repeatable arm configuration for its fixture pose estimate; a regular reset
-# doesn't, so it skips straight to the demonstration re-approach.
+# requests mobile-base calibration (see PlaceResetConfig.calibrate_every_episode;
+# the reset never forces one, see PlaceSmallEnv._require_valid_calibration).
+# 2026-12-01: NEITHER variant has a "planned" return-to-posture move any more -- the arm goes from the back-off
+# straight to the demonstration re-approach; the calibrating variant only adds the calibration (head sweep, look at
+# the jig, pose estimate) in front of that move, with the arm where the back-off left it.
 #
-# CALIBRATING_ARM_MOVE_PHASES -- used for the first episode-style reset after
-# reset_base_to_start() (or every episode, if calibrate_every_episode):
+# CALIBRATING_ARM_MOVE_PHASES -- used only if calibrate_every_episode is True:
 #   1. "manual_relative" -- back off from contact along the insertion axis, a
 #      compliant +5cm lift (chassis Z), via mmt_zebase's own
 #      HybridCartesianController. Replaces the old client-side
 #      _reset_phase1() heuristic lift -- see that method's docstring.
-#   2. "planned" -- return to cfg.reset_posture_name via the collision-free
-#      PRM/RRT planner, now that the gripper is clear of contact -- gives the
-#      calibration a known, repeatable viewpoint for its fixture pose estimate.
-#   3. "demonstration" -- re-approach the jig along DEMONSTRATION_NAME's
+#   2. "demonstration" -- re-approach the jig along DEMONSTRATION_NAME's
 #      recorded place_target pose, with perform_mobile_base_calibration set --
 #      the only step that deliberately re-establishes contact, which a
 #      collision-free planner cannot be asked to do.
 CALIBRATING_ARM_MOVE_PHASES = (
     ArmMovePhase(type="manual_relative", axis="z", positive_direction=True,
                 distance_meters=0.05),
-    ArmMovePhase(type="planned"),
     ArmMovePhase(type="demonstration"),
 )
 
 # RESET_ARM_MOVE_PHASES -- the STEADY-STATE, non-calibrating per-episode
 # sequence (every reset once a calibration has already been confirmed this
 # run): back off, then re-approach directly via the demonstration -- no
-# "planned" return-to-posture phase, since that phase's only purpose above is
-# giving calibration a consistent viewpoint, and calibration isn't requested
-# here.
+# "planned" return-to-posture phase (it is not used in the calibrating variant
+# either since 2026-12-01), and calibration isn't requested here.
 RESET_ARM_MOVE_PHASES = (
     ArmMovePhase(type="manual_relative", axis="z", positive_direction=True,
                 distance_meters=0.05),
@@ -289,9 +290,9 @@ def _arm_move_phases_for_reset(
 ) -> tuple[ArmMovePhase, ...]:
     """CALIBRATING_ARM_MOVE_PHASES (with perform_mobile_base_calibration set
     on its "demonstration" phase) when THIS reset requests calibration, else
-    the reduced RESET_ARM_MOVE_PHASES (no "planned" phase, no calibration
-    flag) -- see PlaceResetConfig.calibrate_every_episode and
-    PlaceSmallEnv._base_calibration_pending for when each applies. target_bias
+    the same two phases without the calibration flag (RESET_ARM_MOVE_PHASES; neither has a
+    "planned" move) -- see PlaceResetConfig.calibrate_every_episode and
+    _reset_robot() for when each applies. target_bias
     (see PlaceSmallEnv._sample_target_bias()) is set on the "demonstration" phase
     of whichever sequence is selected -- the default, all zeros, leaves that
     phase at ArmMovePhase's own no-bias default. Returns a fresh tuple (via
@@ -352,7 +353,7 @@ WINDOWED_TICK_DIM = TWIST_FEAT_DIM + WRENCH_FEAT_DIM
 _POSE_FEAT_DIMS = {"3D": 4, "4D": 5, "6D": 7}
 
 # Per-axis contact force/torque safety limit (N / N*m) -- PLACEHOLDER values, copied
-# from PickEnv, not yet derived from the ATI transducer's actual rated range or
+# from the pick task, not yet derived from the ATI transducer's actual rated range or
 # retuned for place's contact profile. Componentwise (|Fx|,|Fy|,|Fz| and
 # |Tx|,|Ty|,|Tz| each independently), NOT a combined norm: trips on a large reading
 # on a single axis even if the others are small. See
@@ -535,7 +536,10 @@ def bang_bang_attractor_action(env) -> np.ndarray:
 
     Returns all-zero (no attraction) when no valid mobile-base calibration
     is available yet -- same "safe no-op fallback" convention as
-    current_ee_pose_eef_target_frame()'s own docstring."""
+    current_ee_pose_eef_target_frame()'s own docstring.
+
+    Sequential reach (PlaceResidualConfig.xy_first, on by default): reach x and y first, then z -- the z
+    command stays 0 until |x| and |y| (jig frame) are within xy_reach_tolerance."""
     if env.action_config.mode != "4D":
         raise ValueError(
             f"bang_bang_attractor_action only supports PlaceActionConfig.mode="
@@ -551,8 +555,12 @@ def bang_bang_attractor_action(env) -> np.ndarray:
     from scipy.spatial.transform import Rotation
 
     cfg = place_config.RESIDUAL_DEFAULT
+    # xy_first (PlaceResidualConfig, default True): hold z until x and y are within xy_reach_tolerance (jig frame), then descend.
+    z_speed = cfg.z_speed
+    if cfg.xy_first and (abs(x) > cfg.xy_reach_tolerance or abs(y) > cfg.xy_reach_tolerance):
+        z_speed = 0.0
     jig_linear = np.array([-np.sign(x) * cfg.xy_speed, -np.sign(y) * cfg.xy_speed,
-                           -np.sign(z) * cfg.z_speed])
+                           -np.sign(z) * z_speed])
     jig_angular = np.array([0.0, 0.0, -np.sign(yaw) * cfg.yaw_speed])
     chassis_T_eef_target = Rotation.from_euler("xyz", eef_target_T_chassis[3:6]).inv()
     chassis_linear = chassis_T_eef_target.apply(jig_linear)
@@ -774,6 +782,42 @@ def _windowed_tick_features(env, structured) -> np.ndarray:
     return np.concatenate([twist_feat, wrench_feat]).astype(np.float32)
 
 
+SEAT_CALIBRATION_MAX_OFFSET = 0.05   # m: a seated position farther than this from the configured target (the state box half-width) is refused as a mistake
+
+
+def seat_calibration(delta: np.ndarray, current_chassis_T_tip: np.ndarray, target_cfg: np.ndarray) -> dict:
+    """Seat calibration math (the same as place_middle_cam / place_large_cam; all full SE(3), see _compose_rpy_poses).
+
+        s_meas = inverse(Δ) * chassis_T_tip      the seated tip pose in the Δ-corrected demonstrated-chassis frame
+        e      = s_meas[:3] - target_cfg[:3]     error of the configured seat position (Δ error + grasp change)
+        bias   = R(Δ) e                          the same offset as a CHASSIS-frame vector
+
+    The reset hovers at Δ * (demonstrated pose) + bias_translation (the bias is pre-multiplied, chassis frame), so adding ``bias`` to the bias center moves the hover by exactly ``e`` in the demonstrated-chassis
+    frame. The EEF target position becomes s_meas[:3], so the pose the policy sees is relative to the physical seat. The orientation of the target is NOT changed (only reported).
+    Returns dict(seated=s_meas, offset=e, chassis_bias=bias, new_target=target with the seated xyz, rotation_diff_deg=roll, pitch, yaw of target_cfg^-1 * s_meas)."""
+    delta = np.asarray(delta, np.float64)
+    target_cfg = np.asarray(target_cfg, np.float64)
+    seated = _compose_rpy_poses(_invert_rpy_pose(delta), np.asarray(current_chassis_T_tip, np.float64)).astype(np.float64)
+    offset = seated[:3] - target_cfg[:3]
+    shifted = _compose_rpy_poses(delta, np.concatenate([offset, np.zeros(3)])).astype(np.float64)
+    chassis_bias = shifted[:3] - delta[:3]
+    new_target = target_cfg.copy()
+    new_target[:3] = seated[:3]
+    rot = _compose_rpy_poses(_invert_rpy_pose(target_cfg), seated)[3:6].astype(np.float64)
+    return dict(seated=seated, offset=offset, chassis_bias=chassis_bias, new_target=new_target, rotation_diff_deg=np.degrees(rot))
+
+
+def relative_to_start(env, pose) -> np.ndarray:
+    """``pose`` ([x, y, z, rx, ry, rz], target frame) minus the episode's start pose ``env._start_target_pose`` (set from the first pose after reset(), so the first tick is exactly zero); the angles
+    are wrapped to [-pi, pi]. A constant error of the target-frame estimate cancels. Returns a new 6-vector."""
+    pose = np.asarray(pose, np.float64)
+    if env._start_target_pose is None:
+        env._start_target_pose = pose.copy()
+    rel = pose - env._start_target_pose
+    rel[3:] = (rel[3:] + np.pi) % (2.0 * np.pi) - np.pi
+    return rel
+
+
 def assemble_state(env, structured) -> np.ndarray:
     """Placing state = a fixed OBS_WINDOW_LEN-tick window of [twist, wrench]
     features (see _windowed_tick_features), oldest-first, flattened, PLUS the
@@ -824,13 +868,20 @@ def assemble_state(env, structured) -> np.ndarray:
     pose = _compose_rpy_poses(eef_target_T_chassis, chassis_T_gripper_tip)
 
     mode = env.action_config.mode
+    if place_config.POSE_RELATIVE_TO_START:
+        pose = relative_to_start(env, pose)
     if mode == "6D":
         pose_feat = np.concatenate([pose[:3], _sign_continuous_quat(env, pose)])
     elif mode == "4D":
         pose_feat = np.concatenate([pose[:3], _yaw_sin_cos(pose)])
     else:  # "3D"
         pose_feat = np.concatenate([pose[:2], _yaw_sin_cos(pose)])
-    return np.concatenate([windowed, pose_feat]).astype(np.float32)
+    blocks = [windowed, pose_feat]
+    if place_config.VELOCITY_FEATURE:
+        # Measured tip velocity in the same (target) frame as the pose -- see target_frame_velocity. The previous pose is cleared each episode in PlaceSmallEnv.reset().
+        blocks.append(target_frame_velocity(pose, env._prev_target_pose, env.control_period, mode))
+        env._prev_target_pose = np.asarray(pose, np.float64).copy()
+    return np.concatenate(blocks).astype(np.float32)
 
 
 class WrenchEncoder(nn.Module):
@@ -913,7 +964,7 @@ class ContactStateEncoder(nn.Module):
     num_channels: tuple[int, ...]
     kernel_size: int
     dilation_base: int
-    contact_embed_dim: int = CONTACT_EMBED_DIM
+    contact_embed_dim: int = place_config.ENCODER_DEFAULT.embed_dim
     frozen: bool = False
 
     @nn.compact
@@ -954,6 +1005,124 @@ class ContactStateEncoder(nn.Module):
         return jax.lax.stop_gradient(out) if self.frozen else out
 
 
+def normalize_pose_block(pose, mode: str):
+    """The pose block of the state (last axis = _POSE_FEAT_DIMS[mode]) scaled so the state-range box wall is about +-1: x, y, z -> (v - centre) / half-width of place_config.STATE_RANGE_DEFAULT; the yaw
+    pair [sin, cos] -> [sin / sin(wall), (cos - 1) / (1 - cos(wall))] with wall = the box's orientation range (6D: only x, y, z are scaled, the quaternion is left alone). Same shape. Raw meters would be
+    +-0.05 at the wall, tiny next to the z-scored F/T and camera features (see PolicyInputConfig.pose_normalize)."""
+    box = place_config.STATE_RANGE_DEFAULT
+    lo, hi = np.asarray(box.position_lo, np.float32), np.asarray(box.position_hi, np.float32)
+    centre, half = (hi + lo) / 2.0, (hi - lo) / 2.0
+    if place_config.POSE_RELATIVE_TO_START:   # the pose is p_t - p_0: centre 0, fixed travel scale
+        centre, half = np.zeros(3, np.float32), np.asarray(place_config.RELATIVE_POSE_SCALE, np.float32)
+    wall = box.orientation_range
+    n_pos = {"3D": 2, "4D": 3, "6D": 3}[mode]
+    pos = (pose[..., :n_pos] - centre[:n_pos]) / half[:n_pos]
+    if mode == "6D":
+        return jnp.concatenate([pos, pose[..., n_pos:]], axis=-1)
+    sin, cos = pose[..., n_pos:n_pos + 1], pose[..., n_pos + 1:n_pos + 2]
+    return jnp.concatenate([pos, sin / np.sin(wall), (cos - 1.0) / (1.0 - np.cos(wall))], axis=-1)
+
+
+# Current (unwindowed) MEASURED tip velocity appended after the pose (2026-12-01, place_config.VELOCITY_FEATURE): the finite difference of the sensed tip pose in the EEF-TARGET frame between
+# two control ticks, the same frame and the same quantities as the pose block -- (vx, vy, vz, yaw rate) for 4D, (vx, vy, yaw rate) for 3D. It is the actual motion, not the commanded
+# twist. A constant error of the pose reading cancels in the difference, so the velocity does not carry the calibration error. Zero on the first tick of an episode (no previous pose).
+_VEL_FEAT_DIMS = {"3D": 3, "4D": 4}
+
+
+def velocity_feature_dim(mode: str) -> int:
+    """Width of the velocity block of the state for this action mode (0 when place_config.VELOCITY_FEATURE is off)."""
+    if not place_config.VELOCITY_FEATURE:
+        return 0
+    if mode not in _VEL_FEAT_DIMS:
+        raise ValueError(f"VELOCITY_FEATURE supports the 3D and 4D action modes, got {mode!r}")
+    return _VEL_FEAT_DIMS[mode]
+
+
+def target_frame_velocity(pose, prev_pose, dt: float, mode: str) -> np.ndarray:
+    """``[vx, vy, vz, yaw_rate]`` (4D) or ``[vx, vy, yaw_rate]`` (3D) of the tip in the EEF-target frame, from this tick's and the previous tick's tip pose ``[x, y, z, rx, ry, rz]``
+    (already composed into the target frame, as in assemble_state). Meters / s and rad / s; the yaw difference is wrapped to [-pi, pi]. All zeros when ``prev_pose`` is None."""
+    n = _VEL_FEAT_DIMS[mode]
+    if prev_pose is None:
+        return np.zeros(n, np.float32)
+    pose, prev_pose = np.asarray(pose, np.float64), np.asarray(prev_pose, np.float64)
+    v = (pose[:3] - prev_pose[:3]) / dt
+    yaw_rate = ((pose[5] - prev_pose[5] + np.pi) % (2.0 * np.pi) - np.pi) / dt
+    out = [v[0], v[1], v[2], yaw_rate] if mode == "4D" else [v[0], v[1], yaw_rate]
+    return np.asarray(out, np.float32)
+
+
+def normalize_velocity_block(vel, mode: str):
+    """The velocity block of the state divided by the maximum speeds (MAX_SPEED m/s per axis, MAX_ANGULAR_SPEED rad/s for the yaw rate), so a full-speed motion is about +-1. Same shape."""
+    n = vel.shape[-1]
+    scale = np.asarray([MAX_SPEED] * (n - 1) + [MAX_ANGULAR_SPEED], np.float32)
+    return vel / scale
+
+
+def _load_input_scaler(checkpoint_dir: str) -> tuple[np.ndarray, np.ndarray, float]:
+    """(mean, std, clip) of the z-score the pretrained ContactStateTCN was trained with (``scaler.pkl`` next to its ``model_final.pt``, written by contact_state_tcn.py's train_final).
+    One value per per-tick feature ([twist(6), wrench(40*6)] = WINDOWED_TICK_DIM, the layout of _windowed_tick_features). Fixed constants: never refit during RL, so the encoder always sees
+    inputs on the scale it was trained on (also while it is updated online)."""
+    with open(Path(checkpoint_dir) / "scaler.pkl", "rb") as f:
+        scaler = pickle.load(f)
+    if scaler.get("method") != "zscore" or not scaler.get("center", True):
+        raise ValueError(
+            f"{checkpoint_dir}/scaler.pkl: expected a centered zscore scaler, got "
+            f"method={scaler.get('method')!r} center={scaler.get('center')!r}")
+    mean = np.asarray(scaler["mean_"], np.float32)
+    std = np.asarray(scaler["std_"], np.float32)
+    if mean.shape != (WINDOWED_TICK_DIM,) or std.shape != (WINDOWED_TICK_DIM,):
+        raise ValueError(
+            f"{checkpoint_dir}/scaler.pkl has {mean.shape[0]} features but the env's "
+            f"per-tick [twist, wrench] features are {WINDOWED_TICK_DIM}.")
+    clip = scaler.get("clip_value")
+    return mean, std, float(clip) if clip is not None else float("inf")
+
+
+def _offset_poses(state, next_state, key, *, pose_lo: int, mode: str, radius_xyz: float, max_yaw: float):
+    """``state`` / ``next_state`` ``(..., D)`` with the SAME random pose offset added to the pose block of both, one draw per leading index (= per transition). The pose block starts at
+    ``pose_lo``: 4D = [x, y, z, sin yaw, cos yaw], 3D = [x, y, sin yaw, cos yaw]. The xyz offset is uniform inside a ball (4D) or disc (3D) of radius ``radius_xyz``; the yaw offset is
+    uniform in +-``max_yaw`` and is applied to the angle, so sin^2 + cos^2 stays 1. Velocity and contact blocks are untouched."""
+    n_pos = {"3D": 2, "4D": 3}[mode]
+    kdir, kr, kyaw = jax.random.split(key, 3)
+    shape = state.shape[:-1]
+    direction = jax.random.normal(kdir, shape + (n_pos,))
+    direction = direction / jnp.maximum(jnp.linalg.norm(direction, axis=-1, keepdims=True), 1e-9)
+    u = jax.random.uniform(kr, shape + (1,))
+    radius = radius_xyz * u ** (1.0 / n_pos)             # uniform over the ball's volume (3D space) or the disc's area (x, y)
+    eps = (direction * radius).astype(state.dtype)
+    eps_yaw = jax.random.uniform(kyaw, shape, minval=-max_yaw, maxval=max_yaw)
+    pose_hi = pose_lo + n_pos + 2
+
+    def shift(x):
+        pose = x[..., pose_lo:pose_hi]
+        yaw = jnp.arctan2(pose[..., n_pos], pose[..., n_pos + 1]) + eps_yaw
+        new = jnp.concatenate([pose[..., :n_pos] + eps, jnp.sin(yaw)[..., None], jnp.cos(yaw)[..., None]], axis=-1)
+        return x.at[..., pose_lo:pose_hi].set(new.astype(x.dtype))
+    return shift(state), shift(next_state)
+
+
+class PoseOffsetAugment:
+    """The learner's batch hook (``PlaceSmallEnv.batch_augment_fn``, read by training/mmt_online_rl.py::sample_rlpd): adds one random pose offset to each transition, the same on its state and
+    next state (see place_config.PoseOffsetAugmentConfig). A fresh draw every call; the same code path as place_middle_cam's PoseOffsetAugment."""
+
+    def __init__(self, cfg, mode: str, seed: int = 0):
+        if mode not in ("3D", "4D"):
+            raise ValueError(f"pose offset augmentation supports the 3D and 4D action modes, got {mode!r}")
+        self.cfg, self.mode = cfg, mode
+        self._key = jax.random.PRNGKey(seed)
+
+    def __call__(self, batch):
+        if not self.cfg.enabled:
+            return batch
+        self._key, key = jax.random.split(self._key)
+        state, next_state = _offset_poses(
+            jnp.asarray(batch["observations"]["state"]), jnp.asarray(batch["next_observations"]["state"]), key,
+            pose_lo=WINDOWED_TICK_DIM * OBS_WINDOW_LEN, mode=self.mode,
+            radius_xyz=float(self.cfg.radius_xyz), max_yaw=float(np.radians(self.cfg.max_yaw_deg)))
+        return batch.copy({"observations": batch["observations"].copy({"state": state}),
+                           "next_observations": batch["next_observations"].copy({"state": next_state})})
+
+
 class PlaceStateEncoder(nn.Module):
     """Structure-aware state encoder for PlaceSmallEnv's state (see
     assemble_state): splits the flat state into its windowed [twist, wrench]
@@ -982,6 +1151,11 @@ class PlaceStateEncoder(nn.Module):
     """
     frozen: bool = place_config.ENCODER_DEFAULT.frozen
     warmstart_checkpoint: ClassVar[str | None] = place_config.ENCODER_DEFAULT.warmstart
+    # Learning-rate multiplier per encoder submodule, read generically by training/mmt_online_rl.py::make_sac_state_agent: the contact TCN is updated online at
+    # ENCODER_DEFAULT.lr_scale x the critic's rate ("slow" updates). Empty when the encoder is frozen or the scale is 1.
+    param_lr_scales: ClassVar[dict[str, float]] = (
+        {"ContactStateEncoder_0": place_config.ENCODER_DEFAULT.lr_scale}
+        if (not place_config.ENCODER_DEFAULT.frozen and place_config.ENCODER_DEFAULT.lr_scale != 1.0) else {})
 
     @nn.compact
     def __call__(self, observations, *args, **kwargs):
@@ -998,13 +1172,87 @@ class PlaceStateEncoder(nn.Module):
 
         windowed_size = WINDOWED_TICK_DIM * OBS_WINDOW_LEN
         windowed = s[..., :windowed_size].reshape(*s.shape[:-1], OBS_WINDOW_LEN, WINDOWED_TICK_DIM)
-        pose = s[..., windowed_size:]
+        mode = place_config.ACTION_DEFAULT.mode
+        pose_dim = _POSE_FEAT_DIMS[mode]
+        tail = s[..., windowed_size:]
+        pose, vel = tail[..., :pose_dim], tail[..., pose_dim:]   # vel is empty without VELOCITY_FEATURE
+        if place_config.POSE_NORMALIZE:
+            pose = normalize_pose_block(pose, mode)   # the box wall = +-1 (see normalize_pose_block)
+        if vel.shape[-1]:
+            vel = normalize_velocity_block(vel, mode)   # the maximum speed = 1 (see normalize_velocity_block)
+        if self.warmstart_checkpoint:
+            # The pretrained TCN was trained on z-scored features (see _load_input_scaler): apply the SAME fixed z-score to the contact window, or its weights see twist ~100x too small
+            # and an off-centre wrench. Only the contact window is scaled; the pose and velocity blocks are passed through as normalized above.
+            mean, std, clip = _load_input_scaler(self.warmstart_checkpoint)
+            windowed = jnp.clip((windowed - mean) / std, -clip, clip)
 
         tcn_cfg = _tcn_config_for_window(OBS_WINDOW_LEN)
         contact_latent = ContactStateEncoder(
             num_channels=tuple(tcn_cfg["num_channels"]), kernel_size=tcn_cfg["kernel_size"],
-            dilation_base=tcn_cfg["dilation_base"], frozen=self.frozen)(windowed)
-        return jnp.concatenate([contact_latent, pose], axis=-1)
+            dilation_base=tcn_cfg["dilation_base"], contact_embed_dim=place_config.ENCODER_DEFAULT.embed_dim,
+            frozen=self.frozen)(windowed)
+        return jnp.concatenate([contact_latent, pose, vel], axis=-1)
+
+
+def pretrained_contact_encoder_params(checkpoint_dir) -> dict:
+    """The Flax ContactStateEncoder parameters (numpy arrays, un-nested: the content of ``params["ContactStateEncoder_0"]``) converted from a contact_state_tcn.py ``train_final`` run
+    directory (``model_final.pt``). Works for any window (one TemporalBlock per entry of ``_tcn_config_for_window(window)["num_channels"]``, e.g. 3 blocks for 20 ticks) and any
+    ``embed_dim``; the run must match place_config.ENCODER_DEFAULT (obs_window_len, embed_dim)."""
+    import torch
+    from src.ptr.rewards.place import contact_state_tcn as tcn_module
+    from src.ptr.rewards.place.classifier_common import ChannelLayerNorm
+
+    checkpoint_dir = Path(checkpoint_dir)
+    ckpt = torch.load(checkpoint_dir / "model_final.pt", map_location="cpu", weights_only=False)
+    torch_model = tcn_module._build_model(
+        ckpt["input_dim"], window=OBS_WINDOW_LEN, embed_dim=place_config.ENCODER_DEFAULT.embed_dim)
+    torch_model.load_state_dict(ckpt["model_state_dict"])
+    torch_model.eval()
+
+    def conv_kernel(conv) -> np.ndarray:
+        return np.transpose(conv.weight.detach().numpy(), (2, 1, 0))   # (out,in,k) -> (k,in,out)
+
+    def dense_kernel(linear) -> np.ndarray:
+        return linear.weight.detach().numpy().T   # (out,in) -> (in,out)
+
+    def layer_norm_params(ln) -> dict:
+        return {"scale": ln.weight.detach().numpy(), "bias": ln.bias.detach().numpy()}
+
+    we = torch_model.wrench_encoder   # classifier_common.WrenchEncoder(norm="layer")
+    conv_layers = [m for m in we.conv if isinstance(m, torch.nn.Conv1d)]
+    norm_layers = [m for m in we.conv if isinstance(m, ChannelLayerNorm)]
+    wrench_encoder_params = {}
+    for i, (conv, cln) in enumerate(zip(conv_layers, norm_layers)):
+        wrench_encoder_params[f"Conv_{i}"] = {
+            "kernel": conv_kernel(conv), "bias": conv.bias.detach().numpy()}
+        wrench_encoder_params[f"LayerNorm_{i}"] = layer_norm_params(cln.norm)
+    wrench_encoder_params["Dense_0"] = {
+        "kernel": dense_kernel(we.proj), "bias": we.proj.bias.detach().numpy()}
+
+    tcn_cfg = _tcn_config_for_window(OBS_WINDOW_LEN)
+    if len(torch_model.blocks) != len(tcn_cfg["num_channels"]):
+        raise ValueError(f"{checkpoint_dir}: {len(torch_model.blocks)} TemporalBlocks but a window of {OBS_WINDOW_LEN} ticks needs {len(tcn_cfg['num_channels'])}.")
+    contact_state_encoder_params = {
+        "WrenchEncoder_0": wrench_encoder_params,
+        "Conv_0": {"kernel": conv_kernel(torch_model.input_proj),
+                   "bias": torch_model.input_proj.bias.detach().numpy()},
+        "Dense_0": {"kernel": dense_kernel(torch_model.embed_proj),
+                    "bias": torch_model.embed_proj.bias.detach().numpy()},
+    }
+    for b, block in enumerate(torch_model.blocks):
+        temporal_block_params = {
+            "Conv_0": {"kernel": conv_kernel(block.conv1.conv),
+                       "bias": block.conv1.conv.bias.detach().numpy()},
+            "LayerNorm_0": layer_norm_params(block.norm1.norm),
+            "Conv_1": {"kernel": conv_kernel(block.conv2.conv),
+                       "bias": block.conv2.conv.bias.detach().numpy()},
+            "LayerNorm_1": layer_norm_params(block.norm2.norm),
+        }
+        if not isinstance(block.residual, torch.nn.Identity):
+            temporal_block_params["Conv_2"] = {
+                "kernel": conv_kernel(block.residual), "bias": block.residual.bias.detach().numpy()}
+        contact_state_encoder_params[f"_FlaxCausalTemporalBlock_{b}"] = temporal_block_params
+    return contact_state_encoder_params
 
 
 def warm_start_encoder_params(agent, checkpoint_dir: str):
@@ -1046,64 +1294,9 @@ def warm_start_encoder_params(agent, checkpoint_dir: str):
     Conv/Dense KERNELS need a layout transpose: PyTorch is
     ``(out, in[, k])``, Flax is ``(k, in, out)``.
     """
-    from pathlib import Path
-
-    import torch
-
-    from src.ptr.rewards.place import contact_state_tcn as tcn_module
-    from src.ptr.rewards.place.classifier_common import ChannelLayerNorm
-
-    checkpoint_dir = Path(checkpoint_dir)
-    ckpt = torch.load(checkpoint_dir / "model_final.pt", map_location="cpu", weights_only=False)
-    torch_model = tcn_module._build_model(ckpt["input_dim"], window=OBS_WINDOW_LEN)
-    torch_model.load_state_dict(ckpt["model_state_dict"])
-    torch_model.eval()
-
-    def conv_kernel(conv) -> np.ndarray:
-        return np.transpose(conv.weight.detach().numpy(), (2, 1, 0))   # (out,in,k) -> (k,in,out)
-
-    def dense_kernel(linear) -> np.ndarray:
-        return linear.weight.detach().numpy().T   # (out,in) -> (in,out)
-
-    def layer_norm_params(ln) -> dict:
-        return {"scale": ln.weight.detach().numpy(), "bias": ln.bias.detach().numpy()}
-
-    we = torch_model.wrench_encoder   # classifier_common.WrenchEncoder(norm="layer")
-    conv_layers = [m for m in we.conv if isinstance(m, torch.nn.Conv1d)]
-    norm_layers = [m for m in we.conv if isinstance(m, ChannelLayerNorm)]
-    wrench_encoder_params = {}
-    for i, (conv, cln) in enumerate(zip(conv_layers, norm_layers)):
-        wrench_encoder_params[f"Conv_{i}"] = {
-            "kernel": conv_kernel(conv), "bias": conv.bias.detach().numpy()}
-        wrench_encoder_params[f"LayerNorm_{i}"] = layer_norm_params(cln.norm)
-    wrench_encoder_params["Dense_0"] = {
-        "kernel": dense_kernel(we.proj), "bias": we.proj.bias.detach().numpy()}
-
-    block = torch_model.blocks[0]   # single TemporalBlock at OBS_WINDOW_LEN=5 -- see
-                                     # _tcn_config_for_window's docstring
-    temporal_block_params = {
-        "Conv_0": {"kernel": conv_kernel(block.conv1.conv),
-                   "bias": block.conv1.conv.bias.detach().numpy()},
-        "LayerNorm_0": layer_norm_params(block.norm1.norm),
-        "Conv_1": {"kernel": conv_kernel(block.conv2.conv),
-                   "bias": block.conv2.conv.bias.detach().numpy()},
-        "LayerNorm_1": layer_norm_params(block.norm2.norm),
-    }
-    if not isinstance(block.residual, torch.nn.Identity):
-        temporal_block_params["Conv_2"] = {
-            "kernel": conv_kernel(block.residual), "bias": block.residual.bias.detach().numpy()}
-
-    contact_state_encoder_params = {
-        "WrenchEncoder_0": wrench_encoder_params,
-        "Conv_0": {"kernel": conv_kernel(torch_model.input_proj),
-                   "bias": torch_model.input_proj.bias.detach().numpy()},
-        "_FlaxCausalTemporalBlock_0": temporal_block_params,
-        "Dense_0": {"kernel": dense_kernel(torch_model.embed_proj),
-                    "bias": torch_model.embed_proj.bias.detach().numpy()},
-    }
     new_encoder_params = jax.tree_util.tree_map(
         lambda a: jnp.asarray(a, jnp.float32),
-        {"ContactStateEncoder_0": contact_state_encoder_params})
+        {"ContactStateEncoder_0": pretrained_contact_encoder_params(checkpoint_dir)})
 
     def replace_encoder(params):
         return {**params, "modules_actor": {**params["modules_actor"], "encoder": new_encoder_params}}
@@ -1124,7 +1317,7 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
 
     # RL hyperparameters — override the training script's built-in flag defaults;
     # explicit CLI flags still win. (hil-serl DefaultTrainingConfig values, except
-    # training_starts -- raised from PickEnv's copied 100 since place's contact-rich
+    # training_starts -- raised from the copied pick-task value of 100 since place's contact-rich
     # state needs more warmup transitions before the critic has anything meaningful
     # to learn from; critic_ensemble_size=10 with REDQ-style subsampling
     # (critic_subsample_size=2) -- the OPPOSITE choice from reach_pose, which found
@@ -1197,6 +1390,10 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
     # same convention as encoder_cls above.
     base_policy_fn = bang_bang_attractor_action
 
+    # Read via getattr(task, "batch_augment_fn", None) in training/mmt_online_rl.py::main(): the learner's pose-offset augmentation (PoseOffsetAugmentConfig), None when off.
+    batch_augment_fn = (PoseOffsetAugment(place_config.POSE_OFFSET_AUGMENT_DEFAULT, place_config.ACTION_DEFAULT.mode)
+                        if place_config.POSE_OFFSET_AUGMENT_DEFAULT.enabled else None)
+
     def __init__(
         self,
         arm: str = "right",
@@ -1262,7 +1459,8 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
             # fixed-horizon [twist,wrench] window + current (unwindowed) pose, see
             # assemble_state -- pose dim depends on action mode (_POSE_FEAT_DIMS).
             state_dim=(WINDOWED_TICK_DIM * OBS_WINDOW_LEN +
-                      _POSE_FEAT_DIMS[self.action_config.mode]),
+                      _POSE_FEAT_DIMS[self.action_config.mode] +
+                      velocity_feature_dim(self.action_config.mode)),
             # 3D/4D/6D contract comes from place_config.ACTION_DEFAULT;
             # denormalize_action always returns a full six-dimensional twist.
             arm_action_dim=_ACTION_DIMS[self.action_config.mode],
@@ -1299,7 +1497,7 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
             # frames it needs directly.
             reset_base=False,
             reset_arm=True,
-            reset_posture_name="ptr_top_down",   # CALIBRATING_ARM_MOVE_PHASES' "planned" phase target
+            reset_posture_name=place_config.RESET_DEFAULT.reset_posture_name,   # target of reset_base_to_start()'s planned move only (the per-episode reset has none; ptr_top_down_right_only)
             # The held part + its dominant arm, attached for the duration of the
             # arm-move reset below (see GRASPED_OBJECT_NAME's docstring).
             grasped_object_name=GRASPED_OBJECT_NAME,
@@ -1331,8 +1529,7 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
         )
         # Pretrained StatefulGRU insertion-detection classifier -- see
         # rewards/place/place_success_classifier_state.py. All tuning lives in
-        # src/ptr/config/place_config.py -- the SAME dataclass
-        # tests/1test_success_reward.py builds its reward from. Optionally
+        # src/ptr/config/place_config.py. Optionally
         # wrapped in PlaceDistanceShapedReward (see that class's own
         # docstring) -- opt-in per place_config.DEFAULT.use_distance_shaping,
         # off by default (reward_fn is then just the classifier, unchanged).
@@ -1369,30 +1566,24 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
         # continuity check -- None until the first assemble_state() call each
         # episode, reset alongside _prev_pose in reset().
         self._prev_quat: np.ndarray | None = None
+        # Previous tick's tip pose in the EEF-target frame, for the measured-velocity feature (see target_frame_velocity); None until the first assemble_state() of an episode.
+        self._prev_target_pose: np.ndarray | None = None
+        # Start pose (target frame) of the episode for POSE_RELATIVE_TO_START; None until the first assemble_state() of an episode.
+        self._start_target_pose: np.ndarray | None = None
+        self._seat_calibrated = False                    # see _calibrate_seat_target()
+        self._seat_pose: np.ndarray | None = None        # raw chassis-frame gripper-tip pose read at the seat prompt (the base stays parked); used by the seat-pose reset
+        self._seat_bias_center = np.zeros(3)             # chassis-frame offset added to the reset's target-bias center
         # Fixed-horizon observation window (see assemble_state) -- cleared and
         # re-padded each episode in reset().
         self._obs_window: deque = deque(maxlen=OBS_WINDOW_LEN)
-        # True until a mobile-base calibration has been CONFIRMED valid this
-        # process lifetime (see _reset_robot()) -- forces
-        # perform_mobile_base_calibration=True on the next "demonstration"
-        # phase regardless of PlaceResetConfig.calibrate_every_episode, then
-        # clears once confirmed. Re-armed by reset_base_to_start(), since
-        # repositioning the base invalidates any earlier calibration.
-        #
-        # Seeded from calibrate_on_first_reset rather than always True: a
-        # fresh PlaceSmallEnv() has no way to know the base is ALREADY correctly
-        # positioned/calibrated from a previous process/run -- e.g. you
-        # repositioned it through the mmt_zebase visualizer's Online RL Reset
-        # UI directly instead of this process's own reset_base_to_start().
-        # Pass calibrate_on_first_reset=False in that case to get a regular
-        # (non-calibrating, 2-phase RESET_ARM_MOVE_PHASES) reset immediately
-        # instead of this process forcing one calibrating (3-phase
-        # CALIBRATING_ARM_MOVE_PHASES) reset first regardless. Only matters
-        # for THIS reset -- reset_base_to_start() still unconditionally
-        # re-arms this to True afterward (see its own docstring), since
-        # actually repositioning the base always invalidates any earlier
-        # calibration.
-        self._base_calibration_pending = calibrate_on_first_reset
+        # mobile_base_calibration_count right after reset_base_to_start() moved the base (None if
+        # this process never moved it). Any calibration from before that move is stale, so
+        # _require_valid_calibration() demands the count advance past it -- i.e. the operator
+        # re-ran "Calibrate Mobile Base" in the visualizer's Online RL Reset UI.
+        self._calibration_count_at_base_move: int | None = None
+        # No longer used (kept so the old attribute readers stay valid): the reset never forces a calibration now.
+        # calibrate_on_first_reset is accepted for the old callers but ignored: this env follows place_middle (no calibration in the reset, a valid one is required).
+        self._base_calibration_pending = False
         # Edge-triggers the diagnostic print in _log_state_range_transition()
         # -- True so entering "out of range" on the very first step of a
         # run/episode also prints (there's no earlier "in range" tick to
@@ -1470,30 +1661,27 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
         The object is assumed already grasped (magnet ON) BEFORE the run starts
         (the operator engages it once, manually) and stays engaged/untouched
         across every episode, so there is nothing for reset() to do to the
-        gripper under either mode -- unlike PickEnv._reset_robot(), which
+        gripper under either mode -- unlike the pick task's reset, which
         releases/re-engages every episode because pick drops and re-grasps a
         fresh object each time.
 
-        Under "auto", calibration (and therefore CALIBRATING_ARM_MOVE_PHASES,
-        via _arm_move_phases_for_reset()) is requested whenever
-        self._base_calibration_pending (forced True at construction and by
-        reset_base_to_start(), cleared once a calibration is confirmed) or
-        PlaceResetConfig.calibrate_every_episode -- see
-        _confirm_mobile_base_calibration(), which raises rather than
-        continuing if a requested calibration didn't land. assemble_state()
-        depends on this having succeeded at least once before an episode's
-        state is ever assembled -- see its own docstring. In the common case
-        (calibrate_every_episode left False), this means exactly ONE
-        calibrating reset happens -- the first one after
-        reset_base_to_start() -- and every episode reset after that uses the
-        reduced, non-calibrating RESET_ARM_MOVE_PHASES.
+        Under "auto", the reset NEVER forces a calibration (2026-12-01, as place_middle): it first
+        calls _require_valid_calibration(), which raises unless a valid calibration exists and is newer
+        than the last reset_base_to_start() -- the operator calibrates from the visualizer's Online RL
+        Reset UI. A calibrating reset (CALIBRATING_ARM_MOVE_PHASES, via _arm_move_phases_for_reset())
+        happens only if PlaceResetConfig.calibrate_every_episode is True (default False) or the
+        PTR_CALIBRATE_EVERY_EPISODE=1 environment variable is set (eval/baseline flag); then no earlier
+        calibration is required, since every reset calibrates first. See
+        _confirm_mobile_base_calibration(), which raises rather than continuing if a requested
+        calibration didn't land. assemble_state() depends on a valid calibration -- see its own
+        docstring. Every episode reset otherwise uses the reduced RESET_ARM_MOVE_PHASES.
 
-        ``target_bias_override``, if given, is used VERBATIM instead of
-        calling ``_sample_target_bias()`` -- lets a caller (via ``reset()``'s
+        ``target_bias_override``, if given, is used as the NOMINAL bias instead of
+        calling ``_sample_target_bias()`` (the seat calibration's offset is added on top of either, when the seat prompt ran) -- lets a caller (via ``reset()``'s
         own ``options={"target_bias": ...}``, see that method) replay the
         EXACT same randomized initial configuration on a later reset, e.g. to
         run two different policies from the same start for a paired A/B
-        comparison (see ``mmt_online_rl_residual_compare_eval.py``). Returns the
+        comparison Returns the
         target_bias actually used (``None`` under ``reset_mode == "manual"``,
         which has no bias concept at all) so a caller can capture ONE
         randomly-sampled reset's bias and feed it back in as the override on
@@ -1503,13 +1691,30 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
             self._reset_manual()
             return None
         cfg = self.cfg
+        # Mobile-base calibration at THIS reset (the real-world deployment test: calibrate, then the demonstration-based
+        # reset, then the policy): PTR_CALIBRATE_EVERY_EPISODE "1" on / "0" off overrides the config flag
+        # PlaceResetConfig.calibrate_every_episode (False). Off = the reset never calibrates and instead checks that a
+        # valid, fresh calibration exists (made from the visualizer). On = every reset runs the calibrating
+        # demonstration move, so no earlier calibration is needed.
+        cal_flag = os.environ.get("PTR_CALIBRATE_EVERY_EPISODE")
         request_calibration = (
-            self._base_calibration_pending or reset_cfg.calibrate_every_episode)
+            (reset_cfg.calibrate_every_episode if cal_flag not in ("0", "1") else cal_flag == "1")
+            and not getattr(self, "fake_env", False))
+        if not request_calibration:
+            self._require_valid_calibration()   # the reset never forces a calibration; it checks that one is valid and fresh
         previous_calibration_count = (
             (self._status or {}).get("mobile_base_calibration_count", -1))
-        target_bias = (
+        seat_flag = os.environ.get("PTR_SEAT_CALIBRATION")   # "1" on / "0" off overrides the config flag
+        if (reset_cfg.seat_calibration_prompt if seat_flag not in ("0", "1") else seat_flag == "1") and not self._seat_calibrated:
+            self._calibrate_seat_target()
+        nominal_bias = (
             target_bias_override if target_bias_override is not None
             else self._sample_target_bias())
+        if seat_pose_reset_enabled(reset_cfg) and not getattr(self, "fake_env", False):
+            reset_to_seat_pose(self, nominal_bias, EPISODE_RESET_WAIT_SECONDS, lift_position=reset_cfg.seat_reset_lift_position)
+            return tuple(float(v) for v in nominal_bias)
+        # The seat calibration's chassis-frame offset moves EVERY start (random draw or start-list row) to the true seat; the nominal bias (what is returned and can be replayed) does not contain it.
+        target_bias = tuple(float(v) for v in np.asarray(nominal_bias, np.float64) + np.concatenate([self._seat_bias_center, np.zeros(3)]))
         self.reset_base_arm(
             wait_seconds=(EPISODE_RESET_WAIT_SECONDS_WITH_CALIBRATION
                          if request_calibration else EPISODE_RESET_WAIT_SECONDS),
@@ -1517,7 +1722,53 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
         if request_calibration:
             self._confirm_mobile_base_calibration(previous_calibration_count)
         time.sleep(max(0.0, cfg.reset_settle_seconds))
-        return target_bias
+        return tuple(float(v) for v in nominal_bias)
+
+    def _calibrate_seat_target(self) -> None:
+        """Once per process, at the first reset (config flag ``seat_calibration_prompt``, default on; PTR_SEAT_CALIBRATION=0/1 overrides): the operator teleoperates the held object into the seat and types 'yes'; this reads
+        the Δ-corrected seated tip pose, then applies seat_calibration(): EEF target xyz := the seated position (in place, so every reader of DEMONSTRATED_CHASSIS_T_EEF_TARGET sees it: the jig frame and the state box are the true seat)
+        and the chassis-frame offset is added to the reset's target-bias center. Lives in this process only; nothing is written to the config files (the values are printed). Needs a valid mobile-base calibration."""
+        if getattr(self, "fake_env", False):
+            print("Seat calibration skipped (no robot connection).")
+            self._seat_calibrated = True
+            return
+        while True:
+            print(
+                "\n" + "=" * 72 +
+                "\n  SEAT CALIBRATION: teleoperate the held object into the SEATED (inserted) configuration,"
+                "\n  then release the push (no extra force) and keep the arm still."
+                "\n  (A valid mobile-base calibration is needed: calibrate in the visualizer first, or set PTR_SEAT_CALIBRATION=0.)"
+                "\n" + "=" * 72)
+            while input("Object seated and still? type 'yes' to read the pose: ").strip().lower() != "yes":
+                pass
+            self._poll_status()
+            status = self._status or {}
+            if not status.get("mobile_base_calibration_valid", False):
+                raise RuntimeError("Seat calibration needs a valid mobile-base calibration (mobile_base_calibration_valid=False): calibrate in the visualizer first, or set PTR_SEAT_CALIBRATION=0.")
+            delta = np.asarray(status.get("chassis_T_demonstrated_chassis", np.zeros(6)), np.float64)
+            result = seat_calibration(delta, self.current_ee_pose(), DEMONSTRATED_CHASSIS_T_EEF_TARGET)
+            if float(np.linalg.norm(result["offset"])) > SEAT_CALIBRATION_MAX_OFFSET:
+                print(f"The seated position is {np.linalg.norm(result['offset']) * 1000:.0f} mm from the configured target "
+                      f"(limit {SEAT_CALIBRATION_MAX_OFFSET * 1000:.0f} mm) -- not applied. Seat the object again.")
+                continue
+            break
+        old_target = DEMONSTRATED_CHASSIS_T_EEF_TARGET.copy()
+        self._seat_pose = np.asarray(self.current_ee_pose(), np.float64).copy()
+        DEMONSTRATED_CHASSIS_T_EEF_TARGET[:] = result["new_target"]
+        self._seat_bias_center = result["chassis_bias"]
+        self._seat_calibrated = True
+        e, b, rd = result["offset"], result["chassis_bias"], result["rotation_diff_deg"]
+        print(
+            "\n" + "=" * 72 +
+            "\n  SEAT CALIBRATION APPLIED (this process only; nothing written to the config):"
+            f"\n    seated tip pose, demonstrated-chassis frame: {format_floats(result['seated'][:3])} m, rpy {format_floats(np.degrees(result['seated'][3:]))} deg"
+            f"\n    configured seat target was:                 {format_floats(old_target[:3])} m"
+            f"\n    offset e (seated - configured):             {format_floats(e * 1000)} mm   (|e| = {np.linalg.norm(e) * 1000:.1f} mm)"
+            f"\n    reset target-bias center added (chassis):   {format_floats(b * 1000)} mm"
+            f"\n    new EEF target xyz:                         {format_floats(result['new_target'][:3])} m"
+            f"\n    tool orientation vs configured (not applied): roll/pitch/yaw {format_floats(rd)} deg"
+            f"\n    config line to keep it: demonstrated_chassis_t_eef_target = {tuple(round(float(v), 6) for v in result['new_target'])}"
+            "\n" + "=" * 72)
 
     def _sample_target_bias(self) -> tuple[float, ...]:
         """Sample a random bias for this reset's "demonstration" phase final
@@ -1555,19 +1806,50 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
         no_bias = (0.0,) * 6
         xyz_range = np.asarray(reset_cfg.random_target_bias_xyz_range, np.float64)
         rpy_range = np.asarray(reset_cfg.random_target_bias_rpy_range, np.float64)
-        if not reset_cfg.random_target_bias_reset or not (
-                np.any(xyz_range) or np.any(rpy_range)):
+        # FIXED center (PlaceResetConfig.random_target_bias_xyz_center, chassis frame): applies on every reset,
+        # whether or not the random draw is on; only the draw around it is gated by random_target_bias_reset.
+        center = np.concatenate([np.asarray(reset_cfg.random_target_bias_xyz_center, np.float64), np.zeros(3)])
+        random_on = reset_cfg.random_target_bias_reset and (np.any(xyz_range) or np.any(rpy_range))
+        if not random_on and not np.any(center):
             return no_bias
-        full_range = np.concatenate([xyz_range, rpy_range])
-        bias = self.np_random.uniform(-full_range, full_range)
         enabled = _INTERVENTION_COMPONENTS[self.action_config.mode]
         mask = np.zeros(6, bool)
         mask[enabled] = True
-        bias = np.where(mask, bias, 0.0)
-        print(f"Randomizing demonstration-move target bias ({self.action_config.mode} "
+        # Mask only the RANDOM part (directions the policy cannot command); the fixed center survives in every mode.
+        full_range = np.concatenate([xyz_range, rpy_range])
+        draw = (np.where(mask, self.np_random.uniform(-full_range, full_range), 0.0)
+                if random_on else np.zeros(6))
+        bias = center + draw
+        print(f"Demonstration-move target bias ({self.action_config.mode} "
               f"action space): xyz={format_floats(bias[:3])} m "
               f"rpy={format_floats(np.degrees(bias[3:]))} deg")
         return tuple(float(v) for v in bias)
+
+    def _require_valid_calibration(self) -> None:
+        """Raise unless the mobile-base calibration is valid AND newer than the last base move.
+
+        The per-episode reset never calibrates (2026-12-01, as place_middle), but its "demonstration"
+        stage targets Δ * (demonstrated arm-tip pose) with Δ = chassis_T_demonstrated_chassis, which
+        mmt_zebase silently takes as identity if no calibration ever ran. So refuse to move:
+          * mobile_base_calibration_valid must be true, and
+          * if reset_base_to_start() moved the base in this process, mobile_base_calibration_count
+            must have advanced since (a calibration from the old base placement is stale).
+        Calibrate from the visualizer's Online RL Reset UI ("Calibrate Mobile Base") first."""
+        self._poll_status()   # fresh status: the flags below are read from it
+        status = self._status or {}
+        if not status.get("mobile_base_calibration_valid"):
+            raise RuntimeError(
+                "Mobile-base calibration is not valid (mobile_base_calibration_valid=False). Run "
+                "'Calibrate Mobile Base' in the visualizer's Online RL Reset UI, then retry -- the "
+                "per-episode reset never calibrates.")
+        count = status.get("mobile_base_calibration_count", 0)
+        at_move = self._calibration_count_at_base_move
+        if at_move is not None and count <= at_move:
+            raise RuntimeError(
+                "The base was repositioned by reset_base_to_start() but the mobile-base calibration "
+                f"count has not advanced (still {count}) -- the current calibration is from the "
+                "old base placement. Run 'Calibrate Mobile Base' in the visualizer's Online RL "
+                "Reset UI, then retry.")
 
     def _confirm_mobile_base_calibration(self, previous_count: int) -> None:
         """Called from _reset_robot() right after a reset_base_arm() call
@@ -1602,7 +1884,6 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
                 "calibration, so _eef_target_T_chassis() has nothing valid to "
                 "compute state/safety/viz from; check the mmt_zebase terminal "
                 "for the pose-estimation failure before retrying.")
-        self._base_calibration_pending = False
 
     def reset_base_to_start(self) -> None:
         """ONE-TIME setup: position the mobile base before starting the online RL
@@ -1640,11 +1921,9 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
         Bracketed by the charger unplug/replug gates -- see
         MmtOnlineRlEnv._confirm_charger_unplugged()/_remind_charger_replugged().
 
-        Re-arms self._base_calibration_pending at the end: any earlier
-        mobile-base calibration was measured against the OLD base placement,
-        so it's stale the moment the base actually moves here -- the next
-        per-episode _reset_robot() call must recalibrate regardless of
-        PlaceResetConfig.calibrate_every_episode.
+        Records mobile_base_calibration_count at the end: any earlier calibration was measured
+        against the OLD base placement, so the next per-episode _reset_robot() requires a newer
+        one (see _require_valid_calibration()).
         """
         self._confirm_charger_unplugged()
         self.reset_base_arm(                                    # stage 1: coarse approach
@@ -1656,7 +1935,11 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
             self.reset_base_arm(
                 reset_base_pose_named_frame=RESET_FINAL_BASE_FRAME,
                 reset_base=True, reset_arm=False, arm_move_phases=())
-        self._base_calibration_pending = True
+        self._calibration_count_at_base_move = int(
+            (self._status or {}).get("mobile_base_calibration_count", 0))
+        print("[PlaceSmallEnv] Base repositioned -- run 'Calibrate Mobile Base' in the "
+              "visualizer's Online RL Reset UI before the first episode (the episode reset "
+              "will refuse to run until the calibration count advances).")
         self._remind_charger_replugged()
 
     def _reset_manual(self) -> None:
@@ -1751,11 +2034,13 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
         used this reset is returned in ``info["target_bias"]`` (``None`` in
         fake_env mode, or under ``reset_mode == "manual"``), so a caller can
         capture one reset's randomly-sampled bias and pass it back in as the
-        override on a later reset -- see ``mmt_online_rl_residual_compare_eval.py``."""
+        override on a later reset"""
         self._gym_reset_seed(seed)
         self._t = 0
         self._prev_pose = None   # first step's twist is 0, then diffs against this
         self._prev_quat = None   # first assemble_state() this episode has no prior sign to match
+        self._prev_target_pose = None   # ... and no previous pose for the velocity feature
+        self._start_target_pose = None   # ... and the start pose of the relative pose block is taken at the first assemble_state()
         self._obs_window.clear()   # next assemble_state() pads by repeating the first tick
         if self._expert_control:
             logging.info("Safety latch cleared on reset — policy resumes next episode.")
@@ -1856,11 +2141,12 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
         predicted_chassis_T_gripper_tip[:3] += v * self.control_period
         predicted_eef_target_pose = _compose_rpy_poses(
             eef_target_T_chassis, predicted_chassis_T_gripper_tip)
-        if not np.all(np.abs(predicted_eef_target_pose[:3]) <= STATE_RANGE):
+        predicted_position = predicted_eef_target_pose[:3]
+        if not (np.all(predicted_position >= STATE_RANGE_LO) and np.all(predicted_position <= STATE_RANGE_HI)):
             self._log_state_range_transition(
                 False,
-                f"predicted position {format_floats(predicted_eef_target_pose[:3])} m "
-                f"(eef-target frame) exceeds +/-{STATE_RANGE} m")
+                f"predicted position {format_floats(predicted_position)} m "
+                f"(eef-target frame) is outside the box lo={format_floats(STATE_RANGE_LO)} hi={format_floats(STATE_RANGE_HI)} m")
             return False
 
         current_eef_target_pose = _compose_rpy_poses(
@@ -1952,7 +2238,7 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
         :meth:`_maybe_publish_pose_action_frame`'s own diagnostics-only
         fallback to the raw chassis-frame pose, callers here get an explicit
         ``None`` rather than a silently-wrong pose, since this is meant for
-        offline analysis (e.g. ``tests/reset_robot.py``'s ``--iterations``),
+        offline analysis (e.g. iterated resets),
         not a live viewer that would rather show something than nothing."""
         if self._status is None:
             return None
@@ -2057,8 +2343,7 @@ class PlaceSmallEnv(MmtOnlineRlEnv):
                 info["safety_reason"] = self._safety_reason
         # Soft, non-latching trip (see _within_state_range) -- this step's twist was
         # zeroed but the policy resumes next step, unlike expert_control above. Surfaced
-        # separately since it's a different (and today easy-to-miss -- see
-        # tests/4test_onlinerl_loop.py's loud-print handling) condition from the hard latch.
+        # separately since it's a different (and today easy-to-miss) condition from the hard latch.
         if not state_in_range:
             info["state_range_triggered"] = True
         # Server-side intervention: teleop is arbitrated by the ZZK server. When the

@@ -7,7 +7,7 @@ not ``src/ptr/envs/``: these are about HOW an agent is trained against a
 task env, not about the task env/robot interface itself -- both wrappers are
 generic/task-agnostic (neither has any idea what "jig frame" or "place"
 means; ``base_policy_fn`` is entirely the caller's business, see
-envs/mmt_online_rl_place_env.py::bang_bang_attractor_action for the one in
+envs/mmt_online_rl_place_small_env.py::bang_bang_attractor_action for the one in
 use today) and are only ever imported by this directory's own entry
 scripts (mmt_online_rl_residual.py, mmt_online_rl_jumpstart.py).
 """

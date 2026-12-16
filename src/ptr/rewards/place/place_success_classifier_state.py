@@ -70,7 +70,7 @@ class PlaceSuccessClassifier(SuccessReward):
             (see InsertionGruPredictor.use_pose) -- a callable
             ``status -> eef_target_T_chassis | None`` (same signature/
             semantics as each place env's own ``_eef_target_T_chassis``,
-            e.g. mmt_online_rl_place_middle_env.py's, which env construction
+            which env construction
             sites pass straight through). Returns None when the Δ-correction
             isn't valid yet (mobile-base calibration not done this episode) --
             success_probability() then returns 0.0 for that step rather than
@@ -119,7 +119,7 @@ class PlaceSuccessClassifier(SuccessReward):
         self._last_timestamp_computed: int | None = None
         self._last_probability: float = 0.0
         # Diagnostic snapshot of the inputs behind _last_probability -- lets a
-        # caller (e.g. tests/1test_success_reward.py) inspect what was actually
+        # caller inspect what was actually
         # fed to the model without calling gripper_tip_twist()/
         # gripper_tip_wrench_buffer() again, which would double-advance the
         # twist's pose-history state.

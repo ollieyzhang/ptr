@@ -1,1 +1,0 @@
-step,wall_time,reward,r_step,n_ep,n_intvn,intvn_per_100,route,safety_latch,safety_reason,cmd_source,policy_interrupted,terminated,truncated

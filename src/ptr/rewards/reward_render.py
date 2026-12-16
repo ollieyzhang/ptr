@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Shared OpenCV drawing helpers for live reward visualization.
 
-Factored out of tests/1test_success_reward.py's --mode live overlay so a
+Factored out of the manual-teleop --mode live overlay so a
 SEPARATE consumer (the online-RL live reward viewer, run as its own process --
 see mmt_online_rl_env.py's render publisher) can draw the exact same overlay
-without duplicating the drawing code. 1test_success_reward.py imports from here
-too, unchanged in behavior -- this module holds no CLI/robot-connection logic,
+without duplicating the drawing code. This module holds no CLI/robot-connection logic,
 only pure drawing functions.
 """
 import cv2
@@ -43,8 +42,8 @@ def render_frame(rgb: np.ndarray, prob: float, decided: bool,
     side/bottom border (green once ``decided``), plus a dedicated TOP INFO PANEL
     (its own rows, sized to what's actually drawn in it -- NOT squeezed into a
     thin decorative border like
-    libs/insertion_detection/scripts/generate_inference_video.py's single bottom
-    bar, which is too short to also hold force/torque bars) containing the
+    the original generate_inference_video.py's single bottom
+    bar (layout ported from there), which is too short to also hold force/torque bars) containing the
     label, probability text + bar, and (if ``wrench6`` is available this tick)
     force and torque bars.
 

@@ -1,3 +1,6 @@
 [submodule "libs/hil-serl"]
 	path = libs/hil-serl
 	url = https://github.shared-services.aws.tri.global/yan-zhang/hil-serl.git
+[submodule "libs/diffusion_policy"]
+	path = libs/diffusion_policy
+	url = https://github.com/real-stanford/diffusion_policy.git

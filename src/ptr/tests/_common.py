@@ -70,7 +70,7 @@ def output_path(filename: str) -> Path:
 # --- task / env construction ---------------------------------------------------
 def load_task(name):
     """Dynamic import of ``src/ptr/envs/mmt_online_rl_<name>_env.py``'s ``<Name>Env``
-    class (e.g. "reach" -> ``ReachEnv``). Each task env is self-contained (env
+    class (e.g. "place_small" -> ``PlaceSmallEnv``). Each task env is self-contained (env
     config + reward + state/action assembly all built internally by its
     ``__init__``) -- see ``MmtOnlineRlEnv``'s class docstring ("task extension
     interface")."""
@@ -82,7 +82,7 @@ def load_task(name):
 
 
 def build_env(task, args, *, with_reward):
-    """Connect a task's env class (e.g. ``ReachEnv``, from :func:`load_task`) to the
+    """Connect a task's env class (e.g. ``PlaceSmallEnv``, from :func:`load_task`) to the
     (loopback or real) robot over ZZK.
 
     ``with_reward`` must be True -- kept only for call-site compatibility; every
@@ -118,8 +118,8 @@ def print_env_setup(env, task):
     """Print the task's environment setup once, right after reset() -- so it's easy to
     sanity-check before a (possibly long) training/eval run: is the workspace box big
     enough to contain the goal, what speed limit is the policy working under, and where
-    the goal actually landed this episode (it moves with the reset pose, see
-    envs/mmt_online_rl_reach_env.py -- not a fixed chassis-frame point)."""
+    the goal actually landed this episode (it moves with the reset pose --
+    not a fixed chassis-frame point)."""
     info("=== environment setup ===")
     half_extent = env.cfg.workspace_half_extent
     if half_extent is not None:
@@ -146,10 +146,10 @@ def collect_reset_poses(env, iterations: int) -> tuple[np.ndarray, np.ndarray | 
     call, read back ``env.current_ee_pose()`` (``[x,y,z,rx,ry,rz]``, chassis
     frame, meters/radians) -- the ACTUALLY-ACHIEVED gripper-tip pose, as opposed
     to whatever random bias a task's own reset (e.g.
-    envs/mmt_online_rl_place_env.py::PlaceEnv._sample_target_bias) merely
+    envs/mmt_online_rl_place_small_env.py::PlaceSmallEnv._sample_target_bias) merely
     COMMANDED -- compliant control may not track it exactly.
 
-    Also reads back ``env.current_ee_pose_eef_target_frame()`` (PlaceEnv-only
+    Also reads back ``env.current_ee_pose_eef_target_frame()`` (PlaceSmallEnv-only
     today -- the pose relative to the demonstrated/"jig" target frame, same
     frame pose_action_viewer_while_learning.py's live viewer displays) when the
     env defines it, so the same random-region check can be judged in whichever
@@ -161,7 +161,7 @@ def collect_reset_poses(env, iterations: int) -> tuple[np.ndarray, np.ndarray | 
     -- ``jig_frame_poses`` is ``None`` for a task/env with no such method (or if
     it returns ``None`` every time, e.g. no valid mobile-base calibration yet).
 
-    Used (e.g. by reset_robot.py's ``--iterations``) to empirically sanity-check
+    Used as a reset-pose sanity check to empirically sanity-check
     a task's random-initial-configuration range over several real resets before
     committing to it for an actual training run -- see
     src/ptr/tests/util.py::plot_initial_configuration_spread to visualize the

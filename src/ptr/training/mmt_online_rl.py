@@ -19,7 +19,7 @@ timestamped folders, since only one of them re-stamped it. actor() and
 learner() each save their own INDEPENDENTLY timestamped per-run CSV + meta.json
 INSIDE that same --checkpoint_path directory regardless (env-side diagnostics on
 the actor; buffer/update metrics on the learner -- see each function's
-docstring), mirroring tests/4test_onlinerl_loop.py's log format -- so every
+docstring) -- so every
 ckpt/replay-buffer snapshot and the several runs' worth of logs that produced it
 live together in one folder, identifiable by their own CSV/meta.json filename
 timestamps. --actor and --learner must be given the exact SAME --checkpoint_path
@@ -44,7 +44,7 @@ never comparable even though they used to share one flag.
 
     # actor (real robot; connects to the learner's IP). --robot selects a
     # src/ptr/config/robots.yaml profile (hostname/port/zzk_api_client_path/arm) --
-    # same mechanism as tests/4test_onlinerl_loop.py's --robot loopback/tzkm0004.
+    # e.g. --robot loopback/tzkm0004.
     # NOTE: robots.yaml's default_robot is the REAL robot -- always pass --robot
     # explicitly (loopback for sim, or the real robot's name).
     uv run python src/ptr/training/mmt_online_rl.py --actor --ip <learner_ip> \
@@ -179,7 +179,7 @@ flags.DEFINE_string(
 flags.DEFINE_boolean("debug", False, "Disable wandb logging.")
 # robot (actor/single_process only; --learner never connects, see main()). Resolved via
 # resolve_robot_params -- same CLI > env > src/ptr/config/robots.yaml profile > built-in
-# precedence as tests/4test_onlinerl_loop.py. NOTE: robots.yaml's default_robot is the
+# precedence. NOTE: robots.yaml's default_robot is the
 # REAL robot "tzkm0004" -- if --robot is left unset, this resolves to the real robot,
 # not loopback; pass --robot loopback explicitly for loopback/sim runs.
 flags.DEFINE_string("robot", None, "Robot profile name in src/ptr/config/robots.yaml "
@@ -327,11 +327,10 @@ def _run_output_path(ckpt_path, filename: str) -> Path:
 # ---------------------------------------------------------------------------
 # Per-episode "initial configuration" log (env.reset()'s resulting gripper-tip
 # pose) -- see actor()/train_single_process(). Same [x_mm,y_mm,yaw_deg,
-# jig_x_mm,jig_y_mm,jig_yaw_deg] column convention as tests/reset_robot.py's
-# own --iterations spread-check CSV (src/ptr/tests/util.py::save_pose_csv),
+# jig_x_mm,jig_y_mm,jig_yaw_deg] column convention as the reset-pose
+# spread-check CSV (src/ptr/tests/util.py::save_pose_csv),
 # so a training run's recorded initial configs can be plotted with the exact
-# SAME src/ptr/tests/util.py::plot_initial_configuration_spread used there --
-# see src/ptr/tests/plot_training_initial_config.py.
+# SAME src/ptr/tests/util.py::plot_initial_configuration_spread.
 #
 # Filename convention is "onlinerl_initial_config_<mode>_..." (initial_config
 # BEFORE the mode word), not "onlinerl_<mode>_initial_config_...": the latter,
@@ -349,7 +348,7 @@ _INITIAL_CONFIG_CSV_HEADER = [
 def _initial_config_row(env, episode: int) -> list:
     """One row for the per-episode initial-config log: env.current_ee_pose()
     (chassis frame, always available for a real env) plus, if the task's env
-    defines it (PlaceEnv.current_ee_pose_eef_target_frame -- see that
+    defines it (PlaceSmallEnv.current_ee_pose_eef_target_frame -- see that
     method's docstring; other tasks don't have this concept yet), the same
     pose in the demonstrated/"jig" (EEF-target) frame -- blank jig columns
     otherwise, or if that method itself returns None this episode (e.g. no
@@ -523,8 +522,8 @@ def make_sac_state_agent(seed, sample_obs, sample_action, discount,
     descent in "4D" mode without capping the policy's ability to retract).
 
     ``encoder_cls``: optional Flax module class overriding the default
-    flatten-everything encoder below -- e.g. PlaceEnv.encoder_cls
-    (envs/mmt_online_rl_place_env.py::PlaceStateEncoder), a structure-aware
+    flatten-everything encoder below -- e.g. PlaceSmallEnv.encoder_cls
+    (envs/mmt_online_rl_place_small_env.py::PlaceStateEncoder), a structure-aware
     encoder that knows how to split a task's state back into sub-components
     (pose/twist/wrench/...) and compress the parts that need it, rather than
     feeding the whole flat vector into a plain MLP. main() reads this off the
@@ -604,7 +603,7 @@ def make_sac_state_agent(seed, sample_obs, sample_action, discount,
 
 def make_env(task_cls, *, fake_env: bool, arm: str = "right",
              zzk_api_client_path=None, robot_hostname="localhost", robot_port=8888):
-    """Build a task's self-contained env (e.g. ReachEnv, from main()'s dynamic
+    """Build a task's self-contained env (e.g. PlaceSmallEnv, from main()'s dynamic
     import) -- see MmtOnlineRlEnv's class docstring ("task extension interface").
     Learner uses fake_env=True (connection params unused)."""
     return task_cls(
@@ -678,18 +677,15 @@ def actor(agent, data_store, intvn_data_store, env, sampling_rng, run_config=Non
     """Actor loop: act with the current policy, ship transitions, receive weights.
 
     Per-step CSV log (env-side diagnostics: reward, safety-latch/ZZK-arbitration
-    state, intervention routing) saved INSIDE FLAGS.checkpoint_path -- same columns
-    as tests/4test_onlinerl_loop.py's run_loopback, MINUS replay/demo buffer size and
+    state, intervention routing) saved INSIDE FLAGS.checkpoint_path -- env-side columns only, WITHOUT replay/demo buffer size and
     update count (those live in the separate learner() process -- see its own CSV
     log for that half). Saved by default; --no_save to skip. Fresh, timestamped
     file every time the actor (re)starts.
 
     ALSO saves a separate per-EPISODE "initial configuration" CSV (gripper-tip
     pose right after each env.reset(), chassis + jig frame) -- see
-    _initial_config_row's docstring and tests/plot_training_initial_config.py,
-    which plots it after the fact with the exact same tests/util.py helpers
-    tests/reset_robot.py's --iterations already uses standalone before
-    training -- so the SAME random-initial-configuration sanity check can be
+    _initial_config_row's docstring. It can be plotted after the fact with the
+    tests/util.py helpers, so the SAME random-initial-configuration sanity check can be
     re-run on the actual episodes a policy trained on, not just a pre-training
     sample.
 
@@ -1145,7 +1141,7 @@ def train_single_process(agent, env, replay_buffer, demo_buffer, wandb_logger=No
     FLAGS.checkpoint_path -- add it here once that path has been tested standalone.
 
     Does save the SAME per-episode "initial configuration" CSV actor() does --
-    see _initial_config_row's docstring and tests/plot_training_initial_config.py.
+    see _initial_config_row's docstring.
     """
     crit_set = frozenset({"critic"})
     full_set = frozenset({"critic", "actor", "temperature"})
@@ -1234,7 +1230,7 @@ def train_single_process(agent, env, replay_buffer, demo_buffer, wandb_logger=No
 
 def load_task_and_apply_hyperparams(task_name):
     """Load src/ptr/envs/mmt_online_rl_<task_name>_env.py's <Task>Env class
-    (e.g. "reach" -> ReachEnv, "reach_pose" -> ReachPoseEnv -- each underscore-
+    (e.g. "place_small" -> PlaceSmallEnv, "place_middle_cam" -> PlaceMiddleCamEnv -- each underscore-
     separated word gets its own capital, not just the first character, so a
     multi-word task name maps to a CamelCase class name -- see MmtOnlineRlEnv's
     class docstring, "task extension interface"), then apply its hyperparams
@@ -1282,7 +1278,7 @@ def main(_, env_wrapper_fn=None, policy_output_bias_init_override=_UNSET):
     ``_UNSET`` sentinel, INCLUDING ``None``), replaces whatever
     ``getattr(task, "policy_output_bias_init", None)`` would have returned --
     e.g. mmt_online_rl_residual.py passes ``None`` explicitly to force-disable
-    PlaceEnv's own bias-init trick, since its base/attractor policy already
+    PlaceSmallEnv's own bias-init trick, since its base/attractor policy already
     supplies a persistent, stronger version of that same pull every step (see
     that script's module docstring). Leaving this at ``_UNSET`` (the default)
     keeps today's plain per-task behavior."""

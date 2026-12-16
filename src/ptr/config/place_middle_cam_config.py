@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
-"""Tunable PlaceSuccessClassifier + PlaceEnv reset parameters -- single source
+"""Tunable PlaceSuccessClassifier + PlaceMiddleCamEnv reset parameters -- single source
 of truth.
 
 Scope: PLACE-ONLY tuning, edited directly here rather than exposed as CLI
-flags or env/task constructor kwargs -- same convention as pick_config.py
-(see that file's module docstring) and 1test_success_reward.py's own doc
-("edit those files to change behavior"). Five dataclasses:
+flags or env/task constructor kwargs -- edit those files to
+change behavior. Five dataclasses:
   * PlaceRewardConfig -- PlaceSuccessClassifier (F/T-based StatefulGRU) reward tuning.
   * VisionRewardConfig -- the pure-vision per-hole classifier (image_head.py's
     ImageSuccessPredictor), evaluated alongside PlaceRewardConfig for comparing
-    reward-model information sources -- see tests/1test_success_reward.py.
-  * PlaceResetConfig  -- PlaceEnv's reset-phase-1 contact-clearing step (see
-    envs/mmt_online_rl_place_env.py::PlaceEnv._reset_phase1()) -- a design
+    reward-model information sources.
+  * PlaceResetConfig  -- PlaceMiddleCamEnv's reset-phase-1 contact-clearing step (see
+    envs/mmt_online_rl_place_middle_cam_env.py::PlaceMiddleCamEnv._reset_phase1()) -- a design
     specific to place (no other task has this concept), so it lives here
     rather than in the shared MmtEnvConfig. NOTE: as of the arm_move_phases
     reset redesign, _reset_phase1() is no longer called automatically under
-    reset_mode="auto" (PlaceEnv.RESET_ARM_MOVE_PHASES's first phase, a
+    reset_mode="auto" (PlaceMiddleCamEnv.RESET_ARM_MOVE_PHASES's first phase, a
     compliant back-off move, now does that job server-side) -- phase1_mode
     only still matters if you call _reset_phase1() directly (e.g. debugging).
     reset_mode itself is unaffected: "manual" still skips all automation.
@@ -44,8 +43,7 @@ class PlaceRewardConfig:
     # formula as the env's _eef_target_T_chassis), via
     # `insertion_gru.py --train-final --use-pose --task place_middle`. In-sample offline
     # check at threshold 0.85 x 5 steps: 197 of 329 success steps fired, 2 false fires
-    # on 1,894 other steps. NOT YET VALIDATED LIVE on the real robot (next step:
-    # tests/1test_success_reward.py --task place_middle --mode log).
+    # on 1,894 other steps. NOT YET VALIDATED LIVE on the real robot.
     checkpoint_path: str | None = "data/place_middle/runs/stateful_gru_wrench_enc_20261016_193013/model_final.pt"
     device: str = "cpu"                  # torch device; reward is tiny, GPU stays JAX's
     # Whether checkpoint_path's StatefulGRU also takes the chassis-frame EEF
@@ -76,14 +74,14 @@ class PlaceRewardConfig:
     # ends, not restarted. 1.0s matches success_window's own 1s-at-5Hz scale.
     grace_period_seconds: float = 1.0
     # Visualization only (tests/live_success_reward.py's force/torque bars) --
-    # matches PlaceEnv's own MAX_FORCE_N/MAX_TORQUE_NM safety-latch thresholds, so
+    # matches PlaceMiddleCamEnv's own MAX_FORCE_N/MAX_TORQUE_NM safety-latch thresholds, so
     # "bar full" reads as "at the edge of the safety limit".
     force_max: float = 30.0              # |F| (N) that fills the force bar
     torque_max: float = 15.0             # |T| (N*m) that fills the torque bar
 
     # Opt-in geometric reward shaping -- blends a position+yaw distance-to-
     # jig-origin term into the classifier's own dense reward (see
-    # envs/mmt_online_rl_place_env.py::PlaceDistanceShapedReward for the
+    # envs/mmt_online_rl_place_middle_cam_env.py::PlaceDistanceShapedReward for the
     # exact equation/rationale: far from the target, the classifier's own
     # P(success) is close to flat/uninformative, since it's driven by
     # contact/wrench cues that only appear near/at insertion -- a geometric
@@ -137,9 +135,6 @@ class VisionRewardConfig:
     ImageSuccessPredictor) for place_middle_cam -- evaluated ALONGSIDE (not
     fused with) PlaceRewardConfig's F/T-based StatefulGRU reward above, for
     comparing different information sources as a reward model.
-    tests/1test_success_reward.py reads this automatically for
-    --task place_middle_cam (no --vision-run-dir flag needed; that flag
-    overrides this when explicitly passed).
 
     ``run_dir`` is produced by image_head.py's `train-final` subcommand:
         python src/ptr/rewards/place/image_head.py train-final \\
@@ -160,8 +155,7 @@ class VisionRewardConfig:
     # margin for mobile-base docking error; right-wrist is cropped TIGHT to
     # ONLY the red (hole-B) marker by design -- its apparent confidence on
     # hole A comes from a learned A/B correlation, not direct sight (see
-    # ImageSuccessPredictor's single-camera ablation view in
-    # tests/1test_success_reward.py's vision windows).
+    # ImageSuccessPredictor's single-camera ablation view).
     #
     # This is the canonical reference for re-running image_head.py's
     # `extract`/`cv`/`train-final` on this task (pass it as `--roi`) -- it is
@@ -203,12 +197,11 @@ class FusionRewardConfig:
     (rewards/place/vision_ft_attn_resnet.py). Hole A = left wrist (box 272, 134, 464, 326), hole B = right wrist (box 420, 220, 640, 512); camera, box and weights come from
     run_dir/config.json. The 2026-11-10 model (old jig; held-out hole A 98.0%, hole B 98.4%, whole task 99.0%) was replaced on 2026-11-18 by the new-jig retrained one, see ``run_dir`` below;
     about 20 ms per step on 4 CPU threads.
-    tests/1test_success_reward.py --task place_middle_cam builds this reward automatically. ``run_dir=None`` = no fusion reward (PlaceRewardConfig's F/T-only reward).
+    ``run_dir=None`` = no fusion reward (PlaceRewardConfig's F/T-only reward).
     """
     # Vision + F/T reward RETRAINED for the new jig table (2026-11-18): frozen ResNet18 layer3 tokens + the frozen attention of the NEW vision-only model + F/T, one model per hole, no pose. Trained on CPU
     # (exps/.../vision_color_cue/train_newjig_cpu.py) on the previous 31 augmented all-conditions demos + 14 new-jig demos (data/place_middle_cam/episodes/2026-11-18). Held-out new-jig episodes (evaluation_newjig
-    # 004, 006, 013): hole A 99.0%, hole B 90.1%, live rule (min >= 0.85 for 5 steps) trips 3-4 frames after the label, no false trips; old jig unchanged (99.5% / 98.7%). Checked live on the robot with
-    # tests/1test_success_reward.py. The sparse reward needs only this success detector. To go back, swap the ``run_dir`` lines (the F/T-only and the old-jig vision + F/T models stay below).
+    # 004, 006, 013): hole A 99.0%, hole B 90.1%, live rule (min >= 0.85 for 5 steps) trips 3-4 frames after the label, no false trips; old jig unchanged (99.5% / 98.7%). Checked live on the robot. The sparse reward needs only this success detector. To go back, swap the ``run_dir`` lines (the F/T-only and the old-jig vision + F/T models stay below).
     # 2026-11-27: fp8 = the same recipe retrained with 10 more demos that contain many false predictions (53 episodes; train_middle_extra_cpu.py). Hole A false positives are much lower live (tested on the robot); hole B
     # false positives on unseen poses are about the same as before (F/T + vision look alike at the false poses), so a human intervenes when the success prediction is wrong. Previous model: runs/fused_frozen_attn (the line below).
     run_dir: str | None = "data/new_jig_table/place_middle_cam/runs/fused_frozen_attn_20261127_fp8"
@@ -223,7 +216,7 @@ class FusionRewardConfig:
     success_window: int = 5              # consecutive steps (5 = 1 s @ 5 Hz)
     grace_period_seconds: float = 1.0    # output masked to 0 right after reset
     reward_mode: str = "sparse"          # "dense_mean" | "sparse". 2026-11-18: sparse = 1.0 on the step success trips (min(A, B) >= threshold for success_window steps), else 0.0 (was dense_mean)
-    # Visualization only (tests/1test_success_reward.py's force/torque bars).
+    # Visualization only (force/torque bars).
     force_max: float = 30.0
     torque_max: float = 6.0
 
@@ -239,12 +232,12 @@ FUSION_REWARD_DEFAULT = FusionRewardConfig()
 
 @dataclass(frozen=True)
 class PlaceResetConfig:
-    """PlaceEnv._reset_robot(): reach a valid episode-start state -- gripper/
+    """PlaceMiddleCamEnv._reset_robot(): reach a valid episode-start state -- gripper/
     object clear of contact, base+arm homed -- before each episode.
     """
     # -- Object-specific reset targets --------------------------------------
     # Named kFrame map annotations (mmt_zebase site's locations_map.json) the
-    # ONE-TIME base positioning (PlaceEnv.reset_base_to_start()) drives to:
+    # ONE-TIME base positioning (PlaceMiddleCamEnv.reset_base_to_start()) drives to:
     # first the coarse reset_approach_base_frame, then reset_final_base_frame
     # repeated NUM_FINAL_APPROACH_ATTEMPTS times in a row for precision (see
     # that method's own docstring for the empirical rationale -- a single
@@ -252,7 +245,7 @@ class PlaceResetConfig:
     reset_approach_base_frame: str = "middle_insertion_approach"
     reset_final_base_frame: str = "middle_insertion_init"
     # kObject map annotation for the part held in the gripper for the whole
-    # run (see mmt_online_rl_place_env.py's module docstring: engaged
+    # run (see mmt_online_rl_place_middle_cam_env.py's module docstring: engaged
     # manually once, before training starts).
     grasped_object_name: str = "middle_metal_object"
     # Demonstration file (under task_assets_path/demonstrations_yan) for the
@@ -269,7 +262,7 @@ class PlaceResetConfig:
     # tests/print_target_jig_pose.py while mobile_base_calibration_valid is
     # true (see that script's module docstring for why the Δ correction is
     # required, not a raw chassis_T_gripper_tip reading). This is the ground-
-    # truth reference mmt_online_rl_place_env.py's assemble_state()/
+    # truth reference mmt_online_rl_place_middle_cam_env.py's assemble_state()/
     # _within_state_range()/the distance-shaped reward all measure against.
     #
     # NOT the same as demonstration_name's own place_target.arm_tip_targets --
@@ -301,15 +294,15 @@ class PlaceResetConfig:
         0.6463, -0.3446, 0.9854, -3.10843, -0.00698, -1.67377)
 
     # "auto": run phase1_mode (below) to clear contact, then reset_base_arm()'s
-    #   automated home motion, then reset_settle_seconds -- PlaceEnv's normal,
-    #   semi-automated reset (see PlaceEnv._reset_robot()).
+    #   automated home motion, then reset_settle_seconds -- PlaceMiddleCamEnv's normal,
+    #   semi-automated reset (see PlaceMiddleCamEnv._reset_robot()).
     # "manual": skip ALL of the above -- the operator repositions the arm/base/
     #   object by hand (teleop) between episodes and confirms once ready, via
-    #   PlaceEnv._reset_manual(). Nothing here talks to mmt_zebase at all. Use
+    #   PlaceMiddleCamEnv._reset_manual(). Nothing here talks to mmt_zebase at all. Use
     #   before phase1's heuristic lift or reset_base_arm's automated homing are
     #   trusted on real hardware, or whenever full manual control is wanted.
     reset_mode: str = "auto"   # "auto" | "manual"
-    # PlaceEnv._reset_phase1(): get the gripper/object CLEAR of contact BEFORE
+    # PlaceMiddleCamEnv._reset_phase1(): get the gripper/object CLEAR of contact BEFORE
     # reset_base_arm()'s automated home motion runs -- that motion is a fixed,
     # planner-driven trajectory that does NOT know to back off along the
     # insertion axis first, so running it directly against live contact risks a
@@ -327,7 +320,7 @@ class PlaceResetConfig:
     # "heuristic" only -- PLACEHOLDER values, not yet tuned on real hardware.
     phase1_lift_distance: float = 0.08     # stop once moved this far (m), chassis frame
     phase1_lift_speed: float = 0.0625      # constant commanded lift speed (m/s) -- matches
-                                            # PlaceEnv's own MAX_SPEED (TELEOP_MAX_TRANSLATION_
+                                            # PlaceMiddleCamEnv's own MAX_SPEED (TELEOP_MAX_TRANSLATION_
                                             # VELOCITY * 0.5), same speed scale as a policy action
     phase1_max_duration: float = 10.0      # safety-cap duration (s) in case contact
                                             # resistance slows the actual displacement well
@@ -335,7 +328,7 @@ class PlaceResetConfig:
                                             # when the lift-distance stop is also set.
 
     # Fixed wait after the per-episode reset_base_arm() call in
-    # PlaceEnv._reset_robot() -- an override of cfg.online_rl_reset_wait_seconds
+    # PlaceMiddleCamEnv._reset_robot() -- an override of cfg.online_rl_reset_wait_seconds
     # (25s), which stays sized for the much heavier ONE-TIME full base+arm
     # reset_base_to_start(). RESET_ARM_MOVE_PHASES is arm-only with no base
     # motion, so it finishes faster -- empirically timed in loopback. No live
@@ -344,14 +337,14 @@ class PlaceResetConfig:
     # capture starting before the robot's actually done). Also read by offline
     # tools (e.g. generate_reward_replay_video.py) that simulate the training
     # loop's episode/reset segmentation over a continuous demo recording --
-    # kept here (not a local constant in mmt_online_rl_place_env.py) so both
+    # kept here (not a local constant in mmt_online_rl_place_middle_cam_env.py) so both
     # stay in sync automatically.
     # PLACEHOLDERS (2026-11-16), copied from place_large_cam_config.py so the env copy imports; NOT measured for the middle object on tzkmc0003.
     backoff_distance: float = 0.08    # m, stage 1 of the arm reset (2026-11-18: was 0.15 with the large-object four-stage reset)
     descent_distance: float = 0.13    # m, UNUSED since 2026-11-18 (the middle reset has no descent stage); kept so old code still reads it
     episode_reset_wait_seconds: float = 6.0   # 2026-11-18: 6 s (was 9 s); fixed wait, no completion signal -- raise it if the next episode starts before the arm stops
     # Fixed wait for a reset whose "demonstration" phase also requests mobile-
-    # base calibration (see mmt_online_rl_place_env.py::_arm_move_phases_for_reset())
+    # base calibration (see mmt_online_rl_place_middle_cam_env.py::_arm_move_phases_for_reset())
     # -- calibration adds a head sweep, a wait for a valid localization
     # estimate, looking at the fixture, settling, and a pose-estimation
     # request/response round trip BEFORE the demonstration move itself even
@@ -368,7 +361,7 @@ class PlaceResetConfig:
     # Whether the per-episode "demonstration" phase's mobile-base calibration
     # (see envs/mmt_online_rl_env.py::ArmMovePhase.perform_mobile_base_calibration)
     # runs every episode, or only once per base placement -- reused via
-    # mmt_zebase's process-wide cache (and PlaceEnv._base_calibration_pending
+    # mmt_zebase's process-wide cache (and PlaceMiddleCamEnv._base_calibration_pending
     # on this side) for every later episode. Only meaningful when
     # reset_mode == "auto". The mobile base is fixed for the whole online-RL
     # run (see reset_base_to_start()), so a single calibration right after
@@ -379,7 +372,7 @@ class PlaceResetConfig:
 
     # Domain-randomize the per-episode "demonstration" phase's final target
     # (see envs/mmt_online_rl_env.py::ArmMovePhase.target_bias and
-    # mmt_online_rl_place_env.py::_arm_move_phases_for_reset(), which draws
+    # mmt_online_rl_place_middle_cam_env.py::_arm_move_phases_for_reset(), which draws
     # the actual bias each reset via self.np_random -- same reproducible-
     # under-a-seed convention as MmtEnvConfig.random_base_reset). No-op
     # unless random_target_bias_reset and at least one range component below
@@ -403,7 +396,7 @@ class PlaceResetConfig:
     # 2026-11-18: x and y centers are 0 (x was -0.037 for the old jig position); z center is -0.02 m (chassis -Z = down): the new
     # demonstration ends 4 cm above the successful insertion pose, so every reset starts about 2 cm above it, plus the random x/y/yaw draw.
     # Earlier random draws (2026-10-13..14) used ranges x/y +-0.01 and yaw +-5 deg around this
-    # center. Measure the real start with tests/reset_robot.py --reset episode --iterations N.
+    # center.
     random_target_bias_xyz_center: tuple[float, float, float] = (0.0, 0.0, -0.02)   # 2026-11-18: z -2 cm (chassis -Z = down). The new demonstration ends 4 cm above the successful insertion pose, so the start is 2 cm above it.
     # radians, per-axis uniform in [-r, r] -- (roll, pitch, yaw), independently
     # settable. Unlike random_target_bias_xyz_range above, this is a GRIPPER-
@@ -472,7 +465,7 @@ RESET_DEFAULT = PlaceResetConfig()
 
 @dataclass(frozen=True)
 class PlaceStateRangeConfig:
-    """The per-step twist-safety box PlaceEnv._within_state_range() enforces, in the
+    """The per-step twist-safety box PlaceMiddleCamEnv._within_state_range() enforces, in the
     EEF-TARGET frame (lo <= predicted gripper-tip position <= hi, per axis; meters),
     plus the max orientation deviation. THE single definition: the env reads it, and so
     do the lightweight live viewers (tests/pose_action_viewer_while_learning.py) that
@@ -594,12 +587,12 @@ PROGRESS_REWARD_DEFAULT = ProgressRewardConfig()   # scale 0.5, mean of the last
 
 @dataclass(frozen=True)
 class ContactStateEncoderConfig:
-    """PlaceStateEncoder's contact-state TCN (envs/mmt_online_rl_place_env.py):
+    """PlaceStateEncoder's contact-state TCN (envs/mmt_online_rl_place_middle_cam_env.py):
     whether to warm-start from a pretrained rewards/place/contact_state_tcn.py
     checkpoint, and whether to freeze it during RL fine-tuning. Two
     independent knobs -- neither implies the other (e.g. a frozen
     from-scratch encoder is a valid, if unusual, ablation). Read directly by
-    envs/mmt_online_rl_place_env.py::PlaceStateEncoder -- no CLI flags, same
+    envs/mmt_online_rl_place_middle_cam_env.py::PlaceStateEncoder -- no CLI flags, same
     convention as PlaceRewardConfig/PlaceResetConfig above.
     """
     # Path to a contact_state_tcn.py train_final run dir (containing
@@ -735,7 +728,7 @@ TELEOP_VELOCITY_FRACTION = 0.2
 
 # mmt_zebase git tag holding the controller gains place_middle_cam is run with. Moving the tag is how
 # you deliberately accept new gains. The tag does not exist yet (2026-11-16: the gains are still being
-# tested with tests/task_gain_eval.py, which skips the check); create it when the test gains are final.
+# tested; the check is skipped); create it when the test gains are final.
 ZEBASE_GAINS_TAG = os.environ.get("PTR_ZEBASE_GAINS_TAG", "ptr-place_middle_cam-gains")
 _ZEBASE_GAIN_FILES = ("mmt/zebase/config/common/zzk_api_server.json",
                       "mmt/zebase/config/tzkmc/common/teleop.json")
@@ -850,7 +843,7 @@ class PlaceActionConfig:
     # Calibrated so the untrained policy's INITIAL mean Z-velocity roughly
     # matches this task's old "3D" fixed_downward_speed (-0.01 m/s), i.e.
     # solve tanh(z_bias_init) * MAX_SPEED = fixed_downward_speed for
-    # MAX_SPEED = 0.025 m/s (mmt_online_rl_place_env.py):
+    # MAX_SPEED = 0.025 m/s (mmt_online_rl_place_middle_cam_env.py):
     #   z_bias_init = arctanh(-0.01 / 0.025) = arctanh(-0.4) ~= -0.4236
     z_bias_init: float = -0.4236
 
@@ -878,7 +871,7 @@ ACTION_DEFAULT = PlaceActionConfig(mode="4D")
 class PlaceResidualConfig:
     """Bang-bang (constant-speed, NOT proportional) base/"attractor" policy
     for residual RL -- see training/mmt_online_rl_residual.py and
-    envs/mmt_online_rl_place_env.py::bang_bang_attractor_action, which reads
+    envs/mmt_online_rl_place_middle_cam_env.py::bang_bang_attractor_action, which reads
     this. "4D" mode only ([vx,vy,vz,yaw_rate] -- see PlaceActionConfig.mode).
 
     Direction: toward the jig/EEF-target frame's origin on EACH of x, y, z,

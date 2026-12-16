@@ -7,30 +7,28 @@ Companion to reward_viewer_while_learning.py (same design AND same drawing
 toolkit -- OpenCV, not matplotlib: this used to be a matplotlib/TkAgg viewer,
 but TkAgg needs the system `python3-tk` package, which isn't installed here
 and isn't a dependency this project otherwise needs -- see cv2, which every
-other live viewer in this file's family (reward_viewer_while_learning.py,
-tests/1test_success_reward.py's --mode live) already uses, so switching to it
+other live viewer in this file's family (reward_viewer_while_learning.py) already uses, so switching to it
 adds nothing new). This has NO robot/ZZK connection of its own and NEVER
-recomputes anything -- it only draws whatever PlaceEnv already computed and
+recomputes anything -- it only draws whatever PlaceSmallEnv already computed and
 published this tick, see
-envs/mmt_online_rl_place_env.py::_maybe_publish_pose_action_frame. That is
+envs/mmt_online_rl_place_small_env.py::_maybe_publish_pose_action_frame. That is
 what keeps the training process's 5 Hz control loop unaffected by rendering,
 no matter how slow, absent, or crashed this viewer is.
 
 Reuses reward_ipc's RewardVizPublisher/RewardVizSubscriber directly (a
 DIFFERENT socket address than the reward stream, see
-envs/mmt_online_rl_place_env.py::POSE_ACTION_VIZ_ADDRESS) -- those classes are
+envs/mmt_online_rl_place_small_env.py::POSE_ACTION_VIZ_ADDRESS) -- those classes are
 already fully generic (any picklable dict payload), not reward-specific in
 behavior, only in name.
 
-Enabled by default (PlaceEnv(visualize_pose_action=True), the default) -- no
+Enabled by default (PlaceSmallEnv(visualize_pose_action=True), the default) -- no
 config change needed on the training side to turn this viewer on. This viewer
 can be started before, during, or after the training process -- it blocks/
 retries the connection either way (see RewardVizSubscriber.recv()).
 
-Shows (same XyYawPanel as tests/7test_teleop_within_state_range.py -- that
-script's live, no-policy pre-check viewer for this SAME safety box):
+Shows:
   - Top-down (x, y) trail of the gripper-tip pose in EEF-TARGET frame (see
-    PlaceEnv.assemble_state's docstring for what that frame is and why), with
+    PlaceSmallEnv.assemble_state's docstring for what that frame is and why), with
     a reference RECTANGLE for x/y marking the position half of
     _within_state_range()'s safety box (per-axis lo/hi, so it can be
     asymmetric), relative to the eef-target frame's own origin
@@ -79,7 +77,7 @@ if str(_REPO_ROOT) not in sys.path:
 from src.ptr.rewards.reward_ipc import RewardVizSubscriber
 from src.ptr.tests._common import info, ok
 
-# Matches envs/mmt_online_rl_place_env.py::POSE_ACTION_VIZ_ADDRESS's default --
+# Matches envs/mmt_online_rl_place_small_env.py::POSE_ACTION_VIZ_ADDRESS's default --
 # duplicated here (a plain string constant, not imported) so this viewer never
 # needs to import the task module itself: that would pull in flax/jax/torch,
 # heavy dependencies a lightweight viewer process has no other reason to need.
@@ -134,9 +132,7 @@ def plot_half_range(lo, hi):
 
 class XyYawPanel:
     """Top-down (x, y) trail + yaw needle, drawn on a fixed PLOT_SIZE square
-    canvas. SAME panel as tests/7test_teleop_within_state_range.py's own
-    XyYawPanel (that script's live, no-policy pre-check viewer for this SAME
-    safety box) -- world (x, y) in meters, +x right/+y up (image rows increase
+    canvas. World (x, y) in meters, +x right/+y up (image rows increase
     downward, so y is negated on the way to pixel space) -> pixel (px, py),
     origin at the canvas center = DEMONSTRATED_CHASSIS_T_EEF_TARGET's own
     origin (identity orientation). Redrawn from scratch each tick
@@ -223,8 +219,7 @@ class XyYawPanel:
 class ZPanel:
     """Narrow side panel for z: the safety box's z lo..hi reference box relative to
     the eef-target frame's z=0 origin, with a horizontal line marking the CURRENT
-    z. SAME panel as tests/7test_teleop_within_state_range.py's own ZPanel --
-    uses the SAME vertical meters-per-pixel scale as XyYawPanel (same
+    z. Uses the SAME vertical meters-per-pixel scale as XyYawPanel (same
     PLOT_SIZE/MARGIN, same plot_half_range()), so this box's height
     is directly comparable to that panel's own reference square -- +z is up
     (pixel rows decrease), matching the XY panel's +y-up convention. Redrawn
@@ -282,7 +277,7 @@ def parse_args():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--address", default=DEFAULT_ADDRESS,
                    help="Unix socket the training process's pose/action publisher "
-                        "is listening on -- must match the running PlaceEnv's "
+                        "is listening on -- must match the running PlaceSmallEnv's "
                         "POSE_ACTION_VIZ_ADDRESS (default matches it).")
     p.add_argument("--task", default="place_small",
                    choices=["place_small", "place_middle", "place_large", "place_large_cam"],
@@ -310,7 +305,7 @@ def main():
          f"orientation +/-{np.degrees(orientation_range):.1f} deg "
          f"({'config' if args.state_range is None and args.orientation_range is None else 'config + CLI override'})")
     info(f"Connecting to pose/action viz publisher at {args.address} ...")
-    info("(blocks/retries until PlaceEnv(visualize_pose_action=True) is up -- "
+    info("(blocks/retries until PlaceSmallEnv(visualize_pose_action=True) is up -- "
          "start this viewer anytime.)")
     sub = RewardVizSubscriber(args.address)
 

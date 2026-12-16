@@ -12,8 +12,7 @@ never resets, so it can't reproduce two behaviors this replay needs:
     118-146): sustained success requires `success_window` CONSECUTIVE ticks
     with P(success) >= `success_prob_threshold` (config/<task>_config.py's
     PlaceRewardConfig -- the SAME dataclass PlaceSmallEnv builds its reward from,
-    read here too rather than re-exposed as new CLI flags, same convention as
-    tests/1test_success_reward.py).
+    read here too rather than re-exposed as new CLI flags).
   * A `grace_period_seconds` window after every reset() during which the
     model's OUTPUT is masked to 0.0 (place_success_classifier_state.py:
     193-198) -- the checkpoint's training data is dominated by post-reset
@@ -49,8 +48,7 @@ stays closed) can still render as several synthetic episodes -- just not from
 the immediate post-success back-off/recontact motion alone anymore.
 
 Frame drawing reuses rewards/reward_render.py::render_frame verbatim -- the
-SAME renderer tests/1test_success_reward.py's --mode live and
-tests/reward_viewer_while_learning.py use for live viewing -- so this offline
+SAME renderer tests/reward_viewer_while_learning.py uses for live viewing -- so this offline
 video looks pixel-identical to what you'd see watching training/eval live,
 plus the episode-tag/reset-countdown overlay this script adds on top.
 
@@ -95,7 +93,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[4]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.ptr.config import place_large_config, place_middle_config, place_small_config
+from src.ptr.config import place_small_config
 from src.ptr.rewards.place.insertion_gru import InsertionGruPredictor
 from src.ptr.rewards.reward_render import render_frame
 from src.ptr.rewards.video_utils import open_video_writer
@@ -115,8 +113,10 @@ class TickResult:
     reset_remaining_s: float = 0.0  # only meaningful when resetting=True
 
 
-def _load_episode(path: Path):
-    """rgb (T,H,W,3), twist (T,6), wrench (T,N,6), timestamps (T,) int64 ns --
+def _load_episode(path: Path, twist_source: str = "logged"):
+    """twist_source "pose_diff": the twist is the finite difference of chassis_T_tcp (classifier_common.pose_diff_twist), the input the pose_diff-trained
+    classifiers (e.g. the pooled F/T one) see in production; "logged" (default): the ripper's logged twist.
+    rgb (T,H,W,3), twist (T,6), wrench (T,N,6), timestamps (T,) int64 ns --
     the fields the ripper already computed in the gripper-tip/TCP frame
     (arm_action_without_compliance_tcp, wrench_at_TCP), same as
     generate_inference_video.py's own minimal loader."""
@@ -127,6 +127,9 @@ def _load_episode(path: Path):
     timestamps = data["timestamp"].astype(np.int64)
     if timestamps.ndim == 2:
         timestamps = timestamps.squeeze(axis=1)
+    if twist_source == "pose_diff":
+        from src.ptr.rewards.place.classifier_common import pose_diff_twist
+        twist = np.nan_to_num(pose_diff_twist(data["chassis_T_tcp"].astype(np.float64), timestamps).astype(np.float32))
     return rgb, twist, wrench, timestamps
 
 
@@ -137,6 +140,7 @@ def replay_with_episode_resets(
     timestamps: np.ndarray,
     reward_cfg: "place_config.PlaceRewardConfig",
     reset_wait_seconds: float,
+    single_episode: bool = False,
 ) -> List[TickResult]:
     """Replay one continuous raw recording through the trained checkpoint,
     splitting it into synthetic training-style episodes: sustained success
@@ -164,7 +168,11 @@ def replay_with_episode_resets(
     directly on the npz fields instead (same as generate_inference_video.py's
     run_offline_inference()).
     """
+    # single_episode (a PTR baseline insertion: one raw recording = ONE episode that ends at the first sustained success): no reset window, no
+    # suppression, no new synthetic episode. The success call is LATCHED: once the first sustained success is detected, every later tick shows
+    # success (the real episode would have ended there); the probability keeps its real value.
     T = twist.shape[0]
+    latched = False
     threshold = reward_cfg.success_prob_threshold
     window = reward_cfg.success_window
     grace_s = reward_cfg.grace_period_seconds
@@ -208,10 +216,15 @@ def replay_with_episode_resets(
         prob_history.append(prob)
         decided = (len(prob_history) == window
                    and all(p >= threshold for p in prob_history))
+        if single_episode:
+            if decided and not latched:
+                logger.info(f"  sustained success at frame {t} ({t + 1}/{T}) -- single-episode mode: shown as success from here to the end")
+            latched = latched or decided
+            decided = latched
         results.append(TickResult(frame_idx=t, episode_id=episode_id,
                                   probability=prob, decided=decided))
 
-        if decided:
+        if decided and not single_episode:
             logger.info(f"  episode {episode_id}: sustained success at frame {t} "
                        f"({t + 1}/{T}) -- suppressing evaluation for "
                        f"{reset_wait_seconds:.1f}s (real reset motion), playback continues")
@@ -255,6 +268,48 @@ def _apply_resetting_overlay(canvas: np.ndarray, remaining_seconds: float,
     return out
 
 
+def render_frame_16x9(rgb: np.ndarray, prob: float, decided: bool, wrench6, force_max: float, torque_max: float,
+                      threshold: float, t_seconds: float, size=(1280, 720), card_w: int = 400) -> np.ndarray:
+    """A ``size`` (16:9) frame for slides: the (cropped) camera image on the left with a thin red/green border, and on the right a card with the
+    SAME label / probability bar / force and torque bars as render_frame() (it is rendered by render_frame() on a blank image, then scaled to the
+    card). Aspect of the crop should be about (size[0] - card_w) : size[1]; the image is resized to fill its area."""
+    import cv2
+    from src.ptr.rewards.reward_render import GREEN_BGR, RED_BGR
+    W, H = size
+    border = GREEN_BGR if decided else RED_BGR
+    sb = 6
+    img_w = W - card_w
+    left = np.full((H, img_w, 3), border, dtype=np.uint8)
+    left[sb:H - sb, sb:img_w - sb] = cv2.resize(cv2.cvtColor(np.ascontiguousarray(rgb), cv2.COLOR_RGB2BGR), (img_w - 2 * sb, H - 2 * sb), interpolation=cv2.INTER_AREA)
+    cv2.putText(left, f"t = {t_seconds:5.1f} s", (24, H - 24), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 5, cv2.LINE_AA)
+    cv2.putText(left, f"t = {t_seconds:5.1f} s", (24, H - 24), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2, cv2.LINE_AA)
+    # card (own drawing, large text for slides): label, probability + bar with the threshold tick, force and torque
+    card = np.full((H, card_w, 3), (36, 36, 36), dtype=np.uint8)
+    card[:, :6] = border
+    def put(text, y, scale, colour, thick=2):
+        cv2.putText(card, text, (28, y), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thick + 3, cv2.LINE_AA)
+        cv2.putText(card, text, (28, y), cv2.FONT_HERSHEY_SIMPLEX, scale, colour, thick, cv2.LINE_AA)
+    put("SUCCESS" if decided else "no success", 90, 1.5 if decided else 1.2, GREEN_BGR if decided else (200, 200, 200), 3)
+    put("terminate" if decided else "keep inserting", 140, 0.9, (255, 255, 255), 2)
+    put("Success probability", 240, 0.8, (200, 200, 200), 2)
+    put(f"P = {prob:.2f}", 300, 1.3, GREEN_BGR if prob >= threshold else RED_BGR, 3)
+    x0, x1, y0, y1 = 28, card_w - 28, 330, 366
+    cv2.rectangle(card, (x0, y0), (x1, y1), (70, 70, 70), -1)
+    cv2.rectangle(card, (x0, y0), (x0 + int((x1 - x0) * float(np.clip(prob, 0, 1))), y1), GREEN_BGR if prob >= threshold else RED_BGR, -1)
+    tx = x0 + int((x1 - x0) * threshold)
+    cv2.line(card, (tx, y0 - 8), (tx, y1 + 8), (255, 255, 255), 3)
+    put(f"threshold {threshold:.2f}", 410, 0.7, (200, 200, 200), 2)
+    if wrench6 is not None:
+        f = float(np.linalg.norm(np.asarray(wrench6, np.float64)[:3])); tq = float(np.linalg.norm(np.asarray(wrench6, np.float64)[3:6]))
+        put("Force / torque", 500, 0.8, (200, 200, 200), 2)
+        for k, (name, val, mx, unit) in enumerate((("F", f, force_max, "N"), ("T", tq, torque_max, "Nm"))):
+            yy = 535 + k * 85
+            put(f"|{name}| = {val:5.1f} {unit}", yy + 30, 0.9, (255, 255, 255), 2)
+            cv2.rectangle(card, (x0, yy + 42), (x1, yy + 62), (70, 70, 70), -1)
+            cv2.rectangle(card, (x0, yy + 42), (x0 + int((x1 - x0) * float(np.clip(val / max(mx, 1e-9), 0, 1))), yy + 62), (230, 230, 230), -1)
+    return np.hstack([left, card])
+
+
 def generate_reward_replay_video(
     episode_path: Path,
     results: List[TickResult],
@@ -265,6 +320,7 @@ def generate_reward_replay_video(
     output_path: Path,
     fps: float = 5.0,
     codec: str = "mp4v",
+    layout: str = "default",
 ) -> Optional[Path]:
     """Write the MP4: one render_frame() call per replayed tick (identical
     look to the live viewers), continuous over the WHOLE raw recording --
@@ -285,6 +341,9 @@ def generate_reward_replay_video(
     def make_frame(t: int) -> np.ndarray:
         res = results[t]
         wrench6 = wrench[t][-1] if wrench.shape[1] > 0 else None
+        if layout == "16x9":
+            return render_frame_16x9(np.asarray(rgb[t]), res.probability, res.decided, wrench6, reward_cfg.force_max, reward_cfg.torque_max,
+                                     reward_cfg.success_prob_threshold, float(timestamps_s[t]))
         canvas = render_frame(
             np.asarray(rgb[t]), res.probability, res.decided, wrench6,
             "gripper_tip", reward_cfg.force_max, reward_cfg.torque_max,
@@ -336,12 +395,9 @@ def _expand_inputs(tokens: List[str]) -> List[Path]:
     return episodes
 
 
-# One config per place object; --task picks which one the replay reads its reward
-# settings (checkpoint, thresholds, reset wait) from.
+# --task picks which config the replay reads its reward settings (checkpoint, thresholds, reset wait) from.
 PLACE_CONFIGS = {
     "place_small": place_small_config,
-    "place_middle": place_middle_config,
-    "place_large": place_large_config,
 }
 
 
@@ -368,6 +424,19 @@ def _parse_args():
     p.add_argument("--output-dir", "-o", required=True, type=Path,
                    help="Output directory; each input is auto-named "
                         "<episode_stem>_reward_replay.mp4 inside it.")
+    p.add_argument("--twist-source", default="logged", choices=["logged", "pose_diff"],
+                   help="logged: the ripper's twist (default). pose_diff: finite difference of chassis_T_tcp, as the pooled F/T classifier is trained.")
+    p.add_argument("--single-episode", action="store_true",
+                   help="Treat each input file as ONE episode (a PTR baseline insertion): no simulated post-success reset, no RESETTING overlay, no second synthetic episode; "
+                        "the success call latches at the first sustained success and stays on to the end of the video.")
+    p.add_argument("--stop-after-success-seconds", type=float, default=None,
+                   help="End the video this many seconds after the first sustained success (the baseline would terminate there); default: play the whole recording.")
+    p.add_argument("--max-steps", type=int, default=0,
+                   help="Cut the video after this many steps (the baseline's fixed trajectory length); 0 = the whole recording.")
+    p.add_argument("--crop", type=int, nargs=4, default=None, metavar=("X0", "Y0", "X1", "Y1"),
+                   help="Crop the camera image to this pixel box (full-resolution x0 y0 x1 y1) before drawing, e.g. to focus on the object and the jig.")
+    p.add_argument("--layout", default="default", choices=["default", "16x9"],
+                   help="16x9: a 1280x720 frame for slides (cropped image on the left, label/probability/force bars in a card on the right); use with --crop of aspect about 880:720.")
     p.add_argument("--fps", type=float, default=5.0)
     p.add_argument("--codec", default="mp4v")
     p.add_argument("--reset-wait-seconds", type=float, default=None,
@@ -411,13 +480,25 @@ def main():
     for i, episode_path in enumerate(episodes, 1):
         logger.info(f"[{i}/{len(episodes)}] {episode_path.name}")
         try:
-            rgb, twist, wrench, timestamps = _load_episode(episode_path)
+            rgb, twist, wrench, timestamps = _load_episode(episode_path, args.twist_source)
             results = replay_with_episode_resets(
-                predictor, twist, wrench, timestamps, reward_cfg, reset_wait_seconds)
+                predictor, twist, wrench, timestamps, reward_cfg, reset_wait_seconds, args.single_episode)
+            if args.crop:
+                x0, y0, x1, y1 = args.crop
+                rgb = rgb[:, y0:y1, x0:x1]
+            keep = len(results)
+            if args.max_steps:
+                keep = min(keep, args.max_steps)
+            if args.stop_after_success_seconds is not None:
+                first = next((r.frame_idx for r in results if r.decided), None)
+                if first is not None:
+                    keep = min(keep, first + 1 + int(round(args.stop_after_success_seconds * args.fps)))
+            if keep < len(results):
+                results, rgb, wrench, timestamps = results[:keep], rgb[:keep], wrench[:keep], timestamps[:keep]
             output_path = args.output_dir / f"{episode_path.stem}_reward_replay.mp4"
             written = generate_reward_replay_video(
                 episode_path, results, rgb, wrench, timestamps, reward_cfg,
-                output_path, fps=args.fps, codec=args.codec,
+                output_path, fps=args.fps, codec=args.codec, layout=args.layout,
             )
             if written:
                 n_ok += 1

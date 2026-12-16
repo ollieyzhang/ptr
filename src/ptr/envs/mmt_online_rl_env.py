@@ -75,8 +75,7 @@ Open TODOs (see inline for details):
   7. Interventions (server-side): the env emits info["intervene_action"] when
      status["policy_interrupted"], recovering the human action via the task's
      ``normalize_action(env, status)`` (inverse of denormalize_action), which reads
-     the teleop-sourced samples in status["executed_parts_reference_motions"]
-     (see envs/mmt_online_rl_pick_env.py::normalize_action).
+     the teleop-sourced samples in status["executed_parts_reference_motions"].
   8. TODO[rl-agent] Learned gripper: if the action includes a gripper dim, emit
      ``info["grasp_penalty"]`` and switch the training factory to the hybrid agent.
   9. TODO[gym-env] obs_horizon > 1 stacking (today horizon is 1; hil-serl's
@@ -235,7 +234,14 @@ class ArmMovePhase:
       ``positive_direction``/``distance_meters`` are ignored.
       ``perform_mobile_base_calibration`` only applies to this phase type.
 
-    Any "manual_relative"/"demonstration" phase requires
+    * "absolute" -- move the gripper tip to ``absolute_target`` (a pose
+      ``[x, y, z, roll, pitch, yaw]`` in the CHASSIS frame, fixed-axis rpy), via
+      the same compliant ``HybridCartesianController`` as the other two. It needs
+      NO demonstration and applies no mobile-base correction: the caller gives
+      the pose in the current chassis frame (e.g. a seated pose it read earlier
+      plus a random offset). Needs mmt_zebase with the ``kAbsoluteMove`` phase.
+
+    Any "manual_relative"/"demonstration"/"absolute" phase requires
     ``MmtEnvConfig.grasped_object_name`` to be set (mmt_zebase only knows which
     arm/gripper tip to compliant-move via the attached grasped object -- see
     reset_base_arm()'s validation). A "demonstration" phase additionally
@@ -283,15 +289,16 @@ class ArmMovePhase:
     with no cross-coupling -- randomizing yaw does not perturb x/y/z. This
     caller decides the value; the default, all zeros, means no bias. Meant
     for domain-randomizing the reset's final target (e.g. a fresh draw each
-    episode) -- see ``mmt_online_rl_place_env.py`` for the one task that
+    episode) -- see ``mmt_online_rl_place_small_env.py`` for the one task that
     currently uses this.
     """
-    type: str = "planned"  # "planned" | "manual_relative" | "demonstration"
+    type: str = "planned"  # "planned" | "manual_relative" | "demonstration" | "absolute"
     axis: str = "x"        # "x" | "y" | "z" -- manual_relative only.
     positive_direction: bool = True   # manual_relative only.
     distance_meters: float = 0.0      # meters -- manual_relative only.
     perform_mobile_base_calibration: bool = False  # "demonstration" only.
     target_bias: tuple[float, ...] = (0.0,) * 6  # [x,y,z,roll,pitch,yaw] -- "demonstration" only.
+    absolute_target: tuple[float, ...] = (0.0,) * 6  # [x,y,z,roll,pitch,yaw] of the gripper tip in the CHASSIS frame -- "absolute" only.
 
 
 @dataclass
@@ -387,7 +394,7 @@ class MmtEnvConfig:
                                                      # reset_base_arm() call that needs to be
                                                      # quicker overrides wait_seconds= directly
                                                      # instead of changing this field (see
-                                                     # PlaceEnv.EPISODE_RESET_WAIT_SECONDS).
+                                                     # PlaceSmallEnv.EPISODE_RESET_WAIT_SECONDS).
     reset_base: bool = True   # drive the mobile base as part of reset_base_arm(). Turning this off
                               # (arm-only) also skips mmt_zebase's localization/voxel-map head sweep --
                               # the fast per-episode path once the base is already positioned.
@@ -429,7 +436,7 @@ class MmtEnvConfig:
     estimate_object_pose_on_reset: bool = False  # trigger one estimate after
                                                   # _randomize_base(); only tasks
                                                   # that use env.object_position
-                                                  # (e.g. PickEnv) need this.
+                                                  # need this.
     object_pose_estimate_poll_attempts: int = 20  # bounded retries waiting for
                                                    # object_pose_estimate_count
                                                    # to advance.
@@ -523,12 +530,11 @@ class MmtOnlineRlEnv(gym.Env):
         self._reset_ee_orientation = np.zeros(self.cfg.pose_dim - 3, np.float32)
         # Gripper-tip position [x,y,z] captured at reset(); a task whose goal is defined
         # relative to the episode-start pose (e.g. a fixed reach offset) reads this via
-        # reset_ee_position (see envs/mmt_online_rl_reach_env.py::assemble_state).
+        # reset_ee_position.
         self._reset_ee_position = np.zeros(3, np.float32)
         # Chassis-frame object position from the last successful on-demand pose
         # estimate (see _estimate_object_pose()); None until one succeeds. A
-        # task reads this (falling back to its own default) in assemble_state,
-        # e.g. envs/mmt_online_rl_pick_env.py.
+        # task reads this (falling back to its own default) in assemble_state.
         self.object_position: np.ndarray | None = None
         # Last value self.reward() returned this tick -- read by _compute_terminated()
         # (always called right after reward() in every task's step(), see this
@@ -590,7 +596,7 @@ class MmtOnlineRlEnv(gym.Env):
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         """Not implemented on the base class -- see the class docstring's "task
-        extension interface". Every task env (e.g. ReachEnv, PickEnv) defines its own
+        extension interface". Every task env defines its own
         reset(), even when it ends up identical to another task's, so a new task env
         that forgets to define one fails loudly here instead of silently inheriting
         behavior nobody consciously chose for it.
@@ -601,11 +607,11 @@ class MmtOnlineRlEnv(gym.Env):
         status via self._poll_status(); freezes reset_ee_orientation/reset_ee_position
         and the workspace box via self._set_relative_workspace(); resets reward_fn;
         and returns the assembled observation via self._assemble_state(structured)
-        (or a task-specific equivalent). See ReachEnv.reset() for a worked example.
+        (or a task-specific equivalent).
         """
         raise NotImplementedError(
-            "reset() must be implemented by a task-specific env (e.g. ReachEnv, "
-            "PickEnv) -- see this method's docstring for the primitives to compose "
+            "reset() must be implemented by a task-specific env "
+            "-- see this method's docstring for the primitives to compose "
             "it from.")
 
     def _set_relative_workspace(self) -> None:
@@ -693,8 +699,7 @@ class MmtOnlineRlEnv(gym.Env):
         Unlike :meth:`_estimate_object_pose`'s own "a perception miss is not fatal"
         default (silently keep the previous/stand-in ``object_position``), a task
         that enables this flag needs a REAL object position -- state assembly is
-        typically EE position RELATIVE TO the object (see
-        ``envs/mmt_online_rl_pick_env.py::assemble_state``), so continuing on a stale
+        typically EE position RELATIVE TO the object), so continuing on a stale
         or fake ``object_position`` would just feed the policy garbage. Raise on
         either failure mode: the estimate request never getting a response at all
         (server/estimator not running), or a response that says no part was found.
@@ -760,10 +765,8 @@ class MmtOnlineRlEnv(gym.Env):
     ) -> None:
         """Reset the robot to a fixed, known base pose + arm posture via mmt_zebase's
         ``PtrTaskOnlineRl`` task, over the ZZK API
-        (``zzk_client.send_online_rl_reset_command``) -- the same one-shot command
-        ``src/ptr/tests/reset_robot.py`` used to send standalone; this supersedes that
-        script for use inside :meth:`_reset_robot` (the script itself is now a thin
-        wrapper around this method).
+        (``zzk_client.send_online_rl_reset_command``) -- the same one-shot command,
+        for use inside :meth:`_reset_robot`.
 
         Drives the mobile base to ``reset_base_pose_named_frame`` (a kFrame
         annotation in the site's ``locations_map.json`` -- its final heading, e.g.
@@ -785,18 +788,17 @@ class MmtOnlineRlEnv(gym.Env):
         ``cfg.reset_base``/``cfg.reset_arm``/``cfg.arm_move_phases``/
         ``cfg.online_rl_reset_wait_seconds``) when left ``None`` -- pass one
         explicitly for a ONE-OFF call that differs from the env's normal
-        per-episode reset, without mutating ``self.cfg`` itself. E.g. both
-        ``ReachPoseEnv.reset_base_to_start()`` and
-        ``PlaceEnv.reset_base_to_start()`` call this twice, ONCE before their
+        per-episode reset, without mutating ``self.cfg`` itself. E.g.
+        ``PlaceSmallEnv.reset_base_to_start()`` calls this twice, ONCE before its
         online RL loop starts (not per episode), to position the base through
         a two-stage full base+arm move then a closer base-only move --
         overriding ``arm_move_phases=()`` on both calls so a task whose
         per-episode ``cfg.arm_move_phases`` is a compliant/demonstration
-        sequence (e.g. ``PlaceEnv``) still gets a plain collision-free planned
+        sequence (e.g. ``PlaceSmallEnv``) still gets a plain collision-free planned
         move here, not its per-episode sequence (which would also be invalid
         outside that per-episode context -- a "demonstration" phase requires
         ``reset_base=False``, which this base-positioning call is not).
-        ``wait_seconds`` is the other override actually used: ``PlaceEnv``'s
+        ``wait_seconds`` is the other override actually used: ``PlaceSmallEnv``'s
         per-episode call (see its ``_reset_robot()``) overrides it much
         shorter than ``cfg.online_rl_reset_wait_seconds`` (which stays sized
         for the ONE-TIME full base+arm ``reset_base_to_start()``), since the
@@ -884,6 +886,7 @@ class MmtOnlineRlEnv(gym.Env):
             "planned": "PLANNED_MOVE",
             "manual_relative": "MANUAL_RELATIVE_MOVE",
             "demonstration": "DEMONSTRATION_MOVE",
+            "absolute": "ABSOLUTE_MOVE",
         }
         _AXIS_ATTR = {"x": "X", "y": "Y", "z": "Z"}
         _NO_TARGET_BIAS = (0.0,) * 6
@@ -905,6 +908,10 @@ class MmtOnlineRlEnv(gym.Env):
                 raise ValueError(
                     "reset_base_arm(): target_bias must have exactly 6 elements "
                     f"([x,y,z,roll,pitch,yaw]), got {len(phase.target_bias)}.")
+            if len(phase.absolute_target) != 6:
+                raise ValueError(
+                    "reset_base_arm(): absolute_target must have exactly 6 elements "
+                    f"([x,y,z,roll,pitch,yaw]), got {len(phase.absolute_target)}.")
             if tuple(phase.target_bias) != _NO_TARGET_BIAS and phase.type != "demonstration":
                 raise ValueError(
                     "reset_base_arm(): target_bias is only meaningful on a "
@@ -917,7 +924,8 @@ class MmtOnlineRlEnv(gym.Env):
                 manual_move_positive_direction=phase.positive_direction,
                 manual_move_distance_meters=phase.distance_meters,
                 perform_mobile_base_calibration=phase.perform_mobile_base_calibration,
-                demonstration_move_target_bias=tuple(phase.target_bias)))
+                demonstration_move_target_bias=tuple(phase.target_bias),
+                absolute_move_target=tuple(phase.absolute_target)))
 
         payload = {
             "reset_posture_name": reset_posture_name,
@@ -982,7 +990,7 @@ class MmtOnlineRlEnv(gym.Env):
         """Trigger one on-demand metal-parts absolute pose estimate
         (``zzk_client.send_object_pose_estimate_command``) and, on success,
         cache the chassis-frame position into ``self.object_position`` for a
-        task's ``assemble_state`` to read (see ``envs/mmt_online_rl_pick_env.py``).
+        task's ``assemble_state`` to read.
 
         Unlike :meth:`reset_base_arm`, this has a real completion signal:
         ``status["object_pose_estimate_count"]`` increments on every response
@@ -991,7 +999,7 @@ class MmtOnlineRlEnv(gym.Env):
         Bounded by ``cfg.object_pose_estimate_poll_attempts`` -- a perception
         miss is not fatal to the episode, it just leaves ``object_position``
         at whatever it was before (a task should have its own fallback for
-        the very first call, see ``mmt_online_rl_pick_env.OBJECT_POSITION``).
+        the very first call).
 
         Chassis frame is safe to cache as-is (no reprojection needed) only
         because this is always re-triggered fresh after any base motion --
@@ -1291,16 +1299,15 @@ class MmtOnlineRlEnv(gym.Env):
         rate via self._sleep_to_control_rate(), reads the next observation via
         self._read_observation(), computes reward/termination via self.reward()/
         self._compute_terminated(), and surfaces a server-side intervention as
-        info["intervene_action"] when self._status["policy_interrupted"]. See
-        ReachEnv.step() for a worked example.
+        info["intervene_action"] when self._status["policy_interrupted"].
 
         TODO[rl-agent]: a learned-gripper task's step() should also set
         info["grasp_penalty"] and use the hybrid SAC agent
         (include_grasp_penalty=True) in training.
         """
         raise NotImplementedError(
-            "step() must be implemented by a task-specific env (e.g. ReachEnv, "
-            "PickEnv) -- see this method's docstring for the primitives to compose "
+            "step() must be implemented by a task-specific env "
+            "-- see this method's docstring for the primitives to compose "
             "it from.")
 
     def close(self):
@@ -1339,8 +1346,7 @@ class MmtOnlineRlEnv(gym.Env):
         Split out of :meth:`_read_observation` so :meth:`reset` can update per-episode
         anchors (``_reset_ee_orientation``/``_reset_ee_position``, ``reward_fn.reset()``)
         from the fresh status BEFORE assembling the state that may reference them (e.g.
-        a reach task's goal-relative-to-reset-pose state, see
-        ``envs/mmt_online_rl_reach_env.py::assemble_state``) -- otherwise the very first
+        a reach task's goal-relative-to-reset-pose state) -- otherwise the very first
         observation of each episode would assemble against the PREVIOUS episode's
         anchors.
         """
@@ -1706,7 +1712,7 @@ class MmtOnlineRlEnv(gym.Env):
     @property
     def reset_ee_position(self) -> np.ndarray:
         """Gripper-tip position ``[x,y,z]`` captured at the last reset(). A task whose
-        goal is defined relative to the episode-start pose (e.g. ReachEnv's fixed
+        goal is defined relative to the episode-start pose (e.g. a fixed
         offset from wherever the arm happens to be at reset) reads this instead of a
         fixed absolute chassis-frame point."""
         return self._reset_ee_position
@@ -1798,6 +1804,43 @@ class MmtOnlineRlEnv(gym.Env):
                 terminated = False
         self._maybe_publish_render_frame(status, terminated)
         return terminated
+
+    def observe(self) -> dict:
+        """READ-ONLY tick for baselines driven by mmt_zebase's own state machine.
+
+        Does what :meth:`step` does for the reward side -- poll one status, run the
+        success classifier on it (advancing its recurrent state by exactly one tick),
+        sleep the rest of the control period -- but sends NO command to the robot, so
+        it cannot disturb whatever the state machine is executing. Use it after
+        :meth:`reset` while a separate task (e.g. the PTR task started from the
+        mmt_zebase Task window) moves the arm.
+
+        Returns a plain dict: ``timestamp`` (robot-clock ns of the status),
+        ``wall_time``, ``reward``, ``success_probability`` (None if the reward
+        function has none), ``terminated`` (the classifier's is_success) and ``status``
+        (the raw receive_status() dict, for logging extra fields). In fake_env mode
+        everything is None/0.
+        """
+        step_start = time.time()
+        self._poll_status()
+        status = self._status
+        reward = self.reward(status, None)
+        probability = None
+        if self.reward_fn is not None and status is not None:
+            try:
+                probability = float(self.reward_fn.success_probability(status))
+            except NotImplementedError:
+                probability = None
+        terminated = self._compute_terminated(status)
+        self._sleep_to_control_rate(step_start)
+        return {
+            "timestamp": None if status is None else status.get("timestamp"),
+            "wall_time": time.time(),
+            "reward": reward,
+            "success_probability": probability,
+            "terminated": terminated,
+            "status": status,
+        }
 
     def _maybe_publish_render_frame(self, status: dict | None, terminated: bool) -> None:
         """If ``cfg.render_reward``, publish this tick's camera frame + wrench +

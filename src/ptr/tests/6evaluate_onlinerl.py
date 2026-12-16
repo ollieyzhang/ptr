@@ -2,20 +2,19 @@
 """
 Evaluate a trained online-RL checkpoint (deterministic rollout) -- for video recording.
 
-Loads the SAC agent checkpoint saved by ``4test_onlinerl_loop.py`` (its
+Loads the SAC agent checkpoint saved by ``training/mmt_online_rl.py`` (its
 ``outputs/onlinerl_loop_<task>_<timestamp>_agent/`` dir) and runs it against the REAL
 ``MmtOnlineRlEnv`` (loopback or real robot) with NO learning, NO random exploration,
 and -- by default -- NO stochastic action sampling: just the trained policy's mean
 action each step (pass ``--stochastic`` to sample instead).
 
-This script does NOT capture video itself. Same convention as
-``1test_success_reward.py``/``2test_command_sending.py``: it prints and saves a
+This script does NOT capture video itself. It prints and saves a
 wall-clock ``started_wall_time`` anchor so a SEPARATELY recorded video (phone,
 webcam, or the mmt_zebase visualizer's screen) can be lined up against this run's
 CSV afterward -- e.g. to jump straight to the timestamp where an episode's `reward`
 column hits 1.0 (success).
 
-Prereqs (loopback): same as 4test_onlinerl_loop.py -- start the loopback sim +
+Prereqs (loopback): start the loopback sim +
 zzk_api_server first.
 
 Usage:
@@ -57,7 +56,7 @@ def find_latest_checkpoint(task_name):
     if not matches:
         raise SystemExit(
             f"No onlinerl_loop_{task_name}_*_agent/ checkpoint found in {_OUTPUTS_DIR}. "
-            f"Pass --checkpoint_path explicitly, or run 4test_onlinerl_loop.py first.")
+            f"Pass --checkpoint_path explicitly, or train a checkpoint first (training/mmt_online_rl.py).")
     return matches[-1]
 
 

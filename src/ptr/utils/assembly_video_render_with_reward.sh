@@ -31,8 +31,7 @@ trap 'conda deactivate' EXIT
 #     all read from config/place_small_config.py, the SAME dataclass PlaceSmallEnv
 #     itself is built from) replayed over the raw recording, rendered with
 #     rewards/reward_render.py's render_frame -- the SAME overlay
-#     tests/1test_success_reward.py --mode live and
-#     tests/reward_viewer_while_learning.py draw live.
+#     tests/reward_viewer_while_learning.py draws live.
 #
 # The five stages (each one just drives an existing tool):
 #   1. Show    logsets on the robot            -> show_log_list.sh
@@ -435,10 +434,10 @@ fi
 banner "Stage 5/5 · Render reward-replay videos"
 require_file "$REWARD_VIDEO_SCRIPT"
 # The reward config (checkpoint, thresholds, reset wait) follows the data dir:
-# data/place_large -> config/place_large_config.py, etc. (place_small if unrecognized).
+# data/place_small -> config/place_small_config.py (place_small if unrecognized).
 REPLAY_TASK="$(basename -- "$DATA_DIR")"
 case "$REPLAY_TASK" in
-  place_small|place_middle|place_large) ;;
+  place_small) ;;
   *) REPLAY_TASK="place_small" ;;
 esac
 echo "  Reward cfg   : config/${REPLAY_TASK}_config.py   (from DATA_DIR=$(basename -- "$DATA_DIR"))"
@@ -476,7 +475,7 @@ else
   echo "  Reset wait   : (default) config/${REPLAY_TASK}_config.py's"
   echo "                 PlaceResetConfig.episode_reset_wait_seconds"
 fi
-EDIT_SPEC=( "REPLAY_TASK|reward cfg object (place_small|place_middle|place_large)"
+EDIT_SPEC=( "REPLAY_TASK|reward cfg object (place_small)"
             "CHECKPOINT|checkpoint .pt (blank = <task>_config.py default)"
             "RAW_EPISODES_DIR|raw episode dir"
             "VIDEO_DIR|video output dir"

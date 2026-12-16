@@ -8,7 +8,7 @@
 #   no leading "/"-> matches anywhere in the tree (e.g. __pycache__/).
 #
 # To stop a folder being shipped to the robot, add a line here (anchored form
-# recommended, e.g. "/notebooks/"). See tutorial.md for details.
+# recommended, e.g. "/notebooks/"). See the ptr_doc documentation for details.
 # =============================================================================
 
 # --- Large / offline-only data & docs (not needed to run on the robot) -------
@@ -25,27 +25,13 @@
 # --- Imitation-learning part: not deployed for now (simulation-tested only, helpers untested). --------------------
 # These "-" lines must stay ABOVE the "+ /src/ptr/exps/..." rules below: rsync uses the first matching rule.
 /src/ptr/training/mmt_online_il*.py
-/src/ptr/training/il_s3_utils/
 /src/ptr/training/il_outputs/
-/src/ptr/tests/test_mmt_online_il.py
-/src/ptr/exps/il_pusht_check/
 /libs/diffusion_policy/
-
-# --- Offline experiment scripts / results: ship ONLY the python and bash scripts (some run on the robot, e.g. the
-# compliant-gain replay); every other file in exps/ (data, results, logs, figures, notes) stays offline. -------
-+ /src/ptr/exps/
-+ /src/ptr/exps/*.py
-+ /src/ptr/exps/*.sh
-+ /src/ptr/exps/**/
-+ /src/ptr/exps/**/*.py
-+ /src/ptr/exps/**/*.sh
-- /src/ptr/exps/**
 
 # --- Offline-only libraries (training / eval / log tooling) ------------------
 # Only list libs the ONLINE runtime does NOT import. Keep any runtime lib.
-# (As of now src/ imports nothing from libs/ at runtime; the only reference is a
-#  lazy offline-prep import in src/ptr/rewards/utils.py.)
-/libs/insertion_detection/
+# libs/hil-serl is a RUNTIME lib (pyproject.toml installs serl_launcher and agentlace from it): do NOT exclude it.
+# libs/diffusion_policy is imported only by the offline imitation-learning code (excluded above).
 /libs/ptr_tools/
 # mmt_ansible: machine-install material (Ubuntu ISO, NVIDIA driver, kernel .deb files; ~2.7 GB), not run on the robot.
 /libs/mmt_ansible/
