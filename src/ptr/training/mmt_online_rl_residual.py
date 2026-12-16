@@ -37,7 +37,7 @@ ONLY behavioral differences from a plain mmt_online_rl.py run:
      pull every step, so stacking both would just eat into the residual's
      effective range right at the start of training.
 
-Only "place" defines a base_policy_fn today -- this refuses to run for any
+Only the place tasks define a base_policy_fn today -- this refuses to run for any
 other --task.
 
 CAUTION: any --demo_path pickle collected under a PLAIN (non-residual) run
@@ -48,16 +48,16 @@ intervention relabeling avoids for LIVE interventions. Start with an empty
 demo buffer (no --demo_path) unless you've converted an existing one.
 
 Usage: identical to mmt_online_rl.py otherwise --actor / --learner /
---single_process, --task place --robot ... etc. Always pass an explicit
+--single_process, --task place_small --robot ... etc. Always pass an explicit
 --checkpoint_path distinct from any plain (non-residual) place run -- the
 stored replay/demo buffer actions and the agent's action semantics are
 fundamentally different (residual vs. absolute), so they can never be mixed
 or resumed into each other.
 
     uv run python src/ptr/training/mmt_online_rl_residual.py --learner \\
-        --task place --checkpoint_path src/ptr/training/outputs/place_residual_v1
+        --task place_small --checkpoint_path src/ptr/training/outputs/place_residual_v1
     uv run python src/ptr/training/mmt_online_rl_residual.py --actor \\
-        --ip <learner_ip> --task place --robot tzkm0004 \\
+        --ip <learner_ip> --task place_small --robot tzkm0004 \\
         --checkpoint_path src/ptr/training/outputs/place_residual_v1
 """
 import functools

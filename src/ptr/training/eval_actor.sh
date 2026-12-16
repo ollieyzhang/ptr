@@ -30,14 +30,16 @@
 #                           just silently execute the wrong behavior, see
 #                           mmt_online_rl_eval.py's own module docstring).
 #   --no_viewers            Skip both live viewers (e.g. no display available).
+#   --gains_tag TAG         mmt_zebase git tag the controller-gains check compares the checkout with
+#                           (exported as PTR_ZEBASE_GAINS_TAG; default: unset = the task config's own tag).
 #
 # Examples:
-#   # plain place checkpoint, real robot, default 10 deterministic episodes
-#   ./eval_actor.sh src/ptr/training/outputs/place_v6 --task place --robot tzkm0004
+#   # plain place_small checkpoint, real robot, default 10 deterministic episodes
+#   ./eval_actor.sh src/ptr/training/outputs/place_small_v6 --task place_small --robot tzkm0004
 #
-#   # residual place checkpoint's best_checkpoint/, real robot, 20 episodes
+#   # residual place_small checkpoint's best_checkpoint/, real robot, 20 episodes
 #   ./eval_actor.sh src/ptr/training/outputs/place_small_residual_20260923v8.1/best_checkpoint \
-#       --task place --robot tzkm0004 \
+#       --task place_small --robot tzkm0004 \
 #       --eval_script src/ptr/training/mmt_online_rl_residual_eval.py -- --episodes 20
 set -euo pipefail
 
@@ -52,6 +54,7 @@ EVAL_SCRIPT="src/ptr/training/mmt_online_rl_eval.py"
 TASK=""
 ROBOT=""
 DO_VIEWERS=true
+GAINS_TAG=""
 EXTRA_ARGS=()
 
 while [ $# -gt 0 ]; do
@@ -60,6 +63,7 @@ while [ $# -gt 0 ]; do
         --task) TASK="$2"; shift 2 ;;
         --robot) ROBOT="$2"; shift 2 ;;
         --no_viewers) DO_VIEWERS=false; shift ;;
+        --gains_tag) GAINS_TAG="$2"; shift 2 ;;
         --) shift; EXTRA_ARGS=("$@"); break ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
@@ -105,7 +109,11 @@ trap cleanup EXIT INT TERM
 # 2. Reward viewer (background, own window) -- needs --task to pick the right
 #    success_prob_threshold for its probability bar's green/red split.
 if $DO_VIEWERS; then
-    uv run python src/ptr/tests/pose_action_viewer_while_learning.py &
+    POSE_VIEWER_TASK_ARGS=()
+    case "$TASK" in   # the pose viewer draws the task's own safety box (its --task choices)
+        place_small|place_middle_cam|place_large_cam) POSE_VIEWER_TASK_ARGS=(--task "$TASK") ;;
+    esac
+    uv run python src/ptr/tests/pose_action_viewer_while_learning.py "${POSE_VIEWER_TASK_ARGS[@]}" &
     PIDS+=($!)
     echo "[eval_actor] pose/action viewer started (pid $!)"
 
@@ -117,6 +125,10 @@ fi
 # 3. Eval process (FOREGROUND) -- this script blocks here; Ctrl+C (or the
 #    eval process finishing on its own after --episodes) triggers the trap
 #    above, stopping both viewers too.
+if [ -n "$GAINS_TAG" ]; then
+    export PTR_ZEBASE_GAINS_TAG="$GAINS_TAG"
+    echo "[eval_actor] gains tag       -> $GAINS_TAG"
+fi
 echo "[eval_actor] starting eval..."
 uv run python "$EVAL_SCRIPT" --task "$TASK" --robot "$ROBOT" \
     --checkpoint_path "$CKPT_REL" "${EXTRA_ARGS[@]}"

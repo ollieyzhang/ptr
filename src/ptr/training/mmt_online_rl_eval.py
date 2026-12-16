@@ -33,12 +33,12 @@ won't error (identical param shapes either way), it'll just silently
 execute the wrong behavior.
 
 Usage:
-    uv run python src/ptr/training/mmt_online_rl_eval.py --task place \\
+    uv run python src/ptr/training/mmt_online_rl_eval.py --task place_small \\
         --checkpoint_path src/ptr/training/outputs/place_small_20260908v3.1 \\
         --robot loopback --episodes 10
 
     # sample instead of the policy's deterministic mean, on a real robot:
-    uv run python src/ptr/training/mmt_online_rl_eval.py --task place \\
+    uv run python src/ptr/training/mmt_online_rl_eval.py --task place_small \\
         --checkpoint_path src/ptr/training/outputs/place_small_20260908v3.1 \\
         --robot tzkm0004 --stochastic --episodes 20
 

@@ -22,7 +22,7 @@
 #
 # Usage: pass the same args you'd give mmt_online_rl_eval.py (--checkpoint_path
 # is REQUIRED, same as that script), e.g.:
-#   src/ptr/tests/record_eval.sh --task place \
+#   src/ptr/tests/record_eval.sh --task place_small \
 #       --checkpoint_path src/ptr/training/outputs/place_small_20260908v3.1 \
 #       --robot loopback --episodes 10
 #

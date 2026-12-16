@@ -67,11 +67,8 @@ from src.ptr.rewards.place.image_features import (
 # for the shared pose_in_eef_target_frame logic itself).
 _TASK_CONFIGS = {
     "place_small": "src.ptr.config.place_small_config",
-    "place_middle": "src.ptr.config.place_middle_config",
     "place_middle_cam": "src.ptr.config.place_middle_cam_config",
-    "place_large": "src.ptr.config.place_large_config",
     "place_large_cam": "src.ptr.config.place_large_cam_config",
-    "place_small_cam": "src.ptr.config.place_small_cam_config",
 }
 POSE_DIM = 6
 

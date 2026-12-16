@@ -19,14 +19,14 @@ before RecordEpisodeStatistics, so the restored agent's actions are
 correctly interpreted as residuals on top of the base/attractor policy,
 exactly matching how they were trained.
 
-Only "place" defines a base_policy_fn today -- this refuses to run for any
+Only the place tasks define a base_policy_fn today -- this refuses to run for any
 other --task (same guard as mmt_online_rl_residual.py).
 
-Usage: identical to mmt_online_rl_eval.py otherwise --task place
+Usage: identical to mmt_online_rl_eval.py otherwise --task place_small
 --checkpoint_path <a checkpoint produced by mmt_online_rl_residual.py>
 --robot ... --episodes ...
 
-    uv run python src/ptr/training/mmt_online_rl_residual_eval.py --task place \\
+    uv run python src/ptr/training/mmt_online_rl_residual_eval.py --task place_small \\
         --checkpoint_path src/ptr/training/outputs/place_residual_v1 \\
         --robot loopback --episodes 10
 """

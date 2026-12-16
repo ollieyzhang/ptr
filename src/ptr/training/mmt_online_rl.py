@@ -198,7 +198,8 @@ flags.DEFINE_boolean(
     "RewardVizPublisher; never blocks the actor's control loop). No-op for --learner "
     "(fake_env=True, no robot/camera to publish).")
 # task selection: loads src/ptr/config/<task>_config.py (env_config + make_reward + hyperparams)
-flags.DEFINE_string("task", "pick", "Task name -> src/ptr/config/<task>_config.py.")
+flags.DEFINE_string("task", None, "REQUIRED. Task name: place_small, place_middle_cam or place_large_cam "
+                    "(-> src/ptr/config/<task>_config.py and src/ptr/envs/mmt_online_rl_<task>_env.py).")
 # RL hyperparameters (hil-serl DefaultTrainingConfig defaults)
 flags.DEFINE_integer("batch_size", 256, "RLPD batch size (half online + half demo).")
 flags.DEFINE_integer("cta_ratio", 2, "Critic updates per learner step.")
@@ -1249,6 +1250,9 @@ def load_task_and_apply_hyperparams(task_name):
 
     Returns (module, task_cls)."""
     import importlib
+    valid_tasks = ("place_small", "place_middle_cam", "place_large_cam")
+    if task_name not in valid_tasks:
+        raise SystemExit(f"--task is required and must be one of {valid_tasks} (got {task_name!r}).")
     module = importlib.import_module(f"src.ptr.envs.mmt_online_rl_{task_name}_env")
     cls_name = "".join(word.capitalize() for word in task_name.split("_")) + "Env"
     if not hasattr(module, cls_name):

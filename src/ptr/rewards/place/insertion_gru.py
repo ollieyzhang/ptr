@@ -724,11 +724,8 @@ def _parse_args() -> argparse.Namespace:
 
 _TASK_CONFIGS = {
     "place_small": "src.ptr.config.place_small_config",
-    "place_middle": "src.ptr.config.place_middle_config",
     "place_middle_cam": "src.ptr.config.place_middle_cam_config",
-    "place_large": "src.ptr.config.place_large_config",
     "place_large_cam": "src.ptr.config.place_large_cam_config",
-    "place_small_cam": "src.ptr.config.place_small_cam_config",
 }
 
 
@@ -742,7 +739,7 @@ def main() -> None:
     train_kwargs = dict(epochs=args.epochs, lr=args.lr, seed=args.seed, device=torch.device(args.device))
     if args.use_pose:
         if not args.task:
-            raise SystemExit("--use-pose requires --task (place_small/place_middle/place_large)")
+            raise SystemExit("--use-pose requires --task (place_small/place_middle_cam/place_large_cam)")
         train_kwargs.update(task=args.task,
                             demonstrated_chassis_t_eef_target=_demonstrated_target(args.task))
     if args.per_hole and not args.train_final:

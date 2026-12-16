@@ -47,21 +47,21 @@ mmt_online_rl_eval.py (no wrapper, no special eval script needed) -- unlike a
 residual-trained checkpoint, which needs mmt_online_rl_residual_eval.py
 forever.
 
-Only "place" defines a base_policy_fn today -- this refuses to run for any
+Only the place tasks define a base_policy_fn today -- this refuses to run for any
 other --task, same guard as mmt_online_rl_residual.py.
 
 Usage: identical to mmt_online_rl.py otherwise --actor / --learner /
---single_process, --task place --robot ... etc. Always pass an explicit
+--single_process, --task place_small --robot ... etc. Always pass an explicit
 --checkpoint_path distinct from any other run for this task -- while the
 FINAL checkpoint here is a standalone policy, buffers/checkpoints saved
 DURING a jump-start run still reflect this run's own particular decay
 schedule and are not meaningfully comparable to a plain or residual run's.
 
     uv run python src/ptr/training/mmt_online_rl_jumpstart.py --learner \\
-        --task place --checkpoint_path src/ptr/training/outputs/place_jumpstart_v1
+        --task place_small --checkpoint_path src/ptr/training/outputs/place_small_jumpstart_v1
     uv run python src/ptr/training/mmt_online_rl_jumpstart.py --actor \\
-        --ip <learner_ip> --task place --robot tzkm0004 \\
-        --checkpoint_path src/ptr/training/outputs/place_jumpstart_v1 \\
+        --ip <learner_ip> --task place_small --robot tzkm0004 \\
+        --checkpoint_path src/ptr/training/outputs/place_small_jumpstart_v1 \\
         --jsrl_p0 0.9 --jsrl_decay_steps 5000
 """
 import functools

@@ -29,13 +29,16 @@
 #                          --checkpoint_path).
 #   --ip HOST              Learner PC's IP/hostname (default: yan-pc.local).
 #   --no_viewers           Skip both live viewers (e.g. no display available).
+#   --gains_tag TAG        mmt_zebase git tag the controller-gains check compares the checkout with
+#                          (exported as PTR_ZEBASE_GAINS_TAG; default: unset = the task config's own tag).
+#                          E.g. on tzkm0004: --gains_tag ptr-place_middle-gains-tzkm0004
 #
 # Examples:
-#   # plain place run, real robot
-#   ./run_actor.sh src/ptr/training/outputs/place_v6 --task place --robot tzkm0004
+#   # plain place_small run, real robot
+#   ./run_actor.sh src/ptr/training/outputs/place_small_v6 --task place_small --robot tzkm0004
 #
-#   # residual place run, real robot
-#   ./run_actor.sh src/ptr/training/outputs/place_residual_v2 --task place --robot tzkm0004 \
+#   # residual place_small run, real robot
+#   ./run_actor.sh src/ptr/training/outputs/place_small_residual_v2 --task place_small --robot tzkm0004 \
 #       --train_script src/ptr/training/mmt_online_rl_residual.py -- --actor_max_steps 100000
 set -euo pipefail
 
@@ -51,6 +54,7 @@ TASK=""
 ROBOT=""
 IP="yan-pc.local"
 DO_VIEWERS=true
+GAINS_TAG=""
 EXTRA_ARGS=()
 
 while [ $# -gt 0 ]; do
@@ -60,6 +64,7 @@ while [ $# -gt 0 ]; do
         --robot) ROBOT="$2"; shift 2 ;;
         --ip) IP="$2"; shift 2 ;;
         --no_viewers) DO_VIEWERS=false; shift ;;
+        --gains_tag) GAINS_TAG="$2"; shift 2 ;;
         --) shift; EXTRA_ARGS=("$@"); break ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
@@ -107,7 +112,7 @@ trap cleanup EXIT INT TERM
 if $DO_VIEWERS; then
     POSE_VIEWER_TASK_ARGS=()
     case "$TASK" in   # the pose viewer draws the task's own safety box (its --task choices)
-        place_small|place_middle|place_large|place_large_cam) POSE_VIEWER_TASK_ARGS=(--task "$TASK") ;;
+        place_small|place_middle_cam|place_large_cam) POSE_VIEWER_TASK_ARGS=(--task "$TASK") ;;
     esac
     uv run python src/ptr/tests/pose_action_viewer_while_learning.py "${POSE_VIEWER_TASK_ARGS[@]}" &
     PIDS+=($!)
@@ -121,6 +126,10 @@ fi
 # 3. Actor training process (FOREGROUND) -- this script blocks here; Ctrl+C
 #    (or the actor exiting on its own, e.g. --actor_max_steps) triggers the
 #    trap above, stopping both viewers too.
+if [ -n "$GAINS_TAG" ]; then
+    export PTR_ZEBASE_GAINS_TAG="$GAINS_TAG"
+    echo "[run_actor] gains tag       -> $GAINS_TAG"
+fi
 echo "[run_actor] starting actor..."
 uv run python "$TRAIN_SCRIPT" --actor --ip "$IP" --task "$TASK" --robot "$ROBOT" \
     --checkpoint_path "$CKPT_REL" "${EXTRA_ARGS[@]}"

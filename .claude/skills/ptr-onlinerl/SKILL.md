@@ -29,7 +29,7 @@ If a path, host or name below does not match what you see in the repo, trust the
 | `src/ptr/training/` | Entry points: `mmt_online_rl.py` (SAC/RLPD actor+learner), `mmt_online_rl_jumpstart.py` (Jump-Start RL), `mmt_online_rl_eval.py`, `mmt_online_rl_reward_labeling.py`; launchers `run_learner.sh`, `run_actor.sh`, `eval_actor.sh`; imitation learning `mmt_online_il*.py` |
 | `src/ptr/tests/` | Smoke tests and live viewers (`reward_viewer_while_learning.py`, `pose_action_viewer_while_learning.py`, `plot_onlinerl_loop*.py`) |
 | `src/ptr/utils/` | Reward-labeling and log-download helper scripts |
-| `src/mmt/` | Robot-side deploy/run scripts (`deploy_to_mmt_robot.sh`, `run_online_rl.sh`, `deploy_exclude.txt`) |
+| `src/mmt/` | Robot-side deploy/run scripts (`deploy_to_mmt_robot.sh`, `deploy_exclude.txt`) |
 | `libs/hil-serl/` | HIL-SERL (`serl_launcher`, `agentlace`), installed from this folder by `pyproject.toml` |
 | `libs/diffusion_policy/` | Submodule used only by the imitation-learning code (`mmt_online_il_dp.py`) |
 
@@ -63,7 +63,7 @@ Use the `onlinerl` branch of `mmt_zebase` and check out the **tag** for the expe
 
 (These names are the original ptr tags; the `onlinerl` branch carries them. If `git tag` shows something different,
 trust it.) The `place_middle_cam` and `place_large_cam` configs define `ZEBASE_GAINS_TAG` (override with `PTR_ZEBASE_GAINS_TAG`,
-or `run_learner.sh --gains_tag TAG`) and a `check_zebase_gains` check that compares the mmt_zebase checkout with that
+or `--gains_tag TAG` on `run_learner.sh`, `run_actor.sh` and `eval_actor.sh`; **on tzkm0004 pass the tzkm0004 tag**, e.g. `ptr-place_middle-gains-tzkm0004`) and a `check_zebase_gains` check that compares the mmt_zebase checkout with that
 tag. `place_small` has no such check, so for it make sure the right tag is checked out yourself.
 Point ptr at the checkout with `ZEBASE_ROOT=/path/to/mmt_zebase`. **If the check reports a mismatch, stop and fix the
 checkout; do not silence it with `PTR_SKIP_ZEBASE_GAINS_CHECK=1` unless you are debugging.**
@@ -104,9 +104,8 @@ Fetch tags with `git fetch --tags --force` if a tag looks stale.
      Jump-Start RL. Extra flags go after `--` (e.g. `--actor_max_steps`).
    - **The script defaults (learner host `yan-pc.local`, robot host `tzkm0004.local`, robot user and repo root) belong to
      the original author's setup; pass `--ip`, `--remote_host`, `--remote_user`, `--remote_repo_root` for yours.**
-   - **Always pass `--task` explicitly.** Some script usage text still says `--task place`, and `mmt_online_rl.py`
-     still defaults `--task` to `pick`, which is not in this release. The valid names are the config names
-     (`place_small`, `place_middle_cam`, `place_large_cam`).
+   - **`--task` is required** and must be a config name (`place_small`, `place_middle_cam`, `place_large_cam`);
+     `mmt_online_rl.py` stops with a clear error otherwise.
 3. **Evaluate a checkpoint** (single process on the robot PC, no learner):
    `src/ptr/training/eval_actor.sh <ckpt_dir> --task <task> --robot <robot> -- --episodes N`.
 4. **Demonstrations / reward labeling**: see `ptr_doc` and `src/ptr/utils/` (`reward_labeling_phase.sh`,

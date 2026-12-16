@@ -27,7 +27,7 @@ set -euo pipefail
 #   src/ptr/utils/reward_labeling_phase.sh --robot tzkmc0003 [options]
 # Options (env var of the same name in CAPS also works):
 #   --robot NAME        robot profile in src/ptr/config/robots.yaml          (REQUIRED)
-#   --task NAME         place_small | place_middle | place_large             (place_large)
+#   --task NAME         place_small | place_middle_cam | place_large_cam    (place_small)
 #   --steps N           actor steps in the phase                             (5000)
 #   --guide-prob P      constant probability the guide takes over a step     (0.8)
 #   --reward MODE       current | none  (keep or switch off the classifier)  (current)
@@ -48,7 +48,7 @@ OUT_ROOT="$PROJECT_ROOT/src/ptr/training/outputs"
 ENTRY="src/ptr/training/mmt_online_rl_reward_labeling.py"
 
 ROBOT="${ROBOT:-}"
-TASK="${TASK:-place_large}"
+TASK="${TASK:-place_small}"
 STEPS="${STEPS:-5000}"
 GUIDE_PROB="${GUIDE_PROB:-0.8}"
 REWARD="${REWARD:-current}"
@@ -85,8 +85,8 @@ if [[ -z "$ROBOT" ]]; then
   echo "       always name the robot you are on, e.g. --robot tzkmc0003)." >&2
   exit 2
 fi
-case "$TASK" in place_small|place_middle|place_large) ;; *)
-  echo "ERROR: --task must be place_small, place_middle or place_large (got '$TASK')." >&2; exit 2 ;;
+case "$TASK" in place_small|place_middle_cam|place_large_cam) ;; *)
+  echo "ERROR: --task must be place_small, place_middle_cam or place_large_cam (got '$TASK')." >&2; exit 2 ;;
 esac
 case "$REWARD" in current|none) ;; *)
   echo "ERROR: --reward must be 'current' or 'none' (got '$REWARD')." >&2; exit 2 ;;
@@ -94,7 +94,7 @@ esac
 [[ "$STEPS" =~ ^[0-9]+$ && "$STEPS" -gt 0 ]] || { echo "ERROR: --steps must be a positive integer." >&2; exit 2; }
 [[ "$GUIDE_PROB" =~ ^(0(\.[0-9]+)?|1(\.0+)?)$ ]] || { echo "ERROR: --guide-prob must be in [0, 1]." >&2; exit 2; }
 
-# --- run folder: place_large_labeling_<date>r<N> (starts with <task>_, N auto-increments) ---
+# --- run folder: place_small_labeling_<date>r<N> (starts with <task>_, N auto-increments) ---
 if [[ -z "$RUN_NAME" ]]; then
   stamp="$(date +%Y%m%d)"; n=1
   while [[ -e "$OUT_ROOT/${TASK}_labeling_${stamp}r${n}" ]]; do n=$((n + 1)); done

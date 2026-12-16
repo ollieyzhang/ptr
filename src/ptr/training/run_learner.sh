@@ -41,12 +41,12 @@
 #                            --gains_tag ptr-place_large_cam-gains-test
 #
 # Examples:
-#   # plain place run
-#   ./run_learner.sh src/ptr/training/outputs/place_v6 -- --task place
+#   # plain place_small run
+#   ./run_learner.sh src/ptr/training/outputs/place_small_v6 -- --task place_small
 #
-#   # residual place run
-#   ./run_learner.sh src/ptr/training/outputs/place_residual_v2 \
-#       --train_script src/ptr/training/mmt_online_rl_residual.py -- --task place
+#   # residual place_small run
+#   ./run_learner.sh src/ptr/training/outputs/place_small_residual_v2 \
+#       --train_script src/ptr/training/mmt_online_rl_residual.py -- --task place_small
 set -euo pipefail
 
 if [ $# -lt 1 ]; then

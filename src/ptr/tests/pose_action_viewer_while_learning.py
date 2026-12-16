@@ -54,8 +54,8 @@ the config (it reads it once at startup).
     training process, not separate position/orientation flags).
 
 Usage:
-    uv run python src/ptr/tests/pose_action_viewer_while_learning.py --task place_large
-    uv run python src/ptr/tests/pose_action_viewer_while_learning.py --task place_large \
+    uv run python src/ptr/tests/pose_action_viewer_while_learning.py --task place_large_cam
+    uv run python src/ptr/tests/pose_action_viewer_while_learning.py --task place_large_cam \
         --address /tmp/my_run_pose_action.sock --trail 200
     # --state_range R (symmetric +-R cube) / --orientation_range RAD override the config.
 """
@@ -280,7 +280,7 @@ def parse_args():
                         "is listening on -- must match the running PlaceSmallEnv's "
                         "POSE_ACTION_VIZ_ADDRESS (default matches it).")
     p.add_argument("--task", default="place_small",
-                   choices=["place_small", "place_middle", "place_large", "place_large_cam"],
+                   choices=["place_small", "place_middle_cam", "place_large_cam"],
                    help="Which task's config to read the safety box (position lo/hi per "
                         "axis, orientation range) from: "
                         "src/ptr/config/<task>_config.py::STATE_RANGE_DEFAULT -- must "
