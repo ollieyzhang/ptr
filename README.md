@@ -1,188 +1,81 @@
-# `ptr`
+# ptr
 
-A robot-learning codebase for **car-part assembly** on real-world robots. It unifies
-three learning paradigms behind one set of shared building blocks:
+Online reinforcement learning on real robots for car-part assembly. `ptr` trains a policy **on the robot** with
+HIL-SERL (SAC/RLPD, Jump-Start RL, human interventions through a SpaceMouse) on the TRI MMT_Zebase mobile manipulators.
+It also holds a diffusion-policy imitation-learning pipeline.
 
-- **Offline imitation** — behavior cloning, ACT, diffusion policies from demonstrations.
-- **Interactive imitation** — human-in-the-loop correction (HG-DAgger / IWR).
-- **Online reinforcement learning** — sample-efficient RL (SAC / RLPD) with human interventions.
+The maintained recipes are three **place** tasks, on the robots `tzkm0004` and `tzkmc0003`:
 
-The codebase is organized so that **agents, encoders, rewards, and the robot interface are
-independent modules that compose**. This lets the project grow gracefully along two axes
-without restructuring:
+| Task | What it does | ptr tag | mmt_zebase tag (robot gains) |
+|---|---|---|---|
+| `place_small` | insert the small metal part, no camera | `place_small-v9` | `ptr-place_small-v9` |
+| `place_middle_cam` | insert the middle part, F/T + camera reward | `place_middle_cam_ftvisionfrozen_posenorm` | `ptr-place_middle_cam-gains` (tzkm0004: `ptr-place_middle-gains-tzkm0004`) |
+| `place_large_cam` | insert the large part (two holes), F/T + camera reward | `place_large_cam_posenorm` | `ptr-place_large_cam-gains` (tzkm0004: `ptr-place_large-gains-tzkm0004`) |
 
-- **Representation:** state-based → vision-based → VLA.
-- **Hardware:** a single Kinova arm → dual-arm → the full dual-arm mobile-manipulation platform.
+`ptr` drives the robot through [`mmt_zebase`](https://github.shared-services.aws.tri.global/yan-zhang/mmt_zebase) (branch
+`onlinerl`) over its ZZK API. The controller gains are part of the experiment: **check out the mmt_zebase tag that matches
+the ptr tag you reproduce.** The camera tasks verify this at start-up and refuse to run on a mismatch.
 
-`ptr` drives real hardware through [`mmt_zebase`](../mmt_zebase) (TRI's robot stack), which
-provides the interfaces to collect demonstrations, read robot state, and send commands.
-`mmt_zebase` is **not** an RL environment — `ptr` owns the gym wrapper, the reset routine, and
-the reward function on top of it.
+## Documentation
 
----
+The full guide is in the **ptr_doc** site: `<ptr_doc URL: to be filled in>`, section "Online RL with ptr". It covers
+setup, the matching mmt_zebase stack, robot profiles, the files that are not in git, the tasks and tags, running,
+evaluating, retraining reward models and troubleshooting.
 
-## Design principles
+If you use [Claude Code](https://claude.com/claude-code), open this repo and ask it how to get started: the skill
+`.claude/skills/ptr-onlinerl/SKILL.md` walks through the same material.
 
-1. **One shared core, thin training loops.** Offline IL, interactive IL, and online RL differ
-   only in *where data comes from* and *what loss runs*. They share the same env, data schema,
-   encoders, buffers, reward, robot client, and teleop.
-2. **Agents are pluggable.** Every policy — BC, RLPD, or a future VLA — implements one common
-   interface. Training loops and environments never branch on agent type.
-3. **Encoders are a dependency, not part of an agent.** Going vision-based means picking an
-   encoder by config; the agent code does not change.
-4. **Reward is a first-class module.** Success/reward functions (force-based, image, VLM) are
-   trained and versioned independently of any policy.
-5. **`mmt_zebase` lives behind one seam.** Only the `robot/` module imports it. Everything above
-   is hardware-agnostic, and a fake env lets the whole stack run with no hardware.
-6. **One data schema is the glue.** A single transition/episode format lets all modules stay
-   independent.
+## Quick start
 
----
+```sh
+git clone --recurse-submodules <this repo> ptr && cd ptr
+uv sync --extra gpu          # learner PC; use --extra cpu on the robot PC (exactly one)
 
-## Repository layout
+# learner PC (starts the learner, a log sync from the robot, and a live plot)
+src/ptr/training/run_learner.sh src/ptr/training/outputs/<run> \
+    --remote_host <robot>.local --remote_user <user> --remote_repo_root <ptr path on the robot> \
+    -- --task place_middle_cam
 
-```
-ptr/
-├── pyproject.toml                  # installable package: `pip install -e .`
-├── src/ptr/                        # the main package (see "Modules" below)
-├── scripts/                        # thin CLI entrypoints (see "Scripts" below)
-├── libs/                           # vendored read-only references
-│   ├── hil-serl/                   # JAX reference for the RL recipe
-│   └── insertion_detection/        # PyTorch force/proprio success detector (StatefulGRU)
-├── sim/                            # Isaac Sim / loopback-sim configs for hardware-free dev
-├── notebooks/                      # exploration & analysis
-└── data/                           # recorded demos, labeled episodes, classifier checkpoints
+# robot PC (starts two live viewers, then the actor)
+src/ptr/training/run_actor.sh src/ptr/training/outputs/<run> \
+    --task place_middle_cam --robot tzkmc0003 --ip <learner host>
+
+# evaluate a checkpoint on the robot PC
+src/ptr/training/eval_actor.sh <checkpoint dir> --task place_middle_cam --robot tzkmc0003 -- --episodes 10
 ```
 
----
+Before the first real run:
 
-## Modules (`src/ptr/`)
+- Always pass `--task` (`place_small`, `place_middle_cam`, `place_large_cam`) and `--robot` (`tzkm0004`, `tzkmc0003`,
+  `loopback`). Some usage texts still say `--task place`, and `src/ptr/config/robots.yaml` defaults to the **real** robot.
+- Adjust the machine-specific defaults: the learner host (`yan-pc.local`), the robot host, user and repo path in the
+  launchers, and `zzk_api_client_path` in `robots.yaml`.
+- Run the loopback smoke test first. Loopback is kinematic (no contact), so it checks the plumbing only.
+- Reward and encoder models, site maps and demonstrations are **not in git**; see the guide for the list.
 
-### `agents/` — learning policies
-Pluggable policies, all implementing one interface in `base.py`
-(`act(obs) -> action`, `update(batch) -> info`).
+These commands move real robots. Stay at the robot with the e-stop in reach, and never skip the gains check.
 
-| Path | Corresponds to |
+## Layout
+
+| Path | Contents |
 |---|---|
-| `agents/base.py` | The `Agent` / `Policy` interface every agent implements. |
-| `agents/imitation/` | Offline imitation: `bc.py`, `act.py`, `diffusion_policy.py`. |
-| `agents/interactive/` | Interactive imitation: `hg_dagger.py`, `iwr.py` (intervention-weighted). |
-| `agents/rl/` | Online RL: `sac.py`, `sac_hybrid.py` (discrete gripper), `rlpd.py`. |
-| `agents/vla/` | *(future)* wrap a pretrained VLM/VLA backbone. |
+| `src/ptr/config/` | per-task configs (`place_*_config.py`), `robot_config.py`, `robots.yaml` (robot profiles) |
+| `src/ptr/envs/` | gym environments over the ZZK API (`mmt_online_rl_env.py` base, one env per task) |
+| `src/ptr/rewards/` | reward interface and the place-task success classifiers (F/T, vision, fused) and their training scripts |
+| `src/ptr/training/` | `mmt_online_rl.py` (SAC/RLPD actor and learner), `..._jumpstart.py`, `..._eval.py`, `..._reward_labeling.py`, the launchers `run_learner.sh`, `run_actor.sh`, `eval_actor.sh`, and the imitation-learning scripts `mmt_online_il*.py` |
+| `src/ptr/tests/` | live viewers (reward, pose/action, loop plots) and `record_eval.sh` |
+| `src/ptr/utils/` | log download, reward-labeling and reward-model training pipelines |
+| `src/mmt/` | `deploy_to_mmt_robot.sh` and its exclude list |
+| `libs/hil-serl/` | submodule: `serl_launcher` and `agentlace` |
+| `libs/diffusion_policy/` | submodule: used only by the imitation-learning code |
 
-### `encoders/` — shared representation
-Perception modules used **by** agents; swapped by config.
+## Requirements
 
-| Path | Corresponds to |
-|---|---|
-| `encoders/base.py` | `Encoder` interface: `(obs) -> latent`. |
-| `encoders/image/` | Image encoders: `resnet.py`, `vit.py`, pretrained loaders, spatial pooling, augmentations. |
-| `encoders/proprio.py` | Proprioceptive / force-torque state encoders. |
-| `encoders/backbones/` | *(future)* VLM/VLA feature extractors shared with `agents/vla/`. |
-
-### `rewards/` — reward & success functions (first-class)
-Trained and versioned independently of any policy; exposed to the env via a wrapper.
-
-| Path | Corresponds to |
-|---|---|
-| `rewards/base.py` | `RewardFn` interface: `predict(obs \| episode) -> reward / probability`. |
-| `rewards/force_classifier.py` | Dense per-step reward from force/proprio; wraps `libs/insertion_detection` (StatefulGRU). |
-| `rewards/image_classifier.py` | Learned binary success classifier from camera views. |
-| `rewards/vlm_judge.py` | VLM-based episode-level success judge (uses `scripts/success_classifier/vlm_prompt.md`). |
-| `rewards/training/` | Recipes to train the above classifiers from labeled data. |
-
-### `robot/` — the `mmt_zebase` boundary
-The **only** module that imports `mmt_zebase`. Scales single → dual → mobile by config.
-
-| Path | Corresponds to |
-|---|---|
-| `robot/client.py` | `RobotClient` protocol: `read_state()`, `send_command()`. |
-| `robot/zebase_client.py` | Concrete implementation over `mmt_zebase` interfaces. |
-| `robot/embodiment.py` | Platform description: arms (1\|2), gripper, base (fixed\|mobile), head. |
-| `robot/spaces.py` | Observation/action spaces **derived** from the embodiment. |
-
-### `envs/` — gym tasks
-Gym environments built on top of `robot/`; tasks change more often than the driver.
-
-| Path | Corresponds to |
-|---|---|
-| `envs/assembly_env.py` | `gym.Env` whose `reset()` / `step()` go through a `RobotClient`. |
-| `envs/reset.py` | Reset routine: move-to-home + fixture/part randomization (owned by `ptr`). |
-| `envs/fake_env.py` | No-hardware env for development, CI, and the RL learner node. |
-| `envs/wrappers/` | `relative_frame.py`, `quat2euler.py`, `obs_flatten.py`, `chunking.py`, `reward_wrapper.py`, `intervention.py`, `gripper_penalty.py`. |
-
-### `data/` — the shared contract
-| Path | Corresponds to |
-|---|---|
-| `data/schema.py` | `Transition` / `Episode` format: state, images, action, reward, done, and an optional `language_instruction` (forward-compatible with VLA). |
-| `data/replay_buffer.py` | Online + memory-efficient (frame-stacking) replay buffers. |
-| `data/dataset.py` | Offline trajectory dataset and demonstration loading. |
-
-### `collection/` — demonstration & label recording
-Feeds both `rewards/training` and the imitation agents.
-
-| Path | Corresponds to |
-|---|---|
-| `collection/teleop.py` | Teleoperation input (spacemouse/gamepad, or bridge to `mmt_zebase` teleop) → actions. |
-| `collection/record.py` | Record episodes in the `data/schema.py` format; label success/fail. |
-
-### `training/` — loops & entrypoints
-| Path | Corresponds to |
-|---|---|
-| `training/train_imitation.py` | Offline imitation training loop. |
-| `training/train_interactive.py` | Interactive imitation (HG-DAgger / IWR) loop. |
-| `training/train_rl.py` | Online RL training (RLPD); orchestrates the actor/learner split. |
-| `training/actor.py`, `training/learner.py` | Shared distributed actor and learner loops for online RL. |
-
-### `configs/` — experiment registry
-| Path | Corresponds to |
-|---|---|
-| `configs/base.py` | `DefaultConfig` defaults shared across tasks. |
-| `configs/registry.py` | `CONFIG_MAPPING`: experiment name → config class. |
-| `configs/tasks/<task>/config.py` | Per-task config: agent, encoder, reward, embodiment, image/proprio keys. |
-
-### `utils/` — shared utilities
-Logging (Weights & Biases), checkpointing, timers.
-
----
-
-## Scripts (`scripts/`)
-
-Thin CLI wrappers around `src/ptr/training` and `src/ptr/rewards`. The directory names match
-the project's existing scaffolding.
-
-| Path | Corresponds to |
-|---|---|
-| `scripts/offline_mimic/train_bc.py` | Launch offline imitation → `ptr.training.train_imitation`. |
-| `scripts/interactive_mimic/train_dagger.py` | Launch interactive imitation → `ptr.training.train_interactive`. |
-| `scripts/online_reinforce/train_rlpd.py` | Launch online RL → `ptr.training.train_rl`. |
-| `scripts/online_reinforce/reward/rl_reward.py` | Reward source wiring for the online RL loop. |
-| `scripts/success_classifier/train_classifier.py` | Train a success/reward classifier → `ptr.rewards.training`. |
-| `scripts/success_classifier/vlm_prompt.md` | VLM evaluation prompt for image-based success detection. |
-| `scripts/collect_demos.py` | Collect teleoperated demonstrations → `ptr.collection`. |
-
----
-
-## Relationship to `mmt_zebase`
-
-`mmt_zebase` provides the real-world robot interfaces `ptr` depends on:
-
-- **Read state** — robot status: camera RGB-D, joint positions, gripper state, force/torque (wrench).
-- **Send command** — end-effector deltas + gripper (and, later, base/head) commands.
-- **Collect demonstrations** — teleoperation tooling used during data collection.
-
-`ptr` supplies what `mmt_zebase` does **not**:
-
-- A **gym environment** (`envs/assembly_env.py`) over the robot interface.
-- A **reset** routine (`envs/reset.py`).
-- A **reward / success** signal (`rewards/`).
-
-This boundary is confined to `robot/`, so the rest of the codebase stays hardware-agnostic and
-runs against `envs/fake_env.py` with no robot attached.
-
----
+Python 3.10 (exactly), [uv](https://docs.astral.sh/uv/), and for the robot side a built `mmt_zebase`
+(`bazelisk`, not a bare `bazel`). The robot PC has no internet; the guide describes the offline install.
 
 ## Status
 
-Early scaffolding. Module names and script paths above are the planned layout; implementation
-is in progress.
+Written for the handover on 2026-12-16. The three tags above are the reproducible states. `main` is the same code plus
+this README and the Claude skill. Known rough edges are listed in the guide's open-items page (stale usage texts, machine
+paths in the launchers, the default robot in `robots.yaml`).
