@@ -1,0 +1,14 @@
+/* Minimal overrides on top of the PyData Sphinx Theme defaults. */
+
+/* Slightly narrower line length for prose-heavy concept/workflow pages. */
+.bd-article {
+  max-width: 62rem;
+}
+
+/* Wide tables (tasks, tags, robots): wrap long cells at spaces, break only very long code names, and scroll sideways if still too wide. */
+.bd-page-width { max-width: 100%; }
+.bd-article-container { max-width: none; }
+.bd-article { max-width: none; }
+.bd-article table { display: block; overflow-x: auto; width: 100%; }
+.bd-article table td, .bd-article table th { overflow-wrap: break-word; }
+.bd-article table code { white-space: normal; word-break: break-word; }

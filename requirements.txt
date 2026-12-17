@@ -1,0 +1,23 @@
+# Documentation build dependencies for ptr_doc.
+# Install into a dedicated venv, separate from ptr's own uv-managed .venv:
+#   python3 -m venv .venv-docs && . .venv-docs/bin/activate
+#   pip install -r requirements.txt
+
+sphinx>=7.2
+myst-parser>=2.0
+pydata-sphinx-theme>=0.15
+sphinx-autodoc-typehints>=2.0
+sphinx-copybutton>=0.5
+sphinx-design>=0.5
+sphinx-togglebutton>=0.3
+sphinx-autobuild>=2024.2
+sphinxcontrib-mermaid>=0.9
+
+# Import-time dependencies of the ptr.rewards package that autodoc/autosummary
+# actually import (see ptr_doc/_planning/documentation_coverage.md): numpy is
+# used directly; gymnasium is pulled in transitively by
+# ptr.rewards.goal_region_reward -> ptr.envs.mmt_online_rl_env. Neither pulls
+# in torch/jax or a hardware client, so this is safe to install without ptr's
+# full training environment.
+numpy
+gymnasium==0.29.1
