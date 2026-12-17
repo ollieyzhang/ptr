@@ -28,7 +28,8 @@ If you use [Claude Code](https://claude.com/claude-code), open this repo and ask
 ## Quick start
 
 ```sh
-git clone --recurse-submodules <this repo> ptr && cd ptr
+git clone <this repo> ptr && cd ptr
+git submodule update --init libs/hil-serl libs/diffusion_policy   # by path: --recursive would also pull genesis_gs_sim (about 2 GB)
 uv sync --extra gpu          # learner PC; use --extra cpu on the robot PC (exactly one)
 
 # learner PC (starts the learner, a log sync from the robot, and a live plot)
@@ -68,6 +69,7 @@ These commands move real robots. Stay at the robot with the e-stop in reach, and
 | `src/mmt/` | `deploy_to_mmt_robot.sh` and its exclude list |
 | `libs/hil-serl/` | submodule: `serl_launcher` and `agentlace` |
 | `libs/diffusion_policy/` | submodule: used only by the imitation-learning code |
+| `libs/genesis_gs_sim/` | optional submodule (about 2 GB plus Git LFS): the simulator for the imitation-learning pipeline, from another team member's project. Initialize it only for imitation learning |
 
 ## Requirements
 

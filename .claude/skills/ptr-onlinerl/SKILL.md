@@ -32,6 +32,7 @@ If a path, host or name below does not match what you see in the repo, trust the
 | `src/mmt/` | Robot-side deploy/run scripts (`deploy_to_mmt_robot.sh`, `deploy_exclude.txt`) |
 | `libs/hil-serl/` | HIL-SERL (`serl_launcher`, `agentlace`), installed from this folder by `pyproject.toml` |
 | `libs/diffusion_policy/` | Submodule used only by the imitation-learning code (`mmt_online_il_dp.py`) |
+| `libs/genesis_gs_sim/` | Optional, large submodule (about 2 GB plus Git LFS): the simulator for the imitation-learning pipeline; initialize only when asked to do imitation learning |
 
 Documentation lives in the separate `ptr_doc` repo (ask the user for its location if the README does not link it).
 Read it before re-deriving anything about IK, compliance control, hardware, or the online-RL design.
@@ -40,7 +41,8 @@ Read it before re-deriving anything about IK, compliance control, hardware, or t
 
 - Python 3.10, managed with `uv`. Pick exactly one JAX backend per machine:
   `uv sync --extra cpu` (robot/actor PC) or `uv sync --extra gpu` (learner PC with a GPU).
-- Initialize submodules before training: `git submodule update --init --recursive`.
+- Initialize the submodules **by path**: `git submodule update --init libs/hil-serl libs/diffusion_policy`. Do not use `--recursive`: it would also
+  pull `libs/genesis_gs_sim` (about 2 GB plus Git LFS), which only imitation learning needs.
 - The robot PC cannot reach PyPI; see the install notes in `ptr_doc` for the offline route.
 - Run entry points from the repo root with `uv run python ...` (scripts add the repo root to `sys.path`).
 - Torch (reward models) runs on CPU; JAX owns the GPU.
@@ -110,11 +112,15 @@ Fetch tags with `git fetch --tags --force` if a tag looks stale.
    `src/ptr/training/eval_actor.sh <ckpt_dir> --task <task> --robot <robot> -- --episodes N`.
 4. **Demonstrations / reward labeling**: see `ptr_doc` and `src/ptr/utils/` (`reward_labeling_phase.sh`,
    `assembly_reward_*.sh`). Demos are not part of the repo.
-5. **Imitation learning (diffusion policy)**: `src/ptr/training/mmt_online_il*.py`; needs the `libs/diffusion_policy`
-   submodule. Simulator evaluation uses `mmt_online_il_sim_client.py` (needs Python 3.11+ for `tomllib`; run it in the
-   simulator environment, not the ptr 3.10 one).
-6. **Trained models**: a few trained checkpoints are shared for reproducing results; ask the user where (see the
-   `ptr_doc` page). Each run has a `SETUP.md` describing gains, reset setup, initial configuration and action space.
+5. **Imitation learning (diffusion policy)**: `src/ptr/training/mmt_online_il*.py`; needs the `libs/diffusion_policy` submodule and,
+   for the simulator, the optional `libs/genesis_gs_sim` submodule (`git lfs install`, then
+   `git submodule update --init libs/genesis_gs_sim`, then `./scripts/setup/sync_env.sh` inside it: its own Python 3.12 environment).
+   The IL scripts are run with that environment's python (`libs/genesis_gs_sim/.venv/bin/python`), not the ptr 3.10 one.
+   `genesis_gs_sim` is another team member's project; upstream is `github.com/yukinori-kurahashi-tri/genesis_gs_sim`.
+6. **Models**: the release shares the **success classifiers** (place_small v9 F/T, one F/T classifier trained on middle and large
+   demonstrations, and the vision + F/T classifiers for middle and large) in the repo's `data/` folder (not in git; ask the user where the
+   shared copy is, see the `ptr_doc` artifacts page, which also lists the policy-side encoders a training needs). **Policy checkpoints are not part of the release**:
+   train the policy from scratch.
 
 ## Reproducing a result: checklist to walk the user through
 
