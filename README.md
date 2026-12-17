@@ -82,3 +82,5 @@ Python 3.10 (exactly), [uv](https://docs.astral.sh/uv/), and for the robot side 
 
 Written for the handover on 2026-12-16. The three tags above are the reproducible states. `main` is the same code plus
 this README and the Claude skill.
+
+The imitation-learning pipeline has only been tested with vision + proprioception readings for the medium objects, in the Genesis simulator developed by Yuki (`libs/genesis_gs_sim`).
