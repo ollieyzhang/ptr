@@ -69,7 +69,7 @@ Usage:
         --input data/place_small/episodes/2026-09-08/raw/ \\
         --output-dir data/place_small/episodes/2026-09-08/videos_reward_replay/ \\
         --task place_small \\
-        --checkpoint data/place_small/runs/stateful_gru_wrench_enc_20260910_112245/model_final.pt
+        --checkpoint data/success_classifier/place_small/model_final.pt
 """
 from __future__ import annotations
 

@@ -204,9 +204,9 @@ class FusionRewardConfig:
     # 004, 006, 013): hole A 99.0%, hole B 90.1%, live rule (min >= 0.85 for 5 steps) trips 3-4 frames after the label, no false trips; old jig unchanged (99.5% / 98.7%). Checked live on the robot. The sparse reward needs only this success detector. To go back, swap the ``run_dir`` lines (the F/T-only and the old-jig vision + F/T models stay below).
     # 2026-11-27: fp8 = the same recipe retrained with 10 more demos that contain many false predictions (53 episodes; train_middle_extra_cpu.py). Hole A false positives are much lower live (tested on the robot); hole B
     # false positives on unseen poses are about the same as before (F/T + vision look alike at the false poses), so a human intervenes when the success prediction is wrong. Previous model: runs/fused_frozen_attn (the line below).
-    run_dir: str | None = "data/new_jig_table/place_middle_cam/runs/fused_frozen_attn_20261127_fp8"
+    run_dir: str | None = "data/success_classifier/place_middle_cam"
     # run_dir: str | None = "data/new_jig_table/place_middle_cam/runs/fused_frozen_attn"   # the 2026-11-18 new-jig model (before the 2026-11-27 false-positive demos)
-    # run_dir: str | None = "data/pooled_large_middle_ft/runs/ft_hole/stateful_gru_wrench_enc_20261110_114104"   # F/T-only (no camera), the 2026-11-18 stand-in
+    # run_dir: str | None = "data/success_classifier/place_middle_large"   # F/T-only (no camera), the 2026-11-18 stand-in
     # run_dir: str | None = "data/vision_color_cue/fused_frozen_attn/resnet18/middle"                          # vision + F/T of the OLD jig (fails on the new jig)
     policy_vision_run_dir: str | None = None   # no policy reads vision features from this reward yet
     policy_pool: str = "jax"                   # the policy's attended vectors come from the JAX copy of the frozen attention (jax_attention_pool.py); "torch" = the reward's own pool (identical to ~1e-6)
@@ -708,7 +708,7 @@ POLICY_INPUT_RESNET_TCN = PolicyInputConfig(
 POLICY_INPUT_JOINT = PolicyInputConfig(
     use_ft=True, use_vision=True, pool="resnet_tcn", n_cameras=2, camera_feat_dim=512, vision_window=5,
     joint=True, joint_embed_dim=60, joint_channels=64, joint_frozen=True,
-    joint_warmstart="data/new_jig_table/place_middle_cam/rl_models/joint_tcn_w5_20261118_212912")
+    joint_warmstart="data/contact_encoder/place_middle_cam")
 
 # Active setup = STAGE 1 (tag place_middle_cam_ftfrozen): the frozen contact TCN (ENCODER_DEFAULT sets its warm start and frozen flag) + the relative pose, no vision. The JOINT arm above is available but NOT
 # active: to use it set POLICY_INPUT_DEFAULT = POLICY_INPUT_JOINT (the state grows from 1235 to 6355 numbers, so it needs its own checkpoint folder and replay buffer).

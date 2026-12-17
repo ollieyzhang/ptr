@@ -200,16 +200,17 @@ class FusionRewardConfig:
     # 2026-11-24: large_box2 = retrained with the bigger hole B head box (1020, 597, 1260, 790; input 224x272) on 34 old-jig + 11 new-jig + 2 demos of data/place_large_cam/episodes/2026-11-24 (HOLES["large_box2"] in
     # train_export_vision_ft_resnet.py). Use it only together with joint_warmstart joint_tcn_w5_20261124_box2 (POLICY_INPUT_JOINT below) and a NEW run folder: the state's camera features come from these crops.
     # PREVIOUS (to revert, together with joint_warmstart ...20261121_relabel): "data/vision_color_cue/deploy_resnet/large_newjig_relabel" (hole B box 1060, 657, 1260, 790).
-    run_dir: str | None = "data/vision_color_cue/deploy_resnet/large_box2"
+    run_dir: str | None = "data/success_classifier/place_large_cam"   # = large_box2
     # (the previous model's comment) 2026-11-21: vision + F/T joint (ResNet18), trained on 34 old-jig + 11 new-jig demos with Yan's re-labeled hole A/B labels (later hole A onset, earlier A offset, B kept to the end in 2 episodes); on the robot
     # run_dir: str | None = "data/vision_color_cue/deploy_resnet/large_newjig"   # the original labels, no re-labeling
     # run_dir: str | None = "data/vision_color_cue/deploy_resnet/large_newjig_trim5"   # same with the first and last 5 frames of each hole A success run set to false (trim3 = 3 frames)
-    # run_dir: str | None = "data/pooled_large_middle_ft/runs/ft_hole/stateful_gru_wrench_enc_20261110_114104"   # F/T-only pooled over large + middle (F_ft_pooled_large_middle), the default until 2026-11-21
+    # run_dir: str | None = "data/success_classifier/place_middle_large"   # F/T-only pooled over large + middle (F_ft_pooled_large_middle), the default until 2026-11-21
     # run_dir: str | None = "data/vision_color_cue/deploy_resnet/large"   # vision + F/T, attention trained jointly (G_vft_joint_resnet18; OLD-jig training: per-hole fine, but both holes inserted did not trip success on 2026-11-21)
     # run_dir: str | None = "data/place_large_cam/runs_ft_all_conditions/ft_hole/stateful_gru_wrench_enc_20261110_113540"   # F/T-only, large object only (F_ft_all_conditions)
     # The policy reads its vision input (PolicyInputConfig: 3 cameras x 512 ResNet18 global features, pretrained warm start) from the reward classifier. This legacy run keeps
     # supplying exactly those features, so the policy input does not change; the hole probabilities come from ``run_dir``. None = the new run's own attended vectors would be the
     # policy features (512-d: needs PolicyInputConfig n_cameras=2, camera_feat_dim=256, no vision_warmstart, and a fresh checkpoint / replay buffer).
+    # (not shipped in the release: only read when the joint encoder is switched off)
     policy_vision_run_dir: str | None = "data/place_large_cam/runs_training2/vision_ft_gru_w1_20261024_201413"
     device: str = "cpu"                  # the robot runs jax-cpu; keep torch off the GPU
     num_threads: int | None = 4          # torch CPU threads for the ResNet18 encoder (~40 ms/step on 4 threads here)
@@ -655,7 +656,7 @@ POLICY_INPUT_FT_ONLY = dataclasses.replace(POLICY_INPUT_VISION, use_vision=False
 POLICY_INPUT_JOINT = PolicyInputConfig(
     use_ft=True, use_vision=True, pool="resnet_tcn", n_cameras=2, camera_feat_dim=512, vision_window=5,
     joint=True, joint_embed_dim=60, joint_channels=64, joint_frozen=True,
-    joint_warmstart="data/place_large_cam/rl_models/joint_tcn_w5_20261124_box2")   # 2026-11-24: trained with the bigger hole B box (large_box2 classifier) + the 2026-11-24 demos. PREVIOUS: joint_tcn_w5_20261121_relabel, trained with the re-labeled labels, like the classifier (joint_tcn_w5_20261121 = the original labels; _trim5 / _trim3 = trimmed labels)
+    joint_warmstart="data/contact_encoder/place_large_cam")   # 2026-11-24: trained with the bigger hole B box (large_box2 classifier) + the 2026-11-24 demos. PREVIOUS: joint_tcn_w5_20261121_relabel, trained with the re-labeled labels, like the classifier (joint_tcn_w5_20261121 = the original labels; _trim5 / _trim3 = trimmed labels)
 # First policy training on the new base position = the joint arm. The F/T-only setup is POLICY_INPUT_FT_ONLY (it needs its own checkpoint folder and replay buffer: the state size differs).
 POLICY_INPUT_DEFAULT = POLICY_INPUT_JOINT
 

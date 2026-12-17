@@ -52,7 +52,9 @@ Before the first real run:
 - Adjust the machine-specific defaults: the learner host (`yan-pc.local`), the robot host, user and repo path in the
   launchers, and `zzk_api_client_path` in `robots.yaml`.
 - Run the loopback smoke test first. Loopback is kinematic (no contact), so it checks the plumbing only.
-- Reward and encoder models, site maps and demonstrations are **not in git**; see the guide for the list.
+- The trained success classifiers and policy-side encoders are in `data/success_classifier/` and `data/contact_encoder/`
+  (one folder per task, Git LFS: run `git lfs install` before cloning, or `git lfs pull` afterwards). They are on `main` only; the
+  release tags contain the code but not the models. Site maps and demonstrations are **not in git**; see the guide for the list.
 
 These commands move real robots. Stay at the robot with the e-stop in reach, and never skip the gains check.
 

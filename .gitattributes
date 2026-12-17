@@ -1,0 +1,2 @@
+data/success_classifier/** filter=lfs diff=lfs merge=lfs -text
+data/contact_encoder/** filter=lfs diff=lfs merge=lfs -text

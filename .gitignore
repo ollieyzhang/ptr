@@ -73,6 +73,13 @@ src/ptr/training/place_main_ckpts/**/best_checkpoint/
 # folder's files during robot deploys (rsync --filter=':- .gitignore').
 /data/*
 !/data/.gitkeep
+# the shipped models (Git LFS, see .gitattributes)
+!/data/success_classifier/
+!/data/contact_encoder/
+!/data/success_classifier/**/*.pt
+!/data/success_classifier/**/*.pkl
+!/data/contact_encoder/**/*.pt
+!/data/contact_encoder/**/*.pkl
 *.npz
 *.mp4
 *.avi

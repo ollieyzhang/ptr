@@ -42,8 +42,7 @@ from src.ptr.rewards.utils import finite_diff_twist, wrench_sensor_to_gripper_ti
 # Keep in sync with PlaceRewardConfig.checkpoint_path in config/place_small_config.py.
 # Pass checkpoint_path=... to PlaceSuccessClassifier to use a different one.
 DEFAULT_CHECKPOINT = (
-    _REPO_ROOT / "data" / "place_small" / "runs"
-    / "stateful_gru_wrench_enc_20260910_112245" / "model_final.pt"
+    _REPO_ROOT / "data" / "success_classifier" / "place_small" / "model_final.pt"
 )
 
 

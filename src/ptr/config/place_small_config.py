@@ -30,8 +30,7 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class PlaceRewardConfig:
-    # checkpoint_path: str | None = "data/place_small/runs/stateful_gru_wrench_enc_20260821_170738/model_final.pt"
-    checkpoint_path: str | None = "data/place_small/runs/stateful_gru_wrench_enc_20260910_112245/model_final.pt"
+    checkpoint_path: str | None = "data/success_classifier/place_small/model_final.pt"
     device: str = "cpu"                  # torch device; reward is tiny, GPU stays JAX's
     # Whether checkpoint_path's StatefulGRU also takes the chassis-frame EEF
     # pose (target-relative, via PlaceSuccessClassifier's target_pose_fn) as
@@ -427,15 +426,11 @@ class ContactStateEncoderConfig:
 
 
 # Encoder warm-start is per object-jig pair: this one was trained for place_small.
-# 2026-12-01: a 20-tick window and a 120-number contact state, pretrained on the SAME demonstrations as the 5-tick TCN (data/place_small/episodes/2026-08-21; found by matching the saved
-# scaler) with the finite-difference twist the live env feeds (the 5-tick run contact_state_tcn_20260831_170901 was trained on the logged twist), and updated online at 0.1x the critic's
-# learning rate. The v9 setup: window 5, embed 30, frozen.
+# The v9 setup: a 5-tick window, embed 30, frozen (the dataclass defaults), warm-started from the 5-tick contact-state TCN
+# (data/contact_encoder/place_small, run contact_state_tcn_20260831_170901).
 ENCODER_DEFAULT = ContactStateEncoderConfig(
-    warmstart="data/place_small/runs/contact_state_tcn_20261201_180927",
-    frozen=False,
-    obs_window_len=20,
-    embed_dim=120,
-    lr_scale=0.1,
+    warmstart="data/contact_encoder/place_small",
+    frozen=True,
 )
 
 

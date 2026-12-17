@@ -6,6 +6,9 @@ joins what it finds with the registry and renders ``data/<object>/MODELS.md``; m
 role links ``data/<object>/models/<role>`` -> the model folder (relative symlinks) for every deployed / reference entry. Nothing is ever moved, copied or deleted: model folders stay
 where they are, so the absolute paths in configs and scoring scripts keep working. Default (no --apply) is a dry run that only prints a summary.
 
+Release note: the models shipped in the release live in data/success_classifier/<task>/ and data/contact_encoder/<task>/ (flat folders, see the README.txt in each);
+this tool only scans the training layout below, which is not part of the release.
+
 Where it looks (per object):
     data/<object>/runs*/...                                   the per-object run folders  (registry path relative to data/<object>/)
     data/vision_color_cue/{deploy,deploy_resnet,vision_only,fused_frozen_attn}/.../<object>   the SigLIP2 / ResNet18 attention models

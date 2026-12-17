@@ -119,7 +119,8 @@ Fetch tags with `git fetch --tags --force` if a tag looks stale.
    `genesis_gs_sim` is another team member's project; upstream is `github.com/yukinori-kurahashi-tri/genesis_gs_sim`.
 6. **Models**: the release shares the **success classifiers** (place_small v9 F/T, one F/T classifier trained on middle and large
    demonstrations, and the vision + F/T classifiers for middle and large) and the frozen **policy-side encoders** of the three tasks, in the
-   repo's `data/` folder (not in git; ask the user where the shared copy is, see the `ptr_doc` artifacts page for the exact directories). **Policy checkpoints are not part of the release**:
+   repo's `data/success_classifier/<task>/` and `data/contact_encoder/<task>/` folders (Git LFS, on `main` only; `git lfs install` first; each folder has a
+   README.txt; the F/T classifier trained on middle and large demonstrations is `place_middle_large`). **Policy checkpoints are not part of the release**:
    train the policy from scratch.
 
 ## Reproducing a result: checklist to walk the user through
