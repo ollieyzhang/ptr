@@ -18,7 +18,7 @@ the ptr tag you reproduce.** The camera tasks verify this at start-up and refuse
 
 ## Documentation
 
-The full guide is in the **ptr_doc** site: the `ptr_doc` branch of this repository (https://github.shared-services.aws.tri.global/yan-zhang/ptr/tree/ptr_doc; Sphinx sources, build with `make html`), section "Online RL with ptr". It covers
+The full guide, **Online RL on TZKM**, is on the `ptr_doc` branch of this repository: [start page](https://github.shared-services.aws.tri.global/yan-zhang/ptr/blob/ptr_doc/onlinerl/index.md) (the sources are Sphinx; build the HTML site with `make html` on that branch). It covers
 setup, the matching mmt_zebase stack, robot profiles, the files that are not in git, the tasks and tags, running,
 evaluating, retraining reward models and troubleshooting.
 
