@@ -1,0 +1,16 @@
+{
+  "name": "part_b_modalities_seeds",
+  "tasks": {
+    "part_b": {"channel": "part_b", "s3": "s3://tri-ml-datasets-uw2/ptr/yan_zhang/x1/data/part_b"}
+  },
+  "fixed": {"epochs": 500, "batch": 64, "lr": 0.0001, "eval_every": 25, "save_every": 100, "val_stride": 2, "workers": 8, "obs_steps": 5, "horizon": 16},
+  "grid": {
+    "task": ["part_b"],
+    "modality": ["vision"],
+    "backbone": ["frozen", "scratch"],
+    "n_train_eps": [30, 200],
+    "seed": [0, 1, 2, 3]
+  },
+  "gpus_per_experiment": 1,
+  "regression": true
+}

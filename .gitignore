@@ -1,0 +1,99 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+develop-eggs/
+downloads/
+eggs/
+.eggs/
+*.egg
+*.egg-info/
+.installed.cfg
+pip-wheel-metadata/
+
+# ---- Virtual environments ----
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# ---- Jupyter ----
+.ipynb_checkpoints/
+*.nbconvert.ipynb
+
+# ---- Testing / linting / typing ----
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+
+# ---- saved datasets from src/ptr/tests/ scripts (see _common.output_path) ----
+src/ptr/tests/outputs/
+
+# ---- IDE / editor ----
+.idea/
+*.swp
+*.swo
+*~
+# Keep shared VS Code settings tracked if desired; ignore local overrides:
+.vscode/*.local
+.vscode/launch.json
+
+# ---- OS ----
+.DS_Store
+Thumbs.db
+
+# ---- Experiment tracking & training artifacts ----
+wandb/
+# Anchored: sim/PTRSim/runs/ is real source (run_demo_showcase.py etc.), not a
+# training-run log dir -- an unanchored "runs/" silently ignored it entirely.
+/runs/
+logs/
+outputs/
+checkpoints/
+*.ckpt
+*.pt
+*.pth
+*.pkl
+# Checkpoint folders kept in place_main_ckpts/ (copies of training runs, ~1 GB each task).
+# The setup notes, CSV logs, plots and meta.json next to them stay tracked.
+src/ptr/training/place_main_ckpts/**/checkpoint_*/
+src/ptr/training/place_main_ckpts/**/best_checkpoint/
+
+# ---- sim/ scratch experiment output (regenerable; keep the tools that produce it) ----
+sim/PTRSim/tmp/
+sim/MagneticGripper/results/
+
+# ---- Recorded data: demos, labeled episodes, videos (keep the dir, ignore contents) ----
+# Anchored ("/data/*") so this only matches the top-level ptr/data/, not any folder
+# named "data" nested elsewhere (e.g. libs/hil-serl/serl_launcher/serl_launcher/data/,
+# which holds real source code) -- an unanchored "data/*" silently dropped that
+# folder's files during robot deploys (rsync --filter=':- .gitignore').
+/data/*
+!/data/.gitkeep
+*.npz
+*.mp4
+*.avi
+
+# ---- robustness experiments: robot logs + merged dataset per task/gain setup (large, regenerable) ----
+# (.staging/ and .ripped_logsets are the rip script's temporary ripper output and its "already done" index)
+src/ptr/exps/robustness/**/logs/
+src/ptr/exps/robustness/**/merged/
+src/ptr/exps/robustness/**/.staging/
+src/ptr/exps/robustness/**/.ripped_logsets
+
+# ---- imitation-learning training outputs (checkpoints, caches; large, regenerable) ----
+src/ptr/training/il_outputs/
+
+# ---- local-only folders under libs/ (not part of the release) ----
+/libs/insertion_detection/
+/libs/mmt_ansible/
+/libs/ptr_tools/

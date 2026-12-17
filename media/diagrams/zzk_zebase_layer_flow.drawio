@@ -1,0 +1,841 @@
+<mxfile host="65bd71144e">
+    <diagram name="zzk-zebase-layer" id="zzkZebaseLayerFlow">
+        <mxGraphModel dx="1040" dy="723" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1850" pageHeight="1720" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="title" value="ZZK / mmt_zebase — online-RL communication &amp; control layer   (expands the &quot;real robot&quot; lane of rl_env_flow)" style="text;html=1;fontSize=18;fontStyle=1;align=left;verticalAlign=middle;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="8" width="1400" height="26" as="geometry"/>
+                </mxCell>
+                <mxCell id="L1" value="RL agent · online-RL host (external, Python)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;fontSize=13;verticalAlign=top;align=left;spacingLeft=12;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="40" width="1120" height="180" as="geometry"/>
+                </mxCell>
+                <mxCell id="L2" value="ZZK API server · zzk_api_server_module.cc   (TCP :8888 · translator + policy gate)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontStyle=1;fontSize=13;verticalAlign=top;align=left;spacingLeft=12;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="250" width="1120" height="230" as="geometry"/>
+                </mxCell>
+                <mxCell id="L3" value="behavior_control_module.cc · 200 Hz servo loop   (kCycleTimeSeconds = 1/200)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontStyle=1;fontSize=13;verticalAlign=top;align=left;spacingLeft=12;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="510" width="1120" height="250" as="geometry"/>
+                </mxCell>
+                <mxCell id="L4" value="joints_control (hardware bridge) + robot" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontStyle=1;fontSize=13;verticalAlign=top;align=left;spacingLeft=12;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="790" width="1120" height="130" as="geometry"/>
+                </mxCell>
+                <mxCell id="R" value="Human intervention · SpaceMouse teleop" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontStyle=1;fontSize=13;verticalAlign=top;align=left;spacingLeft=12;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="1200" y="40" width="540" height="880" as="geometry"/>
+                </mxCell>
+                <mxCell id="P" value="Perception (Phase 2 — cameras not wired into the loop yet)" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#d0ebe6;strokeColor=#2d7d6f;fontStyle=1;fontSize=13;verticalAlign=top;align=left;spacingLeft=12;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="950" width="1700" height="190" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_rl" value="RL policy loop (actor)&#xa;act → env.step → store transition&#xa;(SAC / RLPD, external)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;" parent="1" vertex="1">
+                    <mxGeometry x="90" y="100" width="250" height="90" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_client" value="ZzkApiClient · zzk_api_client.py&#xa;★ send_command(actions, observation_timestamp) :365&#xa;★ receive_status() → observation dict :240&#xa;★ ready_for_policy :360&#xa;ctypes → zzk_api_ctypes_client.so → zzk_api_client.cc (ReadLoop caches latest :35)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="430" y="90" width="690" height="110" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_poll" value="PollTcpBridge :314&#xa;dispatch by payload name" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="90" y="305" width="185" height="64" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_gate" value="Policy gate :322–327&#xa;if !ready_for_policy&#xa;⇒ DROP motion cmd" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontStyle=1;" parent="1" vertex="1">
+                    <mxGeometry x="300" y="305" width="185" height="64" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_cmd" value="HandleZzkApiCommand :499&#xa;→ PublishBehaviorCommand :747&#xa;compliance gains applied :839–847" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="515" y="305" width="270" height="64" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_status" value="PublishStatus :1005&#xa;assemble ZzkApiStatus:&#xa;• EE / part poses (state 11×6)&#xa;• sensed/target joint pos + vel&#xa;• F/T wrench (sensor / gripper-tip)&#xa;• item bounding boxes · rgb / depth&#xa;• ready_for_policy · timestamps&#xa;trigger = depth image / SpoofData :990" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="815" y="287.5" width="305" height="155" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_bccmd" value="HandleBehaviorCommand :156&#xa;kAction → SetPartsAction :206&#xa;(sets TARGET only — async)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;" parent="1" vertex="1">
+                    <mxGeometry x="50" y="580" width="250" height="85" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_bcloop" value="HandleJointsStatus → UpdateBehaviorStatus :257    (runs every 200 Hz cycle)&#xa;&#xa;• F/T ingest + gravity comp + tare :354–429&#xa;• behavior_control_-&gt;Update() :445   ← admittance law + differential IK&#xa;• pack &amp; publish JointsCommand :448–478&#xa;&#xa;watchdog :245 (abort if JointsStatus stalls) · RT overrun assert :499" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="375" y="545" width="435" height="160" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_bclaw" value="Hybrid Cartesian / admittance ctrl&#xa;(mmt_behavior, external dep)&#xa;&#xa;a = a_ref + G_f(F−F*) − G_x(x−x*) − G_v(v−v*)&#xa;&#xa;ComputeHybridCartesianVelocity :203&#xa;IK: QP velocity (OSQP) differential IK&#xa;solver select: CreateBehaviorControl :443" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8f2fb;strokeColor=#9673a6;align=left;spacingLeft=10;dashed=1;" parent="1" vertex="1">
+                    <mxGeometry x="850" y="542.5" width="295" height="160" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_servo" value="joints_control (HW bridge)&#xa;joint servo · actuators · gripper" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#666666;" parent="1" vertex="1">
+                    <mxGeometry x="375" y="825" width="300" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_ft" value="F/T sensors → wrench&#xa;(carried inside joints_status)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#666666;" parent="1" vertex="1">
+                    <mxGeometry x="760" y="825" width="250" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_sm" value="3Dconnexion SpaceMouse (device)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontStyle=1;" parent="1" vertex="1">
+                    <mxGeometry x="1240" y="100" width="450" height="46" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_snd" value="spacenavd daemon · spacenavd_process.cc&#xa;(keeps daemon alive — publishes no channel)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;" parent="1" vertex="1">
+                    <mxGeometry x="1240" y="168" width="450" height="52" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_tmod" value="teleop_module.cc&#xa;WaitForEvent :550 → AddAction :658–679&#xa;→ 6-D twist  frame_V_tcp_targets  (scaled + deadbanded)&#xa;compliance toggle: HandleTeleopConfig :297 / 601–604" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="1240" y="242" width="450" height="98" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_ma" value="Mode A: --target-behavior-direct&#xa;→ behavior_command  (OVERRIDES policy)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontStyle=1;" parent="1" vertex="1">
+                    <mxGeometry x="1240" y="364" width="450" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_mb" value="Mode B: default&#xa;→ zzk_api_command  (routed via API server)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;" parent="1" vertex="1">
+                    <mxGeometry x="1240" y="434" width="450" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_tgate" value="joystick_module / task (lpp)&#xa;→ zzk_teleop_mode :736&#xa;sets ready_for_policy gate (kLppTaskTeleop / kLppTaskCompleted)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;" parent="1" vertex="1">
+                    <mxGeometry x="1240" y="536" width="450" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="n_tnote" value="Arbitration = policy GATE  +  LAST-WRITER-WINS on behavior_command.&#xa;No blending mux — the most-recent command wins.&#xa;Closing the gate (kLppTaskCompleted) injects a kStop and cancels queued policy actions :536–544." style="rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#f5f5f5;strokeColor=#999999;fontStyle=2;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="1240" y="632" width="450" height="92" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_cam" value="Basler&#xa;cameras" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="70" y="1018" width="110" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_rect" value="stereo_rectifier&#xa;GPU rectify/debayer" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="210" y="1018" width="150" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_stereo" value="stereo&#xa;learned depth (TensorRT)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="390" y="1018" width="160" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_depth" value="stereo_depth_image_*&#xa;RGB + depth + disparity&#xa;+ robot_T_camera" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#eafaf6;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="580" y="1010" width="175" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_pose" value="pose_estimation :55&#xa;SE(3) demonstrated_T_current&#xa;(GPU exhaustive search — not ICP)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="790" y="982" width="245" height="52" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_seg" value="metal_parts_segmenter :58&#xa;per-pixel instance/class masks (TensorRT)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="790" y="1050" width="245" height="52" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_items" value="items_detector&#xa;→ item_bounding_boxes" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="1070" y="982" width="210" height="52" as="geometry"/>
+                </mxCell>
+                <mxCell id="p_apinote" value="→ ZzkApiStatus surfaces:&#xa;rgb / depth / intrinsics / robot_T_camera + item_bounding_boxes.&#xa;Metal-part MASKS &amp; POSE not exposed yet (extend the struct to add them)." style="rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#f5f5f5;strokeColor=#999999;fontStyle=2;align=left;spacingLeft=8;" parent="1" vertex="1">
+                    <mxGeometry x="1070" y="1046" width="600" height="72" as="geometry"/>
+                </mxCell>
+                <mxCell id="legend" value="Legend:   ── solid = command / forward path      ┄ dashed = status feedback &amp; aux (config, gate, perception)      ★ = key RL entry point&#xa;Edge labels = channel name (message type) + file:line.   Lanes = processes supervised by process_control.   All references are clickable file:line in mmt_zebase." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#333333;align=left;spacingLeft=12;fontSize=12;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="1150" width="1700" height="60" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_rl_client" value="step(action) / obs · reward" style="endArrow=block;startArrow=block;html=1;rounded=1;fontSize=10;" parent="1" source="n_rl" target="n_client" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_client_poll" value="TCP :8888  ⟶  zzk_api_command&#xa;(ZzkApiCommand + observation_timestamp)" style="endArrow=block;html=1;rounded=1;strokeWidth=2;fontSize=10;fontStyle=1;exitX=0.1;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" parent="1" source="n_client" target="n_poll" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_poll_gate" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="n_poll" target="n_gate" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_gate_cmd" value="pass" style="endArrow=block;html=1;rounded=1;fontSize=10;" parent="1" source="n_gate" target="n_cmd" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_cmd_bccmd" value="behavior_command&#xa;(BehaviorCommand · kAction)" style="endArrow=block;html=1;rounded=1;strokeWidth=2;fontSize=10;fontStyle=1;exitX=0.25;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" parent="1" source="n_cmd" target="n_bccmd" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_bccmd_loop" value="set target" style="endArrow=block;html=1;rounded=1;fontSize=10;" parent="1" source="n_bccmd" target="n_bcloop" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_loop_law" value="Update() calls" style="endArrow=block;startArrow=none;html=1;rounded=1;dashed=1;fontSize=10;" parent="1" source="n_bcloop" target="n_bclaw" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_loop_servo" value="joints_command&#xa;(JointsCommand, 200 Hz)" style="endArrow=block;html=1;rounded=1;strokeWidth=2;fontSize=10;fontStyle=1;exitX=0.35;exitY=1;exitDx=0;exitDy=0;entryX=0.4;entryY=0;entryDx=0;entryDy=0;" parent="1" source="n_bcloop" target="n_servo" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_ft_servo" value="" style="endArrow=block;html=1;rounded=1;dashed=1;" parent="1" source="n_ft" target="n_servo" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_servo_loop" value="joints_status  (JointsStatus, incl. F/T wrench)&#xa;→ DRIVES the 200 Hz loop" style="endArrow=block;html=1;rounded=1;dashed=1;strokeWidth=2;fontSize=10;fontStyle=1;exitX=0.7;exitY=0;exitDx=0;exitDy=0;entryX=0.65;entryY=1;entryDx=0;entryDy=0;" parent="1" source="n_servo" target="n_bcloop" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_loop_status" value="behavior_status&#xa;(BehaviorStatus)" style="endArrow=block;html=1;rounded=1;dashed=1;fontSize=10;exitX=0.9;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" parent="1" source="n_bcloop" target="n_status" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_status_client" value="TCP :8888  ⟵  zzk_api_status&#xa;(ZzkApiStatus — cached latest, no request)" style="endArrow=block;html=1;rounded=1;dashed=1;strokeWidth=2;fontSize=10;fontStyle=1;exitX=0.75;exitY=0;exitDx=0;exitDy=0;entryX=0.75;entryY=1;entryDx=0;entryDy=0;" parent="1" source="n_status" target="n_client" edge="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="1040" y="230"/>
+                            <mxPoint x="947" y="230"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_sm_snd" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="n_sm" target="n_snd" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_snd_tmod" value="spnav protocol" style="endArrow=block;html=1;rounded=1;dashed=1;fontSize=10;" parent="1" source="n_snd" target="n_tmod" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_tmod_ma" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="n_tmod" target="n_ma" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_tmod_mb" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="n_tmod" target="n_mb" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_ma_bccmd" value="behavior_command&#xa;(intervention overrides)" style="endArrow=block;html=1;rounded=1;dashed=1;strokeWidth=2;strokeColor=#2d7d2d;fontColor=#1a5c1a;fontSize=10;fontStyle=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" parent="1" source="n_ma" target="n_bccmd" edge="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="215" y="391"/>
+                            <mxPoint x="215" y="650"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_mb_cmd" value="zzk_api_command" style="endArrow=block;html=1;rounded=1;dashed=1;strokeColor=#2d7d2d;fontColor=#1a5c1a;fontSize=10;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" parent="1" source="n_mb" target="n_cmd" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_tgate_gate" value="zzk_teleop_mode&#xa;→ ready_for_policy" style="endArrow=block;html=1;rounded=1;dashed=1;strokeColor=#2d7d2d;fontColor=#1a5c1a;fontSize=10;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" parent="1" source="n_tgate" target="n_gate" edge="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="393" y="337"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e_cmd_tmod" value="teleop_config&#xa;(enable_compliance)" style="endArrow=block;html=1;rounded=1;dashed=1;strokeColor=#999999;fontColor=#666666;fontSize=10;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" parent="1" source="n_cmd" target="n_tmod" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_cam_rect" value="camera_image" style="endArrow=block;html=1;rounded=1;fontSize=9;" parent="1" source="p_cam" target="p_rect" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_rect_stereo" value="gpu_stereo_images_*" style="endArrow=block;html=1;rounded=1;fontSize=9;" parent="1" source="p_rect" target="p_stereo" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_stereo_depth" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="p_stereo" target="p_depth" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_depth_pose" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="p_depth" target="p_pose" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_depth_seg" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="p_depth" target="p_seg" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_depth_items" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="p_depth" target="p_items" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_items_apinote" value="" style="endArrow=block;html=1;rounded=1;dashed=1;" parent="1" source="p_items" target="p_apinote" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_perc_status" value="camera obs → PublishStatus  (Phase 2)" style="endArrow=block;html=1;rounded=1;dashed=1;strokeColor=#2d7d6f;fontColor=#1f5a4f;fontSize=10;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=1;entryY=0.9;entryDx=0;entryDy=0;" parent="1" source="p_apinote" target="n_status" edge="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="1300" y="470"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="seq_title" value="End-to-end call sequences  (self-contained reference — the three questions this layer answers)" style="text;html=1;fontSize=15;fontStyle=1;align=left;verticalAlign=middle;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="1216" width="1500" height="24" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqA" value="Scenario ①   RL agent requests STATE   —   status = client.receive_status()" style="swimlane;rounded=1;whiteSpace=wrap;html=1;startSize=34;fontStyle=1;fontSize=13;fillColor=#dae8fc;strokeColor=#6c8ebf;verticalAlign=top;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="1250" width="560" height="440" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqA_steps" value="1.  receive_status() → ctypes zzk_api_get_last_status returns the CACHED latest frame (zzk_api_ctypes_client.cc:145). No request goes on the wire.&#xa;&#xa;2.  That cache is filled by the client background ReadLoop draining TCP:8888, keeping only the newest &quot;zzk_api_status&quot; payload (zzk_api_client.cc:35).&#xa;&#xa;3.  Server built it in PublishStatus (:1005), triggered by a depth-image arrival — or SpoofData (:990) when camera-less.&#xa;&#xa;4.  Fuses the nearest-in-time BehaviorStatus (joint pos/vel, gripper, F/T wrench), GlobalRobotPose, ItemsImage bboxes, rgb/depth/intrinsics.&#xa;&#xa;5.  You receive a dict: state (11×6 poses), sensed/target joint pos+vel, wrench(_at_gripper_tip), timestamp, ready_for_policy, last_executed_observation_timestamp." style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=11;" parent="seqA" vertex="1">
+                    <mxGeometry x="8" y="42" width="544" height="336" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqA_gotcha" value="⚠ Gotcha: status cadence = producer cadence; with no camera, rgb/depth are empty arrays (client warns on invalid dims :219)." style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=middle;spacingLeft=8;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=11;fontStyle=2;" parent="seqA" vertex="1">
+                    <mxGeometry x="8" y="384" width="544" height="48" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqB" value="Scenario ②   RL agent sends a COMMAND   —   client.send_command(actions, obs_ts)" style="swimlane;rounded=1;whiteSpace=wrap;html=1;startSize=34;fontStyle=1;fontSize=13;fillColor=#ffe6cc;strokeColor=#d79b00;verticalAlign=top;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="630" y="1250" width="560" height="440" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqB_steps" value="1.  Python packs each part dict → ZzkApiPartAction (delta/pose; a 12-element arm action adds F/T targets for compliance), zzk_api_client.py:365.&#xa;&#xa;2.  SerializeAndSend(&quot;zzk_api_command&quot;) → TCP:8888 → server PollTcpBridge (:314).&#xa;&#xa;3.  GATE :322–327 — if gate_policy_commands_on_ready &amp;&amp; !ready_for_policy → command is DROPPED.&#xa;&#xa;4.  Else HandleZzkApiCommand (:499) latches it; PublishBehaviorCommand (:747) emits BehaviorCommand{kAction} on behavior_command (compliance gains :839–847); records observation_timestamp (:971).&#xa;&#xa;5.  behavior_control HandleBehaviorCommand (:156) → SetPartsAction sets the TARGET.&#xa;&#xa;6.  Every 200 Hz cycle: UpdateBehaviorStatus → Update() (:445) runs admittance + QP diff-IK → JointsCommand → servo." style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#ffffff;strokeColor=#d79b00;fontSize=11;" parent="seqB" vertex="1">
+                    <mxGeometry x="8" y="42" width="544" height="336" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqB_gotcha" value="⚠ Gotcha: the command is a setpoint consumed by an async 200 Hz loop → use small Cartesian deltas; pass the status timestamp you acted on; ready_for_policy must be TRUE or it silently vanishes." style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=middle;spacingLeft=8;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=11;fontStyle=2;" parent="seqB" vertex="1">
+                    <mxGeometry x="8" y="384" width="544" height="48" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqC" value="Scenario ③   HUMAN intervention via SpaceMouse   —   teleop overrides the policy" style="swimlane;rounded=1;whiteSpace=wrap;html=1;startSize=34;fontStyle=1;fontSize=13;fillColor=#d5e8d4;strokeColor=#82b366;verticalAlign=top;align=left;spacingLeft=10;" parent="1" vertex="1">
+                    <mxGeometry x="1220" y="1250" width="560" height="440" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqC_steps" value="1.  Device → spacenavd daemon (spacenavd_process.cc) → teleop_module reads it directly via hardware::Spacemouse (:550).&#xa;&#xa;2.  AddAction (:658–679) scales + deadbands the 6 axes into a Cartesian twist frame_V_tcp_targets inside a HybridCartesianController.&#xa;&#xa;3.  Mode A (--target-behavior-direct): teleop publishes BehaviorCommand straight to behavior_command (:364–371) — the SAME channel the policy uses.&#xa;&#xa;4.  behavior_control applies the most-recent command (SetPartsAction) → the human OVERRIDES the policy (last-writer-wins).&#xa;&#xa;5.  Gate: joystick/task ZzkTeleopMode can close the policy gate (kLppTaskCompleted → inject kStop, cancel queued actions :536–544).&#xa;&#xa;6.  Compliance during teleop toggled by TeleopConfig.enable_compliance (:297, 601–604)." style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#ffffff;strokeColor=#82b366;fontSize=11;" parent="seqC" vertex="1">
+                    <mxGeometry x="8" y="42" width="544" height="336" as="geometry"/>
+                </mxCell>
+                <mxCell id="seqC_gotcha" value="⚠ Gotcha: no blend/mux — if the policy keeps streaming it competes on behavior_command. Gate the policy off (or pause send_command) while the human is active, and log the switch for training." style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=middle;spacingLeft=8;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=11;fontStyle=2;" parent="seqC" vertex="1">
+                    <mxGeometry x="8" y="384" width="544" height="48" as="geometry"/>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+    <diagram name="layered-architecture" id="zzkLayeredArchitecture">
+        <mxGraphModel dx="3020" dy="723" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1980" pageHeight="1540" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="p2_title" value="mmt_zebase — classical robotics hierarchy (perception → representation → planning → control → actuation, closed loop)" style="text;html=1;fontSize=18;fontStyle=1;align=left;verticalAlign=middle;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="14" width="1700" height="28" as="geometry"/>
+                </mxCell>
+                <mxCell id="p2_hw" value="①  HARDWARE   ·   actuators + sensors" style="swimlane;rounded=1;html=1;whiteSpace=wrap;startSize=30;fontStyle=1;fontSize=14;fillColor=#f5f5f5;strokeColor=#666666;verticalAlign=top;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="60" width="1820" height="170" as="geometry"/>
+                </mxCell>
+                <mxCell id="hw_a1" value="CANopen DSP402 servo drives&#xa;(lift · head · DSP401 I/O)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffe6cc;strokeColor=#d79b00;" parent="p2_hw" vertex="1">
+                    <mxGeometry x="12" y="38" width="348" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="hw_a2" value="Kinova Gen3 arms&#xa;+ gripper (Ethernet/TCP)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffe6cc;strokeColor=#d79b00;" parent="p2_hw" vertex="1">
+                    <mxGeometry x="374" y="38" width="348" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="hw_a3" value="ZeroErr eRob&#xa;(custom CAN)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffe6cc;strokeColor=#d79b00;" parent="p2_hw" vertex="1">
+                    <mxGeometry x="736" y="38" width="348" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="hw_a4" value="CubeMars actuators&#xa;(CAN)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffe6cc;strokeColor=#d79b00;" parent="p2_hw" vertex="1">
+                    <mxGeometry x="1098" y="38" width="348" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="hw_a5" value="Tico suction pump&#xa;(ODrive / GPIO)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffe6cc;strokeColor=#d79b00;" parent="p2_hw" vertex="1">
+                    <mxGeometry x="1460" y="38" width="348" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="hw_s1" value="Joint encoders&#xa;(pos · vel · current)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" parent="p2_hw" vertex="1">
+                    <mxGeometry x="12" y="102" width="348" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="hw_s2" value="ATI Net F/T (CAN)&#xa;+ Kinova built-in F/T" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" parent="p2_hw" vertex="1">
+                    <mxGeometry x="374" y="102" width="348" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="hw_s3" value="Basler stereo cameras&#xa;(head + wrists)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" parent="p2_hw" vertex="1">
+                    <mxGeometry x="736" y="102" width="348" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="hw_s4" value="Tilt · Power/battery&#xa;· Wiferion charger" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" parent="p2_hw" vertex="1">
+                    <mxGeometry x="1098" y="102" width="348" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="hw_s5" value="SpaceMouse · Joystick · Stream Deck&#xa;(human input)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" parent="p2_hw" vertex="1">
+                    <mxGeometry x="1460" y="102" width="348" height="54" as="geometry"/>
+                </mxCell>
+                <mxCell id="p2_sense" value="②  SENSING / DRIVERS   ·   proprioception + raw signals → channels" style="swimlane;rounded=1;html=1;whiteSpace=wrap;startSize=30;fontStyle=1;fontSize=14;fillColor=#dae8fc;strokeColor=#6c8ebf;verticalAlign=top;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="250" width="1820" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="se_1" value="★ joints_control&#xa;encoders + F/T → joints_status;  streams cyclic-position setpoints to drives" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;align=left;spacingLeft=6;" parent="p2_sense" vertex="1">
+                    <mxGeometry x="12" y="38" width="590" height="48" as="geometry"/>
+                </mxCell>
+                <mxCell id="se_2" value="basler → camera_image&#xa;(HW-triggered, synced to joints_status)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;align=left;spacingLeft=6;" parent="p2_sense" vertex="1">
+                    <mxGeometry x="618" y="38" width="590" height="48" as="geometry"/>
+                </mxCell>
+                <mxCell id="se_3" value="suction_tool (tico) → tico_suction_status&#xa;(bank pressures / vacuum)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;align=left;spacingLeft=6;" parent="p2_sense" vertex="1">
+                    <mxGeometry x="1224" y="38" width="584" height="48" as="geometry"/>
+                </mxCell>
+                <mxCell id="se_4" value="zeroerr_server → zeroerr_response&#xa;(eRob actuator driver)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;align=left;spacingLeft=6;" parent="p2_sense" vertex="1">
+                    <mxGeometry x="12" y="94" width="590" height="48" as="geometry"/>
+                </mxCell>
+                <mxCell id="se_5" value="tilt_sensor · power_system · wiferion · os&#xa;(→ *_status)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;align=left;spacingLeft=6;" parent="p2_sense" vertex="1">
+                    <mxGeometry x="618" y="94" width="590" height="48" as="geometry"/>
+                </mxCell>
+                <mxCell id="se_6" value="spacenavd · joystick · stream_deck&#xa;(human input devices)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;align=left;spacingLeft=6;" parent="p2_sense" vertex="1">
+                    <mxGeometry x="1224" y="94" width="584" height="48" as="geometry"/>
+                </mxCell>
+                <mxCell id="p2_rep" value="③  REPRESENTATION   ·   perception · mapping/localization · proprioceptive state" style="swimlane;rounded=1;html=1;whiteSpace=wrap;startSize=30;fontStyle=1;fontSize=14;fillColor=#d0ebe6;strokeColor=#2d7d6f;verticalAlign=top;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="420" width="1820" height="210" as="geometry"/>
+                </mxCell>
+                <mxCell id="re_1" value="stereo_rectifier → stereo (learned depth, TensorRT)&#xa;→ stereo_depth_image_*  (RGB + depth + disparity + pose)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#2d7d6f;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_rep" vertex="1">
+                    <mxGeometry x="12" y="38" width="444" height="76" as="geometry"/>
+                </mxCell>
+                <mxCell id="re_2" value="metal_parts_segmenter&#xa;per-pixel instance / class masks (TensorRT)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#2d7d6f;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_rep" vertex="1">
+                    <mxGeometry x="466" y="38" width="444" height="76" as="geometry"/>
+                </mxCell>
+                <mxCell id="re_3" value="pose_estimation&#xa;SE(3) demonstrated_T_current&#xa;(GPU exhaustive search — demo-driven)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#2d7d6f;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_rep" vertex="1">
+                    <mxGeometry x="920" y="38" width="444" height="76" as="geometry"/>
+                </mxCell>
+                <mxCell id="re_4" value="items_detector · objects_detector · label_detector&#xa;(learned bboxes / keypoints / OCR)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#2d7d6f;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_rep" vertex="1">
+                    <mxGeometry x="1374" y="38" width="434" height="76" as="geometry"/>
+                </mxCell>
+                <mxCell id="re_5" value="voxel_mapper&#xa;occupancy voxels + 2.5-D elevation map&#xa;(collision + navigation)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#2d7d6f;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_rep" vertex="1">
+                    <mxGeometry x="12" y="122" width="444" height="76" as="geometry"/>
+                </mxCell>
+                <mxCell id="re_6" value="global_camera_pose&#xa;feature match + RANSAC PnP&#xa;relocalization in prebuilt map" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#2d7d6f;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_rep" vertex="1">
+                    <mxGeometry x="466" y="122" width="444" height="76" as="geometry"/>
+                </mxCell>
+                <mxCell id="re_7" value="global_robot_pose&#xa;global_T_local (base localization)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#2d7d6f;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_rep" vertex="1">
+                    <mxGeometry x="920" y="122" width="444" height="76" as="geometry"/>
+                </mxCell>
+                <mxCell id="re_8" value="★ behavior_status  (proprioceptive state)&#xa;EE / part poses · joint pos+vel · F/T wrench&#xa;(assembled in behavior_control @200 Hz)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#eafaf6;strokeColor=#2d7d6f;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;fontStyle=1;" parent="p2_rep" vertex="1">
+                    <mxGeometry x="1374" y="122" width="434" height="76" as="geometry"/>
+                </mxCell>
+                <mxCell id="p2_plan" value="④  PLANNING   ·   task (state machine) · arm motion planning + IK · base navigation" style="swimlane;rounded=1;html=1;whiteSpace=wrap;startSize=30;fontStyle=1;fontSize=14;fillColor=#e1d5e7;strokeColor=#9673a6;verticalAlign=top;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="650" width="1820" height="250" as="geometry"/>
+                </mxCell>
+                <mxCell id="pl_task" value="Task orchestration — state machines (task / LPP task).    ⚠  No symbolic task planner / TAMP yet — task sequencing is hand-authored state machines." style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#f5f5f5;strokeColor=#9673a6;align=left;spacingLeft=8;fontStyle=2;" parent="p2_plan" vertex="1">
+                    <mxGeometry x="12" y="38" width="1796" height="46" as="geometry"/>
+                </mxCell>
+                <mxCell id="pl_rrt" value="JointRrtModule&#xa;RRT-Connect (arm joint space + lifts)&#xa;collision: GPU voxel vs link capsules" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#9673a6;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_plan" vertex="1">
+                    <mxGeometry x="12" y="94" width="444" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="pl_prm" value="PrmModule / DualArmPrmModule&#xa;PRM roadmap (prebuilt)&#xa;steer-function collision check" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#9673a6;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_plan" vertex="1">
+                    <mxGeometry x="466" y="94" width="444" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="pl_ika" value="IK · analytic (one-shot pose)&#xa;Planar2/3Dof · SixDof (Pieper) · SphericalWrist&#xa;· SingleJoint · PanTilt look-at" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#9673a6;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_plan" vertex="1">
+                    <mxGeometry x="920" y="94" width="444" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="pl_ikq" value="IK · real-time differential&#xa;QPVelocity / QPWholeBody (OSQP + joint &amp; self-collision)&#xa;· Iterative Jacobian (pinv / DLS)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#f3ecfa;strokeColor=#9673a6;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;fontStyle=1;" parent="p2_plan" vertex="1">
+                    <mxGeometry x="1374" y="94" width="434" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="pl_gnav" value="global_navigation — RoutePlanner&#xa;Christofides TSP + A* (over elevation map)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#9673a6;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_plan" vertex="1">
+                    <mxGeometry x="12" y="174" width="590" height="64" as="geometry"/>
+                </mxCell>
+                <mxCell id="pl_nav" value="navigation — PathFollower&#xa;carrot pursuit + velocity-search local control" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#9673a6;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_plan" vertex="1">
+                    <mxGeometry x="618" y="174" width="590" height="64" as="geometry"/>
+                </mxCell>
+                <mxCell id="pl_drive" value="drive_planner — SE(2) RRT (goal-biased)&#xa;GPU voxel-vs-chassis · Chassis FK/IK (4-wheel AWS, analytic)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#9673a6;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_plan" vertex="1">
+                    <mxGeometry x="1224" y="174" width="584" height="64" as="geometry"/>
+                </mxCell>
+                <mxCell id="p2_ctrl" value="⑤  CONTROL   ·   behavior control (admittance + passivity) · joint control" style="swimlane;rounded=1;html=1;whiteSpace=wrap;startSize=30;fontStyle=1;fontSize=14;fillColor=#ffe6cc;strokeColor=#d79b00;verticalAlign=top;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="920" width="1820" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="ct_bc" value="★ behavior_control_module — 200 Hz servo loop&#xa;trajectory generation → admittance / hybrid Cartesian controller (+ passivity controllers + notch filters) → differential IK → JointsCommand (pos / vel / accel)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#d79b00;align=left;spacingLeft=8;verticalAlign=top;spacingTop=6;fontStyle=1;" parent="p2_ctrl" vertex="1">
+                    <mxGeometry x="12" y="40" width="1096" height="96" as="geometry"/>
+                </mxCell>
+                <mxCell id="ct_jc" value="Joint control law (joints_control)&#xa;cyclic-synchronous-position pass-through&#xa;+ feed-forward preshaping (2nd-order model).&#xa;Closed-loop PID runs on servo-drive firmware." style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#d79b00;align=left;spacingLeft=8;verticalAlign=top;spacingTop=6;" parent="p2_ctrl" vertex="1">
+                    <mxGeometry x="1128" y="40" width="680" height="96" as="geometry"/>
+                </mxCell>
+                <mxCell id="p2_e_hw_se" value="raw signals&#xa;(encoders · F/T · images · buttons)" style="endArrow=block;html=1;rounded=1;fontSize=10;strokeWidth=2;exitX=0.06;exitY=1;entryX=0.06;entryY=0;" parent="1" source="p2_hw" target="p2_sense" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p2_e_se_re" value="joints_status · camera_image · tico_status" style="endArrow=block;html=1;rounded=1;fontSize=10;strokeWidth=2;exitX=0.06;exitY=1;entryX=0.06;entryY=0;" parent="1" source="p2_sense" target="p2_rep" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p2_e_re_pl" value="voxel/elevation map · global_robot_pose · object pose/mask · behavior_status" style="endArrow=block;html=1;rounded=1;fontSize=10;strokeWidth=2;exitX=0.06;exitY=1;entryX=0.06;entryY=0;" parent="1" source="p2_rep" target="p2_plan" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p2_e_pl_ct" value="behavior_command&#xa;(motion-plan / IK targets · nav chassis velocity)" style="endArrow=block;html=1;rounded=1;fontSize=10;strokeWidth=2;exitX=0.06;exitY=1;entryX=0.06;entryY=0;" parent="1" source="p2_plan" target="p2_ctrl" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p2_e_loop" value="ACTUATION — joints_command → servo drives → joint torques    (closed loop @ 200 Hz)" style="endArrow=block;html=1;rounded=0;fontSize=12;fontStyle=1;strokeWidth=3;strokeColor=#b85450;fontColor=#8a2c2c;exitX=1;exitY=0.5;entryX=1;entryY=0.5;" parent="1" source="p2_ctrl" target="p2_hw" edge="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="1920" y="995"/>
+                            <mxPoint x="1920" y="145"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="p2_learn" value="ROBOT-LEARNING EXTENSIONS  (proposed — make the stack diffusion-IL / RL ready)" style="swimlane;rounded=1;html=1;whiteSpace=wrap;startSize=30;fontStyle=1;fontSize=14;dashed=1;fillColor=#eafaf0;strokeColor=#2d7d2d;verticalAlign=top;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="1130" width="1820" height="330" as="geometry"/>
+                </mxCell>
+                <mxCell id="lx_1" value="① End-to-end ONLINE 6-DoF object pose&#xa;learned category-level / CAD model-based → publish into ZzkApiStatus.&#xa;⇒ enables STATE-BASED RL / IL. Wire metal_parts_segmenter → pose (today disconnected)." style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#2d7d2d;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_learn" vertex="1">
+                    <mxGeometry x="12" y="40" width="440" height="130" as="geometry"/>
+                </mxCell>
+                <mxCell id="lx_2" value="② Reward module&#xa;success classifier (vision) or force + pose-error reward → reward_fn service / channel.&#xa;(sparse for insertion, dense shaping from wrench)." style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#2d7d2d;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_learn" vertex="1">
+                    <mxGeometry x="464" y="40" width="440" height="130" as="geometry"/>
+                </mxCell>
+                <mxCell id="lx_3" value="③ On-robot policy inference&#xa;Diffusion Policy / ACT / VLA (TensorRT/torch) — extend modules/learned_actions.&#xa;Emits zzk_api_command or behavior_command (low-latency vs external client)." style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#2d7d2d;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_learn" vertex="1">
+                    <mxGeometry x="916" y="40" width="440" height="130" as="geometry"/>
+                </mxCell>
+                <mxCell id="lx_4" value="④ Gym env wrapper (MmtOnlineRlEnv)&#xa;assemble obs · (de)normalize action · expose intervention flag.&#xa;(already prototyped in ptr / rl_env_flow)." style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#2d7d2d;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_learn" vertex="1">
+                    <mxGeometry x="1368" y="40" width="440" height="130" as="geometry"/>
+                </mxCell>
+                <mxCell id="lx_5" value="⑤ Online transition logger + replay buffer&#xa;(obs, a, r, next, done, intervene) — build on the npz rippers + training_data_log channel.&#xa;actor/learner split (RLPD / SAC)." style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#2d7d2d;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_learn" vertex="1">
+                    <mxGeometry x="12" y="182" width="440" height="130" as="geometry"/>
+                </mxCell>
+                <mxCell id="lx_6" value="⑥ Autonomous reset + safety envelope&#xa;reset-free online RL: auto-home behavior + force / workspace limits &amp; watchdog.&#xa;critical for hands-off real-world training." style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#2d7d2d;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_learn" vertex="1">
+                    <mxGeometry x="464" y="182" width="440" height="130" as="geometry"/>
+                </mxCell>
+                <mxCell id="lx_7" value="⑦ Pose / wrench state estimator&#xa;temporal filtering / factor graph over pose_estimation + wrench → smooth low-dim state.&#xa;reduces observation noise for state-based policy." style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#2d7d2d;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_learn" vertex="1">
+                    <mxGeometry x="916" y="182" width="440" height="130" as="geometry"/>
+                </mxCell>
+                <mxCell id="lx_8" value="⑧ Sim + domain randomization&#xa;use the simulation module for pretraining &amp; sim-to-real;&#xa;randomize friction / F/T noise / part pose." style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#2d7d2d;align=left;spacingLeft=6;verticalAlign=top;spacingTop=4;" parent="p2_learn" vertex="1">
+                    <mxGeometry x="1368" y="182" width="440" height="130" as="geometry"/>
+                </mxCell>
+                <mxCell id="p2_e_l1" value="object pose → representation" style="endArrow=block;html=1;rounded=1;dashed=1;fontSize=10;strokeColor=#2d7d2d;fontColor=#1a5c1a;exitX=0.25;exitY=0;entryX=0.5;entryY=1;" parent="1" source="lx_1" target="p2_rep" edge="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="290" y="640"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="p2_e_l3" value="policy → control / API" style="endArrow=block;html=1;rounded=1;dashed=1;fontSize=10;strokeColor=#2d7d2d;fontColor=#1a5c1a;exitX=0.5;exitY=0;entryX=0.6;entryY=1;" parent="1" source="lx_3" target="p2_ctrl" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p2_legend" value="Down arrows = SENSE → REPRESENT → PLAN → DECIDE.   Right red arrow = ACTUATE (closed loop).   ★ = key online-RL touch-point.   Green dashed = proposed additions (not yet in mmt_zebase).   Page 1 has the detailed comm/control flow with file:line." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#333333;align=left;spacingLeft=12;fontSize=12;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="1476" width="1820" height="48" as="geometry"/>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+    <diagram name="reproduction-seams" id="zzkReproductionSeams">
+        <mxGraphModel dx="1040" dy="723" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="2000" pageHeight="1230" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="p3_title" value="mmt_zebase — reproduction seams &amp; runtime substrate  (what you re-author / must understand to stand this up on new hardware)" style="text;html=1;fontSize=18;fontStyle=1;align=left;verticalAlign=middle;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="14" width="1800" height="28" as="geometry"/>
+                </mxCell>
+                <mxCell id="p3_desc" value="SEAM 1 · ROBOT DESCRIPTION / KINEMATIC MODEL" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e8f0fe;strokeColor=#6c8ebf;verticalAlign=top;align=left;fontStyle=1;fontSize=13;spacingLeft=10;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="60" width="560" height="520" as="geometry"/>
+                </mxCell>
+                <mxCell id="pd1" value="CAD model — Onshape" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;" parent="1" vertex="1">
+                    <mxGeometry x="90" y="112" width="460" height="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="pd2" value="mmt_onshape → robot_description.json&#xa;(config/&lt;species&gt;/onshape/)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;" parent="1" vertex="1">
+                    <mxGeometry x="90" y="178" width="460" height="48" as="geometry"/>
+                </mxCell>
+                <mxCell id="pd3" value="RobotDescription + KinematicModel  (mmt_robot)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontStyle=1;" parent="1" vertex="1">
+                    <mxGeometry x="90" y="252" width="460" height="48" as="geometry"/>
+                </mxCell>
+                <mxCell id="pd4" value="robot_description_validation&#xa;(collision-filter / geometry checks)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;" parent="1" vertex="1">
+                    <mxGeometry x="90" y="326" width="460" height="48" as="geometry"/>
+                </mxCell>
+                <mxCell id="pd5" value="Defines everything downstream:&#xa;• parts · joints &amp; limits&#xa;• link geometry / collision capsules&#xa;• F/T sensor mounting · gravity model&#xa;• tip / gripper_tip / TCP frames · wheel geometry" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#f5f9ff;strokeColor=#6c8ebf;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontStyle=2;" parent="1" vertex="1">
+                    <mxGeometry x="90" y="400" width="460" height="110" as="geometry"/>
+                </mxCell>
+                <mxCell id="pd_e1" style="endArrow=block;html=1;rounded=1;" parent="1" source="pd1" target="pd2" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="pd_e2" style="endArrow=block;html=1;rounded=1;" parent="1" source="pd2" target="pd3" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="pd_e3" style="endArrow=block;html=1;rounded=1;" parent="1" source="pd3" target="pd4" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p3_stack" value="RUNTIME STACK (Pages 1–2, condensed)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;verticalAlign=top;align=left;fontStyle=1;fontSize=13;spacingLeft=10;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="630" y="60" width="420" height="520" as="geometry"/>
+                </mxCell>
+                <mxCell id="ps1" value="Sensing / drivers" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;" parent="1" vertex="1">
+                    <mxGeometry x="680" y="112" width="320" height="44" as="geometry"/>
+                </mxCell>
+                <mxCell id="ps2" value="Representation" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d0ebe6;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="680" y="178" width="320" height="44" as="geometry"/>
+                </mxCell>
+                <mxCell id="ps3" value="Planning + IK" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#e1d5e7;strokeColor=#9673a6;" parent="1" vertex="1">
+                    <mxGeometry x="680" y="244" width="320" height="44" as="geometry"/>
+                </mxCell>
+                <mxCell id="ps4" value="Control (200 Hz)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffe6cc;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="680" y="310" width="320" height="44" as="geometry"/>
+                </mxCell>
+                <mxCell id="ps5" value="Hardware (via HAL ↓)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#f5f5f5;strokeColor=#666666;" parent="1" vertex="1">
+                    <mxGeometry x="680" y="376" width="320" height="44" as="geometry"/>
+                </mxCell>
+                <mxCell id="ps_note" value="Every layer is parameterized by the description (◀) and its config JSON (▼)." style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#666666;align=left;spacingLeft=8;fontStyle=2;" parent="1" vertex="1">
+                    <mxGeometry x="680" y="440" width="320" height="60" as="geometry"/>
+                </mxCell>
+                <mxCell id="ps_e1" style="endArrow=block;html=1;rounded=1;" parent="1" source="ps1" target="ps2" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ps_e2" style="endArrow=block;html=1;rounded=1;" parent="1" source="ps2" target="ps3" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ps_e3" style="endArrow=block;html=1;rounded=1;" parent="1" source="ps3" target="ps4" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ps_e4" style="endArrow=block;html=1;rounded=1;" parent="1" source="ps4" target="ps5" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p3_e_desc_stack" value="parameterizes ▶&#xa;IK · planners · collision · admittance · FK" style="endArrow=block;html=1;rounded=1;strokeWidth=2;fontSize=10;fontStyle=1;dashed=1;strokeColor=#3a5a9a;fontColor=#26407a;" parent="1" source="pd5" target="ps4" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p3_hal" value="SEAM 2 · HARDWARE ABSTRACTION LAYER  (the swap boundary)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2e6;strokeColor=#d79b00;verticalAlign=top;align=left;fontStyle=1;fontSize=13;spacingLeft=10;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="1080" y="60" width="880" height="250" as="geometry"/>
+                </mxCell>
+                <mxCell id="ph_agg" value="JointsControlBus — one aggregator, N pluggable buses" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#d79b00;fontStyle=1;" parent="1" vertex="1">
+                    <mxGeometry x="1110" y="106" width="820" height="38" as="geometry"/>
+                </mxCell>
+                <mxCell id="ph_div" value="──────  portable software ▲    |    ▼ hardware-specific  ──────" style="text;html=1;fontSize=11;fontStyle=2;align=center;fontColor=#8a5a00;" parent="1" vertex="1">
+                    <mxGeometry x="1110" y="150" width="820" height="20" as="geometry"/>
+                </mxCell>
+                <mxCell id="ph_b1" value="CANopen DSP402" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;fillColor=#ffe6cc;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="1110" y="178" width="195" height="44" as="geometry"/>
+                </mxCell>
+                <mxCell id="ph_b2" value="Kinova Gen3 (+F/T,gripper)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;fillColor=#ffe6cc;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="1315" y="178" width="195" height="44" as="geometry"/>
+                </mxCell>
+                <mxCell id="ph_b3" value="CubeMars (CAN)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;fillColor=#ffe6cc;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="1520" y="178" width="195" height="44" as="geometry"/>
+                </mxCell>
+                <mxCell id="ph_b4" value="ATI Net-F/T (CAN)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;fillColor=#ffe6cc;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="1725" y="178" width="205" height="44" as="geometry"/>
+                </mxCell>
+                <mxCell id="ph_d1" value="Loopback" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;fillColor=#d5e8d4;strokeColor=#2d7d2d;" parent="1" vertex="1">
+                    <mxGeometry x="1110" y="230" width="195" height="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="ph_d2" value="Simulation" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;fillColor=#d5e8d4;strokeColor=#2d7d2d;" parent="1" vertex="1">
+                    <mxGeometry x="1315" y="230" width="195" height="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="ph_d3" value="Replay" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;fillColor=#d5e8d4;strokeColor=#2d7d2d;" parent="1" vertex="1">
+                    <mxGeometry x="1520" y="230" width="195" height="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="ph_note" value="new HW ⇒ new bus impl" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;fillColor=#fff2cc;strokeColor=#d6b656;fontStyle=2;" parent="1" vertex="1">
+                    <mxGeometry x="1725" y="230" width="205" height="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="p3_frames" value="COORDINATE FRAMES (TF)  ·  correct obs &amp; bring-up depend on these" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#eef7f4;strokeColor=#2d7d6f;verticalAlign=top;align=left;fontStyle=1;fontSize=13;spacingLeft=10;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="1080" y="330" width="880" height="250" as="geometry"/>
+                </mxCell>
+                <mxCell id="pf_text" value="global&#xa; └─ local&#xa;     └─ chassis&#xa;         ├─ chest ─ head ─ camera_head_left&#xa;         ├─ left_lift ─ left_arm … tip ─ left_gripper_tip (TCP)&#xa;         └─ right_lift ─ right_arm … tip ─ right_gripper_tip (TCP)&#xa;&#xa;Surfaced in ZzkApiStatus:  global_T_local · chassis_T_chest&#xa;· chest_T_head · robot_T_camera · state[11×6]" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fontFamily=Courier New;fillColor=#ffffff;strokeColor=#2d7d6f;align=left;verticalAlign=top;spacingLeft=10;spacingTop=8;" parent="1" vertex="1">
+                    <mxGeometry x="1110" y="376" width="820" height="188" as="geometry"/>
+                </mxCell>
+                <mxCell id="p3_cfg" value="SEAM 3 · CONFIG / PARAMETERS  (re-author these for a new robot)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f3ecfa;strokeColor=#9673a6;verticalAlign=top;align=left;fontStyle=1;fontSize=13;spacingLeft=10;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="610" width="940" height="300" as="geometry"/>
+                </mxCell>
+                <mxCell id="pc_tree" value="config/&lt;species&gt;/        (tzkgc · tzkmc · tzt · tm · …)&#xa;  ├─ common/       shared defaults&#xa;  ├─ robot/        real-hardware run&#xa;  ├─ loopback/     no-HW dev&#xa;  ├─ simulation/   physics sim&#xa;  ├─ replay*/      from logs&#xa;  ├─ onshape/      robot_description.json&#xa;  └─ 0000 … 000N/  per-serial overrides&#xa;&#xa;parameters/*.h → typed schema per JSON" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fontFamily=Courier New;fillColor=#ffffff;strokeColor=#9673a6;align=left;verticalAlign=top;spacingLeft=10;spacingTop=8;" parent="1" vertex="1">
+                    <mxGeometry x="90" y="662" width="430" height="238" as="geometry"/>
+                </mxCell>
+                <mxCell id="pc_note" value="Override order:  common → variant → serial.&#xa;&#xa;Each module reads its own params file:&#xa; behavior_control.json · zzk_api_server.json&#xa; · teleop.json · data_logger.json · processes.json …&#xa;&#xa;Reproduction ≈ re-author these JSONs&#xa; + robot_description for the new robot." style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#faf6ff;strokeColor=#9673a6;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="540" y="662" width="430" height="238" as="geometry"/>
+                </mxCell>
+                <mxCell id="p3_deploy" value="SEAM 4 · DEPLOYMENT / ORCHESTRATION  (process_control)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#eafaf0;strokeColor=#2d7d2d;verticalAlign=top;align=left;fontStyle=1;fontSize=13;spacingLeft=10;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="1010" y="610" width="950" height="300" as="geometry"/>
+                </mxCell>
+                <mxCell id="pdp_fields" value="processes.json  (per process):&#xa;  name · binary · args · envs&#xa;  auto_start · realtime&#xa;  cpumask · computer" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fontFamily=Courier New;fillColor=#ffffff;strokeColor=#2d7d2d;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="1050" y="662" width="360" height="128" as="geometry"/>
+                </mxCell>
+                <mxCell id="pdp_note" value="process_control supervises all (auto_start, restart).&#xa;shmem within a host · TCP across hosts.&#xa;&#39;computer&#39; maps process → machine." style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;fillColor=#f2fbf5;strokeColor=#2d7d2d;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontStyle=2;" parent="1" vertex="1">
+                    <mxGeometry x="1050" y="800" width="360" height="98" as="geometry"/>
+                </mxCell>
+                <mxCell id="pc_rt" value="RT control PC  (realtime · cpumask pinned)&#xa; joints_control · behavior_control · zzk_api_server · teleop" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffe6cc;strokeColor=#d79b00;align=left;spacingLeft=8;verticalAlign=top;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="1440" y="662" width="490" height="68" as="geometry"/>
+                </mxCell>
+                <mxCell id="pc_gpu" value="GPU perception PC&#xa; stereo · pose_estimation · metal_parts_segmenter · voxel_mapper" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d0ebe6;strokeColor=#2d7d6f;align=left;spacingLeft=8;verticalAlign=top;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="1440" y="742" width="490" height="68" as="geometry"/>
+                </mxCell>
+                <mxCell id="pc_ext" value="External RL host&#xa; policy / learner  (TCP :8888 / :8889)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#dae8fc;strokeColor=#6c8ebf;align=left;spacingLeft=8;verticalAlign=top;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="1440" y="822" width="490" height="68" as="geometry"/>
+                </mxCell>
+                <mxCell id="p3_sub" value="RUNTIME SUBSTRATE · mmt_system  (the floor under every box)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#eeeeee;strokeColor=#333333;verticalAlign=top;align=left;fontStyle=1;fontSize=13;spacingLeft=10;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="940" width="1920" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="su1" value="Shmem pub/sub channels&#xa;(channels.h registry)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#333333;" parent="1" vertex="1">
+                    <mxGeometry x="60" y="985" width="300" height="88" as="geometry"/>
+                </mxCell>
+                <mxCell id="su2" value="ShmemHistoryBuffer&#xa;(bounded per-channel history)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#333333;" parent="1" vertex="1">
+                    <mxGeometry x="375" y="985" width="300" height="88" as="geometry"/>
+                </mxCell>
+                <mxCell id="su3" value="message_synchronizer&#xa;(time-align across channels)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#333333;" parent="1" vertex="1">
+                    <mxGeometry x="690" y="985" width="300" height="88" as="geometry"/>
+                </mxCell>
+                <mxCell id="su4" value="periodic_timer + RT sched&#xa;(200 Hz · overrun asserts)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#333333;" parent="1" vertex="1">
+                    <mxGeometry x="1005" y="985" width="300" height="88" as="geometry"/>
+                </mxCell>
+                <mxCell id="su5" value="api_types + MMT_SERIALIZABLE&#xa;(typed messages / conversions)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#333333;" parent="1" vertex="1">
+                    <mxGeometry x="1320" y="985" width="300" height="88" as="geometry"/>
+                </mxCell>
+                <mxCell id="su6" value="process_control + data_logger&#xa;(supervision + recording)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#333333;" parent="1" vertex="1">
+                    <mxGeometry x="1635" y="985" width="305" height="88" as="geometry"/>
+                </mxCell>
+                <mxCell id="p3_time" value="TIME &amp; SYNC:  cameras HW-triggered off joints_status · every message timestamped · observation_timestamp aligns action↔obs · message_synchronizer GetNearest · 200 Hz control vs ~10–15 Hz perception   ⇒   correct obs–action pairing for learning." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fffbe6;strokeColor=#d6b656;align=left;spacingLeft=12;fontSize=12;fontStyle=2;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="1110" width="1920" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="p3_e_cfg_stack" value="params ▼ (stamps every module)" style="endArrow=block;html=1;rounded=1;dashed=1;strokeColor=#9673a6;fontColor=#6b4a86;fontSize=10;exitX=0.35;exitY=0;entryX=0.5;entryY=1;" parent="1" source="p3_cfg" target="ps5" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p3_e_stack_hal" value="joints_command / joints_status (via HAL)" style="endArrow=block;html=1;rounded=1;fontSize=10;exitX=1;exitY=0.8;entryX=0;entryY=0.5;" parent="1" source="ps5" target="ph_agg" edge="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="1040" y="398"/>
+                            <mxPoint x="1040" y="125"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+    <diagram name="data-learning-lifecycle" id="zzkDataLearningLifecycle">
+        <mxGraphModel dx="1040" dy="723" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="2000" pageHeight="1040" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="p4_title" value="mmt_zebase — data &amp; learning lifecycle  (the offline / dev flows that make it a robot-learning base)" style="text;html=1;fontSize=18;fontStyle=1;align=left;verticalAlign=middle;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="14" width="1800" height="28" as="geometry"/>
+                </mxCell>
+                <mxCell id="p4_A" value="A · OFFLINE DATA &amp; TRAINING PIPELINE  (log → rip → dataset → policy)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#eef7f4;strokeColor=#2d7d6f;verticalAlign=top;align=left;fontStyle=1;fontSize=14;spacingLeft=10;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="60" width="1920" height="380" as="geometry"/>
+                </mxCell>
+                <mxCell id="a_run" value="Running robot&#xa;all modules publish channels&#xa;(behavior_status · stereo_depth · tico …)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#2d7d6f;align=left;spacingLeft=8;verticalAlign=top;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="70" y="150" width="250" height="90" as="geometry"/>
+                </mxCell>
+                <mxCell id="a_log" value="data_logger → mmt_logs&#xa;data_logger.json:&#xa; size / rotation / disk policy" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#2d7d6f;align=left;spacingLeft=8;verticalAlign=top;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="360" y="150" width="250" height="90" as="geometry"/>
+                </mxCell>
+                <mxCell id="a_rip" value="RIPPERS  (log → dataset) · mmt/zebase/rippers" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f2fbf5;strokeColor=#2d7d6f;verticalAlign=top;align=left;fontStyle=1;fontSize=12;spacingLeft=8;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="650" y="100" width="620" height="290" as="geometry"/>
+                </mxCell>
+                <mxCell id="a_rip_txt" value="State / episode:  zzk_npz_ripper · tzk_npz_ripper&#xa;   · ★ insertion_detection_behavior_npz_ripper&#xa;   · pose_estimation_ripper · link_pose_ripper&#xa;&#xa;Images:  depth_ripper · image_ripper · label_detection_ripper&#xa;&#xa;Events / task:  task_status_transition · task_status_fault&#xa;   · gttr_event · channel_ripper&#xa;&#xa;Assemble episodes:  merge_timesteps_to_episode.py" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#2d7d6f;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="668" y="140" width="584" height="234" as="geometry"/>
+                </mxCell>
+                <mxCell id="a_ds" value="Dataset (.npz episodes)&#xa; obs · action · wrench&#xa; · images · poses · timestamps" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#2d7d6f;align=left;spacingLeft=8;verticalAlign=top;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="1310" y="150" width="270" height="90" as="geometry"/>
+                </mxCell>
+                <mxCell id="a_train" value="Offline training (proposed)&#xa;Diffusion Policy / ACT / BC&#xa;or offline RL → policy ckpt" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#2d7d2d;dashed=1;align=left;spacingLeft=8;verticalAlign=top;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="1620" y="140" width="310" height="110" as="geometry"/>
+                </mxCell>
+                <mxCell id="a_e1" value="record" style="endArrow=block;html=1;rounded=1;fontSize=10;" parent="1" source="a_run" target="a_log" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="a_e2" value="logs" style="endArrow=block;html=1;rounded=1;fontSize=10;" parent="1" source="a_log" target="a_rip" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="a_e3" value="" style="endArrow=block;html=1;rounded=1;" parent="1" source="a_rip" target="a_ds" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="a_e4" value="train" style="endArrow=block;html=1;rounded=1;fontSize=10;" parent="1" source="a_ds" target="a_train" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p4_B" value="B · ONLINE RL LOOP  (full detail on Page 1)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;verticalAlign=top;align=left;fontStyle=1;fontSize=14;spacingLeft=10;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="470" width="1240" height="240" as="geometry"/>
+                </mxCell>
+                <mxCell id="b_actor" value="Actor · zzk_api_client&#xa;send_command / receive_status (TCP:8888)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;" parent="1" vertex="1">
+                    <mxGeometry x="70" y="540" width="270" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="b_robot" value="Robot (mmt_zebase)&#xa;behavior_control → joints → HW" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;" parent="1" vertex="1">
+                    <mxGeometry x="380" y="540" width="270" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="b_learn" value="Learner (SAC / RLPD)&#xa;update from replay" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;" parent="1" vertex="1">
+                    <mxGeometry x="690" y="540" width="250" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="b_rb" value="Replay buffers&#xa;interaction + intervention" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;shape=cylinder3;boundedLbl=1;backgroundOutline=1;" parent="1" vertex="1">
+                    <mxGeometry x="720" y="630" width="190" height="60" as="geometry"/>
+                </mxCell>
+                <mxCell id="b_int" value="SpaceMouse intervention&#xa;last-writer-wins on behavior_command" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#82b366;" parent="1" vertex="1">
+                    <mxGeometry x="970" y="540" width="270" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="b_e1" value="action" style="endArrow=block;html=1;rounded=1;fontSize=10;exitX=1;exitY=0.35;entryX=0;entryY=0.35;" parent="1" source="b_actor" target="b_robot" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="b_e2" value="obs · reward" style="endArrow=block;html=1;rounded=1;fontSize=10;exitX=0;exitY=0.7;entryX=1;entryY=0.7;" parent="1" source="b_robot" target="b_actor" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="b_e3" value="transitions" style="endArrow=block;html=1;rounded=1;fontSize=10;" parent="1" source="b_actor" target="b_learn" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="b_e4" value="weights" style="endArrow=block;html=1;rounded=1;dashed=1;fontSize=10;exitX=0.5;exitY=1;entryX=0.5;entryY=1;" parent="1" source="b_learn" target="b_actor" edge="1">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="815" y="720"/>
+                            <mxPoint x="205" y="720"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="b_e5" style="endArrow=none;html=1;rounded=1;" parent="1" source="b_learn" target="b_rb" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="b_e6" value="override" style="endArrow=block;html=1;rounded=1;dashed=1;strokeColor=#2d7d2d;fontColor=#1a5c1a;fontSize=10;" parent="1" source="b_int" target="b_robot" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p4_C" value="C · DEV / SIM / REPLAY BACKENDS  (swap at HAL seam — Page 3 · Seam 2)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;verticalAlign=top;align=left;fontStyle=1;fontSize=14;spacingLeft=10;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="1300" y="470" width="660" height="240" as="geometry"/>
+                </mxCell>
+                <mxCell id="c_sim" value="simulation (physics)&#xa;same modules · simulation_bus" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#2d7d2d;" parent="1" vertex="1">
+                    <mxGeometry x="1320" y="540" width="290" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="c_lb" value="loopback&#xa;no hardware · spoofed status" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#2d7d2d;" parent="1" vertex="1">
+                    <mxGeometry x="1320" y="620" width="290" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="c_rp" value="replay&#xa;re-publish recorded logs" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#d5e8d4;strokeColor=#2d7d2d;" parent="1" vertex="1">
+                    <mxGeometry x="1630" y="540" width="310" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="c_note" value="policy dev · CI · sim-to-real pretraining" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#666666;fontStyle=2;" parent="1" vertex="1">
+                    <mxGeometry x="1630" y="620" width="310" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="p4_D" value="D · CALIBRATION / COMMISSIONING  (pre-step → writes into config, Seam 3)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f3ecfa;strokeColor=#9673a6;verticalAlign=top;align=left;fontStyle=1;fontSize=14;spacingLeft=10;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="740" width="1240" height="250" as="geometry"/>
+                </mxCell>
+                <mxCell id="d_cam" value="Camera intrinsics + extrinsics&#xa;hand-eye robot_T_camera" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#9673a6;" parent="1" vertex="1">
+                    <mxGeometry x="70" y="800" width="280" height="120" as="geometry"/>
+                </mxCell>
+                <mxCell id="d_ft" value="F/T tare + gravity compensation&#xa;(behavior_control)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#9673a6;" parent="1" vertex="1">
+                    <mxGeometry x="370" y="800" width="280" height="120" as="geometry"/>
+                </mxCell>
+                <mxCell id="d_wheel" value="Chassis wheel calibration&#xa;(odometry / all-wheel-steer)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#9673a6;" parent="1" vertex="1">
+                    <mxGeometry x="670" y="800" width="270" height="120" as="geometry"/>
+                </mxCell>
+                <mxCell id="d_kin" value="CAD → kinematics (Onshape)&#xa;robot_description.json" style="rounded=1;whiteSpace=wrap;html=1;fontSize=11;fillColor=#ffffff;strokeColor=#9673a6;" parent="1" vertex="1">
+                    <mxGeometry x="960" y="800" width="300" height="120" as="geometry"/>
+                </mxCell>
+                <mxCell id="d_note" value="Redo for every new robot → results stored in config/ (Page 3 · Seam 3)." style="text;html=1;fontSize=11;fontStyle=2;align=left;fontColor=#6b4a86;" parent="1" vertex="1">
+                    <mxGeometry x="70" y="928" width="1190" height="24" as="geometry"/>
+                </mxCell>
+                <mxCell id="p4_E" value="E · SAFETY / FAULT LIFECYCLE  (enabler for autonomous online RL)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2e6;strokeColor=#d79b00;verticalAlign=top;align=left;fontStyle=1;fontSize=14;spacingLeft=10;spacingTop=6;" parent="1" vertex="1">
+                    <mxGeometry x="1300" y="740" width="660" height="250" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_init" value="Init" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;fillColor=#ffffff;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="1320" y="800" width="110" height="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_op" value="OperationEnabled" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;fillColor=#ffe6cc;strokeColor=#d79b00;fontStyle=1;" parent="1" vertex="1">
+                    <mxGeometry x="1470" y="800" width="170" height="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_qs" value="QuickStop" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;fillColor=#ffffff;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="1680" y="800" width="120" height="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_fault" value="Fault" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;fillColor=#f8cecc;strokeColor=#b85450;" parent="1" vertex="1">
+                    <mxGeometry x="1470" y="864" width="120" height="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_rec" value="FaultRecovery" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;fillColor=#ffffff;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="1620" y="864" width="170" height="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_ei1" style="endArrow=block;html=1;rounded=1;" parent="1" source="e_init" target="e_op" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_ei2" style="endArrow=block;startArrow=block;html=1;rounded=1;" parent="1" source="e_op" target="e_qs" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_ei3" style="endArrow=block;html=1;rounded=1;exitX=0.25;exitY=1;entryX=0.5;entryY=0;" parent="1" source="e_op" target="e_fault" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_ei4" style="endArrow=block;html=1;rounded=1;" parent="1" source="e_fault" target="e_rec" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_ei5" style="endArrow=block;html=1;rounded=1;dashed=1;exitX=1;exitY=0.5;entryX=0.75;entryY=1;" parent="1" source="e_rec" target="e_op" edge="1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e_note" value="+ behavior fault / ClearFault · watchdog (stale JointsStatus → abort) · ready_for_policy gate." style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;fillColor=#fffbe6;strokeColor=#d6b656;align=left;spacingLeft=8;fontStyle=2;" parent="1" vertex="1">
+                    <mxGeometry x="1320" y="920" width="620" height="44" as="geometry"/>
+                </mxCell>
+                <mxCell id="p4_legend" value="Page 1 = comm/control flow · Page 2 = layered hierarchy · Page 3 = reproduction seams · Page 4 = data &amp; learning lifecycle.   ★ = your current file.   Green dashed = proposed / not yet in mmt_zebase." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#333333;align=left;spacingLeft=12;fontSize=12;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="1004" width="1920" height="30" as="geometry"/>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+    <diagram name="algorithm-reference" id="zzkAlgorithmReference">
+        <mxGraphModel dx="1040" dy="723" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1920" pageHeight="820" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="p5_title" value="Algorithm reference — key equations &amp; why chosen  (starting points for reproduction; deliberately not exhaustive)" style="text;html=1;fontSize=18;fontStyle=1;align=left;verticalAlign=middle;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="12" width="1800" height="26" as="geometry"/>
+                </mxCell>
+                <mxCell id="p5_note" value="Symbols:  q joint angles · x task pose · v/a task vel/accel · J Jacobian · F/W wrench · Δt control tick · * = target.    Columns colored by layer (see Pages 2–3)." style="text;html=1;fontSize=12;fontStyle=2;align=left;verticalAlign=middle;fontColor=#555555;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="40" width="1800" height="20" as="geometry"/>
+                </mxCell>
+                <mxCell id="h1" value="CONTROL" style="text;html=1;fontSize=14;fontStyle=1;align=center;fontColor=#8a5a00;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="66" width="450" height="26" as="geometry"/>
+                </mxCell>
+                <mxCell id="h2" value="INVERSE KINEMATICS" style="text;html=1;fontSize=14;fontStyle=1;align=center;fontColor=#6b4a86;" parent="1" vertex="1">
+                    <mxGeometry x="505" y="66" width="450" height="26" as="geometry"/>
+                </mxCell>
+                <mxCell id="h3" value="PLANNING" style="text;html=1;fontSize=14;fontStyle=1;align=center;fontColor=#26407a;" parent="1" vertex="1">
+                    <mxGeometry x="970" y="66" width="450" height="26" as="geometry"/>
+                </mxCell>
+                <mxCell id="h4" value="PERCEPTION / STATE" style="text;html=1;fontSize=14;fontStyle=1;align=center;fontColor=#1f5a4f;" parent="1" vertex="1">
+                    <mxGeometry x="1435" y="66" width="450" height="26" as="geometry"/>
+                </mxCell>
+                <mxCell id="c1" value="&lt;b&gt;Admittance / hybrid Cartesian&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;a = a_ref + G_f(F−F*) − G_x(x−x_ref) − G_v(v−v_ref)&lt;br&gt;v ← v + a·Δt ;  x ← x ⊕ v·Δt  → IK&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: keeps contact force bounded on stiff position-controlled drives; the G_f term lowers interaction force during insertion.&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: mmt_behavior · behavior_action_control_utils.cc:203&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#fff8f0;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="110" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="c2" value="&lt;b&gt;Passivity controller (energy tank)&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;keep stored energy T ≥ 0;&lt;br&gt;gate control power so T never goes negative&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: guarantees passivity ⇒ stable contact under latency / stiff contact, where a raw admittance loop could go unstable.&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: mmt_behavior · behavior_action.h:166 (PassivityController)&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#fff8f0;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="272" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="c3" value="&lt;b&gt;Joint control (CSP + preshaping)&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;q_cmd = q_traj + (2ζ/ωn)·v + (1/ωn²)·a&lt;br&gt;(clamped) → drive runs its own PID&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: stream smooth setpoints at high rate (Cyclic Synchronous Position); feedforward cancels 2nd-order servo lag without retuning drive gains.&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: zebase joints_control_module.cc:407 · mmt_robot joints_control.cc:273&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#fff8f0;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="434" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="c4" value="&lt;b&gt;F/T gravity comp + tare&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;W_ext = W_meas − W_gravity(q) − W_tare&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: isolates the true contact wrench (removing tool weight &amp; sensor bias) so admittance &amp; insertion detection see only external force.&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: zebase behavior_control_module.cc:354–429&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#fff8f0;strokeColor=#d79b00;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="596" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="k1" value="&lt;b&gt;Differential QP velocity IK&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;x_dot = J(q)·q_dot&lt;br&gt;min ‖J·q_dot − x_dot*‖²_W + λ‖q_dot‖²&lt;br&gt;s.t. joint pos/vel/accel limits;&lt;br&gt;collision: n·J_p·q_dot ≤ −α·d&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: enforces limits + self-collision as hard constraints and resolves redundancy; convex QP (OSQP) is fast at 200 Hz — the control workhorse.&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: mmt_robot · qp_whole_body_velocity_inverse_kinematics.cc:648 (OSQP)&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#faf6ff;strokeColor=#9673a6;" parent="1" vertex="1">
+                    <mxGeometry x="505" y="110" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="k2" value="&lt;b&gt;Iterative Jacobian IK (pinv / DLS)&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;Δq = J⁺·Δx ,  q ← q + α·Δq&lt;br&gt;J⁺ = Jᵀ(JJᵀ)⁻¹   or DLS  Jᵀ(JJᵀ+λ²I)⁻¹&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: general for any chain with no closed form; DLS damps singularities. Used for planning seeds / snapping goals onto the roadmap.&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: mmt_robot · iterative_inverse_kinematics.cc:112 (pinv :176)&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#faf6ff;strokeColor=#9673a6;" parent="1" vertex="1">
+                    <mxGeometry x="505" y="272" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="k3" value="&lt;b&gt;Analytic IK (planar 2R · wrist · Pieper)&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;cosθ₂ = (x²+y²−l₁²−l₂²)/(2 l₁ l₂)&lt;br&gt;θ₁ = atan2(y,x) − atan2(l₂ sinθ₂, l₁+l₂ cosθ₂)&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: exact, all solutions, no iteration or singularity — used where geometry allows (3-DOF arm, spherical wrist, lift, pan-tilt head).&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: mmt_robot · planar_2dof:236 · six_dof:254 · spherical_wrist:189&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#faf6ff;strokeColor=#9673a6;" parent="1" vertex="1">
+                    <mxGeometry x="505" y="434" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="k4" value="&lt;b&gt;Chassis FK / IK (all-wheel-steer)&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;V_chassis = A·[wheel speeds]&lt;br&gt;[steer, drive] = B·V_chassis&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: a 4-wheel steer/drive base has an exact linear kinematic map (A, B constant) — no iteration needed.&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: mmt_robot · chassis_forward_kinematics.cc:91 · chassis_inverse_kinematics.cc:110&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#faf6ff;strokeColor=#9673a6;" parent="1" vertex="1">
+                    <mxGeometry x="505" y="596" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="pp1" value="&lt;b&gt;RRT-Connect (arm, joint space)&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;grow 2 trees; EXTEND step ε → q_rand;&lt;br&gt;CONNECT until trees meet;&lt;br&gt;collision-check edges vs voxels; shortcut-smooth&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: probabilistically complete in high-DOF joint space; bidirectional connect is fast for single-query planning where no closed-form path exists.&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: zebase joint_rrt_planner.h:116 · joint_rrt_module.cc:165&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#eef2fb;strokeColor=#3a5a9a;" parent="1" vertex="1">
+                    <mxGeometry x="970" y="110" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="pp2" value="&lt;b&gt;PRM roadmap (arm)&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;prebuilt graph G=(V,E); snap start/goal via IK;&lt;br&gt;graph search (Dijkstra/A*) + steer-function collision&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: multi-query — amortizes the roadmap build over repeated pick/place in a static cell; online queries are cheap.&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: zebase prm_module.cc:252 · mmt_planning prm_planner.h&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#eef2fb;strokeColor=#3a5a9a;" parent="1" vertex="1">
+                    <mxGeometry x="970" y="272" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="pp3" value="&lt;b&gt;A* + TSP (base global route)&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;f(n) = g(n) + h(n), expand min-f, h admissible&lt;br&gt;⇒ optimal path on grid;&lt;br&gt;multi-stop order via Christofides TSP (≤1.5× opt)&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: optimal &amp; complete, and cheap on the 2-D elevation grid.&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: mmt_nav · a_star_planner.h · route_planner.h:21 (Christofides)&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#eef2fb;strokeColor=#3a5a9a;" parent="1" vertex="1">
+                    <mxGeometry x="970" y="434" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="pp4" value="&lt;b&gt;PathFollower (base local)&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;carrot at lookahead L on path;&lt;br&gt;search (vx, vy, ω) minimizing collision, maximizing progress;&lt;br&gt;forward-simulate &amp; check vs elevation map&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: reactive obstacle avoidance around the global route at control rate.&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: mmt_nav · path_follower.h:150&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#eef2fb;strokeColor=#3a5a9a;" parent="1" vertex="1">
+                    <mxGeometry x="970" y="596" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="rr1" value="&lt;b&gt;Stereo depth&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;z = f·B / d&lt;br&gt;(d disparity, B baseline, f focal length)&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: passive metric depth (learned disparity network) feeds mapping (voxels/elevation) &amp; all perception.&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: zebase stereo_module.cc:280&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#eef7f4;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="1435" y="110" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="rr2" value="&lt;b&gt;6-DoF pose — exhaustive SE(3)&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;(R*,t*) = argmin Σ_i min_j ‖R·p_i + t − q_j‖&lt;br&gt;over a discretized (R, t) grid&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: global alignment of observed→demonstrated cloud without an initial guess — robust vs ICP local minima; demo-driven.&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: zebase pose_estimation_module.cc:55 · direct_exhaustive_search.cc:293&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#eef7f4;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="1435" y="272" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="rr3" value="&lt;b&gt;Relocalization — RANSAC PnP&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;min Σ ‖π(K[R|t]·P_i) − u_i‖²  over inliers;&lt;br&gt;RANSAC rejects outlier matches&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: robust camera pose in a prebuilt keyframe map from 2D–3D feature matches (SIFT/SuperPoint).&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: mmt_mapper · ransac_pnp_opencv.h:43 · global_pose_estimator.h:82&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#eef7f4;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="1435" y="434" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="rr4" value="&lt;b&gt;Forward kinematics / Jacobian&lt;/b&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot;&gt;T_tip = Π exp(ξ_i q_i)&lt;br&gt;x_dot = J(q)·q_dot     (from KinematicModel)&lt;/font&gt;&lt;br&gt;&lt;i&gt;Why: the shared FK/Jacobian primitive every controller &amp; IK reuses; fully defined by robot_description (Page 3, Seam 1).&lt;/i&gt;&lt;br&gt;&lt;font face=&quot;Courier New&quot; color=&quot;#888888&quot;&gt;src: mmt_robot · KinematicModel.BodyJacobianInRootFrame&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=10;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fillColor=#eef7f4;strokeColor=#2d7d6f;" parent="1" vertex="1">
+                    <mxGeometry x="1435" y="596" width="450" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="p5_legend" value="These are starting equations for orientation, not the exact implementations — see Page 1 for file:line anchors.   Enable draw.io math (Extras ▸ Mathematical Typesetting) if you prefer rendered LaTeX." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#333333;align=left;spacingLeft=12;fontSize=12;fontStyle=2;" parent="1" vertex="1">
+                    <mxGeometry x="40" y="762" width="1845" height="34" as="geometry"/>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+</mxfile>

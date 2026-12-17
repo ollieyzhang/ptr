@@ -1,0 +1,136 @@
+{
+  "task": "place_small",
+  "setups": [
+    {
+      "setup": "stiff",
+      "episodes": 7,
+      "episodes_with_label": 6,
+      "episodes_with_online": 7,
+      "episodes_without_online": 0,
+      "online_coverage_mean": 0.9210684273709484,
+      "tp": 4,
+      "fp": 0,
+      "fn": 2,
+      "tn": 1,
+      "detection_rate": 0.6666666666666666,
+      "detection_rate_ci95": [
+        0.29998832134152864,
+        0.9032306674407831
+      ],
+      "false_trip_rate": 0.0,
+      "false_trip_rate_ci95": [
+        0.0,
+        0.7934567085261071
+      ],
+      "peak_force_n_median": 10.329948425292969,
+      "peak_force_n_p95": 12.14139175415039,
+      "twist_norm_median": 0.00040719815297052264,
+      "twist_norm_p95": 0.00622970110271126,
+      "episodes_detail": [
+        {
+          "episode": "episode_000",
+          "log": "log_2026-10-07-13-50-42.985601383",
+          "steps": 120,
+          "labelled_success": true,
+          "has_online": true,
+          "online_tripped": false,
+          "first_label_step": 46,
+          "first_online_trip_step": null,
+          "hold_first_step": 105,
+          "hold_last_step": 114,
+          "online_steps_matched": 110
+        },
+        {
+          "episode": "episode_001",
+          "log": "log_2026-10-07-13-51-24",
+          "steps": 119,
+          "labelled_success": true,
+          "has_online": true,
+          "online_tripped": true,
+          "first_label_step": 16,
+          "first_online_trip_step": 61,
+          "hold_first_step": 104,
+          "hold_last_step": 113,
+          "online_steps_matched": 110
+        },
+        {
+          "episode": "episode_002",
+          "log": "log_2026-10-07-13-52-11",
+          "steps": 119,
+          "labelled_success": true,
+          "has_online": true,
+          "online_tripped": true,
+          "first_label_step": 29,
+          "first_online_trip_step": 84,
+          "hold_first_step": 104,
+          "hold_last_step": 113,
+          "online_steps_matched": 110
+        },
+        {
+          "episode": "episode_003",
+          "log": "log_2026-10-07-13-52-54.432180566",
+          "steps": 120,
+          "labelled_success": true,
+          "has_online": true,
+          "online_tripped": false,
+          "first_label_step": 40,
+          "first_online_trip_step": null,
+          "hold_first_step": 105,
+          "hold_last_step": 114,
+          "online_steps_matched": 110
+        },
+        {
+          "episode": "episode_004",
+          "log": "log_2026-10-07-13-53-38",
+          "steps": 120,
+          "labelled_success": true,
+          "has_online": true,
+          "online_tripped": true,
+          "first_label_step": 48,
+          "first_online_trip_step": 51,
+          "hold_first_step": 105,
+          "hold_last_step": 114,
+          "online_steps_matched": 110
+        },
+        {
+          "episode": "episode_005",
+          "log": "log_2026-10-07-13-54-21",
+          "steps": 119,
+          "labelled_success": true,
+          "has_online": true,
+          "online_tripped": true,
+          "first_label_step": 31,
+          "first_online_trip_step": 38,
+          "hold_first_step": 104,
+          "hold_last_step": 113,
+          "online_steps_matched": 110
+        },
+        {
+          "episode": "episode_006",
+          "log": "log_2026-10-07-13-55-00",
+          "steps": 119,
+          "labelled_success": false,
+          "has_online": true,
+          "online_tripped": false,
+          "first_label_step": null,
+          "first_online_trip_step": null,
+          "hold_first_step": 104,
+          "hold_last_step": 113,
+          "online_steps_matched": 110
+        }
+      ],
+      "detection_delay_s_median": 5.311947136000001,
+      "threshold": 0.8,
+      "window": 5,
+      "step_auroc": 0.7267362299007869,
+      "step_ap": 0.8394181538329193,
+      "step_false_positive_rate": 0.0033783783783783786,
+      "step_miss_rate": 0.6687763713080169,
+      "tank_active_fraction": 0.5995813397129187,
+      "tank_gamma_mean": 5.520050936482987,
+      "tank_gamma_max": 10.0,
+      "tank_energy_min": -4.601180533178129,
+      "zeta_eff_mean": 2.196381001378608
+    }
+  ]
+}

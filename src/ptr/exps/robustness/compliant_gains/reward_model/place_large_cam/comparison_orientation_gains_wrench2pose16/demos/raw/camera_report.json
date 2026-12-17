@@ -1,0 +1,62 @@
+[
+ {
+  "source_episode": "0000",
+  "n_steps": 250,
+  "cameras": {
+   "rgb": {
+    "n_valid": 250,
+    "max_abs_skew_ms": 0.0
+   },
+   "rgb_left_wrist": {
+    "n_valid": 249,
+    "max_abs_skew_ms": 0.836703
+   },
+   "rgb_right_wrist": {
+    "n_valid": 249,
+    "max_abs_skew_ms": 0.836703
+   }
+  },
+  "logset": "log_2026-11-05-11-55-56.mmt",
+  "ignored_static": [],
+  "outputs": [
+   {
+    "file": "episode_000.npz",
+    "steps": [
+     0,
+     249
+    ]
+   }
+  ],
+  "camera_events": []
+ },
+ {
+  "source_episode": "0001",
+  "n_steps": 308,
+  "cameras": {
+   "rgb": {
+    "n_valid": 308,
+    "max_abs_skew_ms": 0.0
+   },
+   "rgb_left_wrist": {
+    "n_valid": 307,
+    "max_abs_skew_ms": 1.1013009999999999
+   },
+   "rgb_right_wrist": {
+    "n_valid": 307,
+    "max_abs_skew_ms": 1.1013009999999999
+   }
+  },
+  "logset": "log_2026-11-05-11-57-25.mmt",
+  "ignored_static": [],
+  "outputs": [
+   {
+    "file": "episode_001.npz",
+    "steps": [
+     0,
+     307
+    ]
+   }
+  ],
+  "camera_events": []
+ }
+]

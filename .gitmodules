@@ -1,0 +1,9 @@
+[submodule "libs/hil-serl"]
+	path = libs/hil-serl
+	url = https://github.shared-services.aws.tri.global/yan-zhang/hil-serl.git
+[submodule "libs/diffusion_policy"]
+	path = libs/diffusion_policy
+	url = https://github.com/real-stanford/diffusion_policy.git
+[submodule "libs/genesis_gs_sim"]
+	path = libs/genesis_gs_sim
+	url = https://github.shared-services.aws.tri.global/yan-zhang/genesis_gs_sim.git

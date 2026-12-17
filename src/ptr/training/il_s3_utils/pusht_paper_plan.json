@@ -1,0 +1,10 @@
+{
+  "name": "t1",
+  "tasks": {
+    "p": {"channel": "p", "s3": "s3://tri-ml-datasets-uw2/ptr/yan_zhang/x1/data/p"}
+  },
+  "fixed": {"epochs": 3050, "batch": 64, "lr": 0.0001, "eval_every": 50, "save_every": 250, "val_stride": 4, "workers": 8, "obs_steps": 2, "horizon": 16, "aug_pad": 6, "n_train_eps": 186},
+  "grid": {"task": ["p"], "modality": ["vision"], "backbone": ["scratch"], "seed": [0, 1, 2, 3]},
+  "gpus_per_experiment": 1,
+  "regression": false
+}
