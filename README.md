@@ -50,10 +50,28 @@ src/ptr/utils/assembly_reward_demo_preprocessing.sh
 src/ptr/utils/assembly_reward_train_eval.sh
 ```
 
-Then point the task config (`src/ptr/config/place_*_config.py`: `checkpoint_path`, `run_dir`, `warmstart` or `joint_warmstart`) at the new
-model folder, check it in the live reward viewer on the robot, and train the policy from an **empty** replay buffer. The vision, fused and contact-encoder models have their own
-scripts in `src/ptr/rewards/place/` (usage in each module docstring). The scripts default to the author's data paths; override them with the
-environment variables listed at the top of each script.
+Once the model is trained:
+
+1. Update the task config (`src/ptr/config/place_*_config.py`: `checkpoint_path`, `run_dir`, `warmstart` or `joint_warmstart`) to the new model folder.
+2. Copy the ptr code from your PC to the robot PC with the deploy script (it ships code only and excludes `/data/`; always dry-run first):
+
+   ```sh
+   src/mmt/deploy_to_mmt_robot.sh --dry-run <robot>.local
+   src/mmt/deploy_to_mmt_robot.sh <robot>.local
+   ```
+
+3. Copy the model folder to the same path on the robot PC:
+
+   ```sh
+   scp -r data/success_classifier/<task> user@<robot>.local:/home/user/code/ptr/data/success_classifier/
+   ```
+
+4. Test the classifier online: start the actor on the robot PC (`run_actor.sh`, see below), which opens the live reward viewer
+   (`src/ptr/tests/reward_viewer_while_learning.py --task <task>`), and move the part by hand through seated and not-seated states.
+   Train the policy from an **empty** replay buffer afterwards.
+
+The vision, fused and contact-encoder models have their own training scripts in `src/ptr/rewards/place/` (usage in each module docstring).
+The pipeline scripts default to the author's data paths; override them with the environment variables listed at the top of each script.
 
 ### Online RL (train and evaluate a policy)
 
