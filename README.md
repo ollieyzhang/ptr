@@ -81,5 +81,4 @@ Python 3.10 (exactly), [uv](https://docs.astral.sh/uv/), and for the robot side 
 ## Status
 
 Written for the handover on 2026-12-16. The three tags above are the reproducible states. `main` is the same code plus
-this README and the Claude skill. Known rough edges are listed in the guide's open-items page (stale usage texts, machine
-paths in the launchers, the default robot in `robots.yaml`).
+this README and the Claude skill.
