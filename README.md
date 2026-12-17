@@ -34,24 +34,6 @@ git submodule update --init libs/hil-serl libs/diffusion_policy   # by path: --r
 uv sync --extra gpu          # learner PC; use --extra cpu on the robot PC (exactly one)
 ```
 
-### Online RL (train and evaluate a policy)
-
-Uses the shipped success classifiers and encoders (`data/success_classifier/`, `data/contact_encoder/`).
-
-```sh
-# learner PC (starts the learner, a log sync from the robot, and a live plot)
-src/ptr/training/run_learner.sh src/ptr/training/outputs/<run> \
-    --remote_host <robot>.local \
-    -- --task place_middle_cam
-
-# robot PC (starts two live viewers, then the actor)
-src/ptr/training/run_actor.sh src/ptr/training/outputs/<run> \
-    --task place_middle_cam --robot tzkmc0003 --ip <learner host>
-
-# evaluate a checkpoint on the robot PC
-src/ptr/training/eval_actor.sh <checkpoint dir> --task place_middle_cam --robot tzkmc0003 -- --episodes 10
-```
-
 ### Success classifier (demonstrations, labeling, training)
 
 Only needed to retrain the reward model (new jig, new object, or a reward that is not stable). The scripts are in `src/ptr/utils/`
@@ -78,6 +60,24 @@ model folder, check it in the live reward viewer on the robot, and train the pol
 labeling phase hold the old classifier's rewards: do not train a policy on them. The vision, fused and contact-encoder models have their own
 scripts in `src/ptr/rewards/place/` (usage in each module docstring). The scripts default to the author's data paths; override them with the
 environment variables listed at the top of each script.
+
+### Online RL (train and evaluate a policy)
+
+Uses the shipped success classifiers and encoders (`data/success_classifier/`, `data/contact_encoder/`).
+
+```sh
+# learner PC (starts the learner, a log sync from the robot, and a live plot)
+src/ptr/training/run_learner.sh src/ptr/training/outputs/<run> \
+    --remote_host <robot>.local \
+    -- --task place_middle_cam
+
+# robot PC (starts two live viewers, then the actor)
+src/ptr/training/run_actor.sh src/ptr/training/outputs/<run> \
+    --task place_middle_cam --robot tzkmc0003 --ip <learner host>
+
+# evaluate a checkpoint on the robot PC
+src/ptr/training/eval_actor.sh <checkpoint dir> --task place_middle_cam --robot tzkmc0003 -- --episodes 10
+```
 
 ### Before the first real run
 
