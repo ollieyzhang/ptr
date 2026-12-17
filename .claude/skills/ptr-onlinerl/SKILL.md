@@ -118,8 +118,8 @@ Fetch tags with `git fetch --tags --force` if a tag looks stale.
    The IL scripts are run with that environment's python (`libs/genesis_gs_sim/.venv/bin/python`), not the ptr 3.10 one.
    `genesis_gs_sim` is another team member's project; upstream is `github.com/yukinori-kurahashi-tri/genesis_gs_sim`.
 6. **Models**: the release shares the **success classifiers** (place_small v9 F/T, one F/T classifier trained on middle and large
-   demonstrations, and the vision + F/T classifiers for middle and large) in the repo's `data/` folder (not in git; ask the user where the
-   shared copy is, see the `ptr_doc` artifacts page, which also lists the policy-side encoders a training needs). **Policy checkpoints are not part of the release**:
+   demonstrations, and the vision + F/T classifiers for middle and large) and the frozen **policy-side encoders** of the three tasks, in the
+   repo's `data/` folder (not in git; ask the user where the shared copy is, see the `ptr_doc` artifacts page for the exact directories). **Policy checkpoints are not part of the release**:
    train the policy from scratch.
 
 ## Reproducing a result: checklist to walk the user through
