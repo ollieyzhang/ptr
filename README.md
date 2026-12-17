@@ -37,7 +37,9 @@ uv sync --extra gpu          # learner PC; use --extra cpu on the robot PC (exac
 ### Success classifier (demonstrations, labeling, training)
 
 Only needed to retrain the reward model (new jig, new object, or a reward that is not stable). The scripts are in `src/ptr/utils/`
-and are interactive; they source a conda environment called `car_assembly` (create it or edit their first lines).
+and are interactive. Run them in a separate virtual environment, not in the ptr uv environment: the learner trains the policy with JAX on
+the GPU, while the success-classifier code is PyTorch on the GPU, and keeping them apart avoids dependency conflicts and keeps the uv
+environment easy to maintain.
 
 ```sh
 # 1. record: teleop demonstrations with the mmt_zebase logger ("keyboard_labeling" ticked, hold SPACE while the part is seated),
