@@ -28,10 +28,17 @@ If you use [Claude Code](https://claude.com/claude-code), open this repo and ask
 ## Quick start
 
 ```sh
+git lfs install              # first: the shipped models are Git LFS files
 git clone <this repo> ptr && cd ptr
 git submodule update --init libs/hil-serl libs/diffusion_policy   # by path: --recursive would also pull genesis_gs_sim (about 2 GB)
 uv sync --extra gpu          # learner PC; use --extra cpu on the robot PC (exactly one)
+```
 
+### Online RL (train and evaluate a policy)
+
+Uses the shipped success classifiers and encoders (`data/success_classifier/`, `data/contact_encoder/`).
+
+```sh
 # learner PC (starts the learner, a log sync from the robot, and a live plot)
 src/ptr/training/run_learner.sh src/ptr/training/outputs/<run> \
     --remote_host <robot>.local \
@@ -45,7 +52,34 @@ src/ptr/training/run_actor.sh src/ptr/training/outputs/<run> \
 src/ptr/training/eval_actor.sh <checkpoint dir> --task place_middle_cam --robot tzkmc0003 -- --episodes 10
 ```
 
-Before the first real run:
+### Success classifier (demonstrations, labeling, training)
+
+Only needed to retrain the reward model (new jig, new object, or a reward that is not stable). The scripts are in `src/ptr/utils/`
+and are interactive; they source a conda environment called `car_assembly` (create it or edit their first lines).
+
+```sh
+# 1. record: teleop demonstrations with the mmt_zebase logger ("keyboard_labeling" ticked, hold SPACE while the part is seated),
+#    or let the guide policy plus your teleop collect data on the robot PC:
+src/ptr/utils/reward_labeling_phase.sh --robot <robot> --task place_middle_cam
+
+# 2. download the logs from the robot (passwordless SSH; wired connection, a log is about 1 GB)
+src/ptr/utils/show_log_list.sh [ROBOT_HOST] [DATE] [COMMENT]
+src/ptr/utils/download_logs_from_robot.sh [ROBOT_HOST] [DATE] [COMMENT] [OUTPUT_DIR]
+
+# 3. rip, merge, preprocess and label the demonstrations (seven stages; each asks [Enter]=run e=edit s=skip q=quit)
+src/ptr/utils/assembly_reward_demo_preprocessing.sh
+
+# 4. train and evaluate the classifier ("train final" writes the deployment model)
+src/ptr/utils/assembly_reward_train_eval.sh
+```
+
+Then point the task config (`src/ptr/config/place_*_config.py`: `checkpoint_path`, `run_dir`, `warmstart` or `joint_warmstart`) at the new
+model folder, check it in the live reward viewer on the robot, and train the policy from an **empty** replay buffer. Buffers saved by the
+labeling phase hold the old classifier's rewards: do not train a policy on them. The vision, fused and contact-encoder models have their own
+scripts in `src/ptr/rewards/place/` (usage in each module docstring). The scripts default to the author's data paths; override them with the
+environment variables listed at the top of each script.
+
+### Before the first real run
 
 - Always pass `--task` (`place_small`, `place_middle_cam`, `place_large_cam`) and `--robot` (`tzkm0004`, `tzkmc0003`,
   `loopback`). Some usage texts still say `--task place`, and `src/ptr/config/robots.yaml` defaults to the **real** robot.
