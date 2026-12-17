@@ -34,7 +34,7 @@ uv sync --extra gpu          # learner PC; use --extra cpu on the robot PC (exac
 
 # learner PC (starts the learner, a log sync from the robot, and a live plot)
 src/ptr/training/run_learner.sh src/ptr/training/outputs/<run> \
-    --remote_host <robot>.local --remote_user <user> --remote_repo_root <ptr path on the robot> \
+    --remote_host <robot>.local \
     -- --task place_middle_cam
 
 # robot PC (starts two live viewers, then the actor)
@@ -49,8 +49,9 @@ Before the first real run:
 
 - Always pass `--task` (`place_small`, `place_middle_cam`, `place_large_cam`) and `--robot` (`tzkm0004`, `tzkmc0003`,
   `loopback`). Some usage texts still say `--task place`, and `src/ptr/config/robots.yaml` defaults to the **real** robot.
-- Adjust the machine-specific defaults: the learner host (`yan-pc.local`), the robot host, user and repo path in the
-  launchers, and `zzk_api_client_path` in `robots.yaml`.
+- Adjust the machine-specific defaults: the learner host (`yan-pc.local`), the robot host in the launchers, and
+  `zzk_api_client_path` in `robots.yaml`. The robot SSH user (`user`) and the ptr path on the robot (`/home/user/code/ptr`)
+  are the launchers' defaults (`--remote_user`, `--remote_repo_root`); leave them unless your robot PC differs.
 - Run the loopback smoke test first. Loopback is kinematic (no contact), so it checks the plumbing only.
 - The trained success classifiers and policy-side encoders are in `data/success_classifier/` and `data/contact_encoder/`
   (one folder per task, Git LFS: run `git lfs install` before cloning, or `git lfs pull` afterwards). They are on `main` only; the
