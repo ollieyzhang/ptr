@@ -66,9 +66,14 @@ Once the model is trained:
    scp -r data/success_classifier/<task> user@<robot>.local:/home/user/code/ptr/data/success_classifier/
    ```
 
-4. Test the classifier online: start the actor on the robot PC (`run_actor.sh`, see below), which opens the live reward viewer
-   (`src/ptr/tests/reward_viewer_while_learning.py --task <task>`), and move the part by hand through seated and not-seated states.
-   Train the policy from an **empty** replay buffer afterwards.
+4. Test the classifier online on the robot PC, without running the actor (read-only: it sends no commands, so you can move the part by hand).
+   It asks you to tare the F/T sensor first, then shows the live camera overlay with the success probability:
+
+   ```sh
+   uv run python src/ptr/tests/1test_success_reward.py --robot <robot> --task <task>
+   ```
+
+   Move the part through seated and not-seated states and check the prediction. Train the policy from an **empty** replay buffer afterwards.
 
 The vision, fused and contact-encoder models have their own training scripts in `src/ptr/rewards/place/` (usage in each module docstring).
 The pipeline scripts default to the author's data paths; override them with the environment variables listed at the top of each script.
@@ -113,7 +118,7 @@ These commands move real robots. Stay at the robot with the e-stop in reach, and
 | `src/ptr/envs/` | gym environments over the ZZK API (`mmt_online_rl_env.py` base, one env per task) |
 | `src/ptr/rewards/` | reward interface and the place-task success classifiers (F/T, vision, fused) and their training scripts |
 | `src/ptr/training/` | `mmt_online_rl.py` (SAC/RLPD actor and learner), `..._jumpstart.py`, `..._eval.py`, `..._reward_labeling.py`, the launchers `run_learner.sh`, `run_actor.sh`, `eval_actor.sh`, and the imitation-learning scripts `mmt_online_il*.py` |
-| `src/ptr/tests/` | live viewers (reward, pose/action, loop plots) and `record_eval.sh` |
+| `src/ptr/tests/` | live viewers (reward, pose/action, loop plots), `1test_success_reward.py` (read-only live test of a success classifier) and `record_eval.sh` |
 | `src/ptr/utils/` | log download, reward-labeling and reward-model training pipelines |
 | `src/mmt/` | `deploy_to_mmt_robot.sh` and its exclude list |
 | `libs/hil-serl/` | submodule: `serl_launcher` and `agentlace` |
