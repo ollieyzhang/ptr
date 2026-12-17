@@ -19,8 +19,8 @@ the ptr tag you reproduce.** The camera tasks verify this at start-up and refuse
 ## Documentation
 
 The full guide, **Online RL on TZKM**, is on the `ptr_doc` branch of this repository: [start page](https://github.shared-services.aws.tri.global/yan-zhang/ptr/blob/ptr_doc/onlinerl/index.md) (the sources are Sphinx; build the HTML site with `make html` on that branch). It covers
-setup, the matching mmt_zebase stack, robot profiles, the files that are not in git, the tasks and tags, running,
-evaluating, retraining reward models and troubleshooting.
+setup, the matching mmt_zebase stack, robot profiles, the tasks and tags, the success classifier (demonstrations and
+reward models), online RL training and evaluation, imitation learning and troubleshooting.
 
 If you use [Claude Code](https://claude.com/claude-code), open this repo and ask it how to get started: the skill
 `.claude/skills/ptr-onlinerl/SKILL.md` walks through the same material.
