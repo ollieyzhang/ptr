@@ -42,24 +42,16 @@ the GPU, while the success-classifier code is PyTorch on the GPU, and keeping th
 environment easy to maintain.
 
 ```sh
-# 1. record: teleop demonstrations with the mmt_zebase logger ("keyboard_labeling" ticked, hold SPACE while the part is seated),
-#    or let the guide policy plus your teleop collect data on the robot PC:
-src/ptr/utils/reward_labeling_phase.sh --robot <robot> --task place_middle_cam
-
-# 2. download the logs from the robot (passwordless SSH; wired connection, a log is about 1 GB)
-src/ptr/utils/show_log_list.sh [ROBOT_HOST] [DATE] [COMMENT]
-src/ptr/utils/download_logs_from_robot.sh [ROBOT_HOST] [DATE] [COMMENT] [OUTPUT_DIR]
-
-# 3. rip, merge, preprocess and label the demonstrations (seven stages; each asks [Enter]=run e=edit s=skip q=quit)
+# 1. show and download the logs, rip, merge, preprocess and label the demonstrations
+#    (interactive, seven stages; each asks [Enter]=run e=edit s=skip q=quit)
 src/ptr/utils/assembly_reward_demo_preprocessing.sh
 
-# 4. train and evaluate the classifier ("train final" writes the deployment model)
+# 2. train and evaluate the classifier ("train final" writes the deployment model)
 src/ptr/utils/assembly_reward_train_eval.sh
 ```
 
 Then point the task config (`src/ptr/config/place_*_config.py`: `checkpoint_path`, `run_dir`, `warmstart` or `joint_warmstart`) at the new
-model folder, check it in the live reward viewer on the robot, and train the policy from an **empty** replay buffer. Buffers saved by the
-labeling phase hold the old classifier's rewards: do not train a policy on them. The vision, fused and contact-encoder models have their own
+model folder, check it in the live reward viewer on the robot, and train the policy from an **empty** replay buffer. The vision, fused and contact-encoder models have their own
 scripts in `src/ptr/rewards/place/` (usage in each module docstring). The scripts default to the author's data paths; override them with the
 environment variables listed at the top of each script.
 
